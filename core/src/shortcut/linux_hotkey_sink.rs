@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use tauri::AppHandle;
 
@@ -349,6 +349,7 @@ impl HyprlandBind {
         SinkKey {
             modmask: self.modmask,
             key: self.key.clone(),
+            keycode: 0,
             mouse: self.mouse,
         }
     }
@@ -611,12 +612,108 @@ fn hyprctl_available() -> bool {
 // Bind query / classification
 // ============================================================================
 
+/// Parsed Hyprland version triple `(major, minor, patch)`. `(0, 0, 0)` when
+/// the first line could not be parsed.
+pub(crate) type HyprlandVersion = (u32, u32, u32);
+
+/// Parse the first line of `hyprctl version`. Both the classic
+/// `Hyprland 0.51.1 built from branch …` and the `Hyprland, version 0.57.2`
+/// shapes parse; anything without a leading `major.minor[.patch]` is
+/// `(0, 0, 0)`.
+pub(crate) fn parse_hyprland_version(first_line: &str) -> HyprlandVersion {
+    let bytes = first_line.as_bytes();
+    for (idx, b) in bytes.iter().enumerate() {
+        if !b.is_ascii_digit() {
+            continue;
+        }
+        // A digit run followed by `.digit` starts the version. The leading
+        // boundary must not be part of a longer identifier (e.g. a commit
+        // hash) — require a non-alphanumeric predecessor.
+        if idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'.') {
+            continue;
+        }
+        let rest = &first_line[idx..];
+        let take_version = |s: &str| -> Option<(u32, u32, u32)> {
+            let mut parts = s.split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            let minor = parts.next()?.parse::<u32>().ok()?;
+            let patch = parts
+                .next()
+                .map(|p| {
+                    p.chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse::<u32>()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            Some((major, minor, patch))
+        };
+        // Version numbers run to a non-`[0-9.]` character; try prefixes so a
+        // trailing suffix (e.g. `0.51.1` or `1.0-beta`) still parses.
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        let mut cut = candidate.len();
+        loop {
+            if let Some(v) = take_version(&candidate[..cut]) {
+                return v;
+            }
+            match candidate[..cut].rfind('.') {
+                Some(pos) => cut = pos,
+                None => break,
+            }
+        }
+    }
+    (0, 0, 0)
+}
+
+/// How runtime sink binds are written for this Hyprland session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SinkBindMode {
+    /// `code:N` (xkb keycode = evdev + 8) — layout-independent. Verified
+    /// live on 0.51.1: the `hyprctl keyword bind` path resolves `code:N`
+    /// and `binds -j` reports the keycode (§2.2 of the plan).
+    Code,
+    /// First-layout keysym — today's behavior, layout-dependent.
+    Keysym,
+}
+
+/// The bind-form matrix for `code:` binds. The 0.56.x window is a verified
+/// regression (omarchy #12711 / #9335: `code:` binds register but never
+/// fire / cascade-fire; no upstream fix in the 0.57.0–0.57.2 release
+/// notes), so keysym binds are the only safe form there.
+///
+/// Conservative default for ≥0.57.0: **Keysym for now**. The 0.57.x CKey
+/// refactor changed the binds-JSON shape, and we have no VM evidence yet
+/// that `code:` binds verify correctly there (plan §9). Flip to `Code`
+/// only with the §8 VM binds-JSON evidence in hand.
+/// Unparsable versions also fail toward Keysym (today's behavior) with a
+/// `warn!` at the probe site.
+pub(crate) fn sink_bind_mode(version: HyprlandVersion) -> SinkBindMode {
+    if version == (0, 0, 0) {
+        return SinkBindMode::Keysym;
+    }
+    if version < (0, 56, 0) {
+        return SinkBindMode::Code;
+    }
+    // (0,56,0)..=(0,56,∞): regression window. Everything ≥ (0,57,0):
+    // unverified shape (see the doc comment above).
+    SinkBindMode::Keysym
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub(crate) struct HyprBind {
     #[serde(default)]
     modmask: u16,
     #[serde(default)]
     key: String,
+    /// XKB keycode of a `code:N` bind (`0` for keysym binds). `#[serde(default)]`
+    /// absorbs field-shape drift across Hyprland versions (0.57.x CKey
+    /// refactor); verification keys on this field in Code mode.
+    #[serde(default)]
+    keycode: u32,
     #[serde(default)]
     mouse: bool,
     #[serde(default)]
@@ -641,8 +738,115 @@ fn hyprland_binds() -> Result<Vec<HyprBind>, String> {
         .map_err(|e| format!("failed to parse hyprctl binds JSON: {e}"))
 }
 
+/// Same-key identity of a bind, tolerant of both wire forms. Equal
+/// modmask + mouse, and:
+/// - code-form keys (`keycode != 0`) match a bind with the same keycode
+///   (a code bind may report `key: ""` — 0.51.1 does — so the key string
+///   is not compared there);
+/// - keysym-form keys (`keycode == 0`) match an exact keysym-name bind.
+/// Cross-representation same-key binds are resolved at classification
+/// time (see `classify_binds`).
 fn bind_matches(bind: &HyprBind, key: &SinkKey) -> bool {
-    bind.modmask == key.modmask && bind.key == key.key && bind.mouse == key.mouse
+    if bind.modmask != key.modmask || bind.mouse != key.mouse {
+        return false;
+    }
+    if key.keycode != 0 {
+        // Code-form identity: the xkb keycode (evdev + 8). The key string
+        // is not compared (0.51.1 reports `key: ""` for code binds; a
+        // tolerant 0.57.x non-empty `key` is accepted when it resolves to
+        // the same position or is the same name).
+        bind.keycode == key.keycode && bind.key.is_empty()
+    } else {
+        // Keysym-form identity: same wire form on both sides.
+        bind.keycode == 0 && bind.key == key.key
+    }
+}
+
+/// The unbind argument matching the wire form actually observed for `spec`
+/// in a fresh query: prefer the applied form (Code → `code:N`), fall back
+/// to the keysym form when the exact sink exists only as a keysym bind
+/// (form drift: our code bind vanished and an identical `/bin/true` keysym
+/// bind for the same physical key took its place). Callers verify exact +
+/// owned + unreferenced immediately before, so removing the observed form
+/// never touches a foreign action — the bind IS the sink for this key.
+fn unbind_arg_for(spec: &SinkSpec, binds: &[HyprBind]) -> String {
+    if code_bind_observed(binds, spec) {
+        return spec.unbind_arg.clone();
+    }
+    // Keysym form: `unbind_arg` is `MODS, code:N`; swap the key part for
+    // the keysym name (mods end at the first comma).
+    let mods = spec
+        .unbind_arg
+        .split(',')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    format!("{}, {}", mods, spec.key.key)
+}
+
+/// True when `binds` contains a bind in the **code form** for `spec`:
+/// modmask+mouse equal and `bind.keycode == spec.key.keycode` (with
+/// `bind.key` empty, or at least not a resolvable *different* keysym —
+/// the tolerant 0.57.x shape). This is the Code-mode verification
+/// assertion: classification alone can be satisfied by a same-physical-key
+/// keysym bind, which is not the bind Voxix applied.
+fn code_bind_observed(binds: &[HyprBind], spec: &SinkSpec) -> bool {
+    binds.iter().any(|b| {
+        bind_matches(b, &spec.key) && b.keycode == spec.key.keycode
+    })
+}
+
+/// Conservative cross-representation conflict resolver: true when a foreign
+/// bind's keysym name resolves (through our static evdev table, US level-1
+/// convention) to the same physical key as `keycode` (an xkb code; evdev =
+/// xkb - 8). Deliberately over-matching is fail-safe: a missed collision
+/// would let a same-key foreign bind double-fire alongside our sink. A
+/// bind that cannot be resolved (unknown/empty name, mouse bind) is never
+/// a collision here — `bind_matches` covers the same-form cases.
+fn keysym_resolves_to_keycode(bind_key: &str, keycode: u32) -> bool {
+    if bind_key.is_empty() || keycode == 0 {
+        return false;
+    }
+    let evdev = keycode.saturating_sub(8);
+    let Some(key) = key_from_hypr_keysym_name(bind_key) else {
+        return false;
+    };
+    voxix_keys::platform_key_to_key_code(key) == Some(evdev)
+}
+
+/// Map a Hyprland keysym name (the wire form of `binds -j`, e.g. `slash`,
+/// `F13`, `KP_1`) back to our `Key` type, for the US level-1 convention
+/// only. Mirrors `hyprland_key`'s output alphabet; letters keep the raw
+/// token form there, so both lowercase and uppercase are accepted.
+fn key_from_hypr_keysym_name(name: &str) -> Option<voxix_keys::Key> {
+    let key = match name {
+        "slash" => voxix_keys::Key::Slash,
+        "minus" => voxix_keys::Key::Minus,
+        "equal" => voxix_keys::Key::Equal,
+        "bracketleft" => voxix_keys::Key::LeftBracket,
+        "bracketright" => voxix_keys::Key::RightBracket,
+        "backslash" => voxix_keys::Key::Backslash,
+        "semicolon" => voxix_keys::Key::Semicolon,
+        "apostrophe" => voxix_keys::Key::Quote,
+        "comma" => voxix_keys::Key::Comma,
+        "period" => voxix_keys::Key::Period,
+        "grave" => voxix_keys::Key::Grave,
+        other => {
+            // Letters (e.g. `a`, `A`), digits (`1`), and F-keys (`F13`)
+            // round-trip through `Key::from_str`; parse failures (mouse,
+            //KP_*, media names) return None.
+            if let Some(fkey) = other
+                .strip_prefix('F')
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|n| (1..=24).contains(n))
+            {
+                return format!("f{fkey}").parse::<voxix_keys::Key>().ok();
+            }
+            return other.parse::<voxix_keys::Key>().ok();
+        }
+    };
+    Some(key)
 }
 
 fn is_sink_bind(bind: &HyprBind) -> bool {
@@ -665,11 +869,25 @@ pub(crate) enum BindClassification {
 
 /// Classify all binds matching `key`. Queries **all** matches — the legacy
 /// first-match-only lookup is gone because an exact sink plus a same-key
-/// conflict must classify as conflict.
+/// conflict must classify as conflict. Same-key spans both wire forms via
+/// [`bind_matches`] (physical-key identity, conservative cross-form
+/// resolution).
 fn classify_binds(binds: &[HyprBind], key: &SinkKey) -> BindClassification {
     let matches: Vec<HyprBind> = binds
         .iter()
-        .filter(|b| bind_matches(b, key))
+        .filter(|b| {
+            bind_matches(b, key)
+                // The session binds by code; a keysym-named bind for the
+                // SAME physical key (US level-1 convention) is the same
+                // key family — exact sinks adopt, foreign actions conflict
+                // (conservative: matching more is fail-safe).
+                || (key.keycode != 0 && !b.mouse && keysym_resolves_to_keycode(&b.key, key.keycode))
+                || (b.keycode != 0
+                    && key.keycode == 0
+                    && !b.mouse
+                    && !key.mouse
+                    && keysym_resolves_to_keycode(&key.key, b.keycode))
+        })
         .cloned()
         .collect();
     if matches.is_empty() {
@@ -690,12 +908,35 @@ fn conflicting_action(binds: &[HyprBind]) -> String {
 // Sink identity / spec / state
 // ============================================================================
 
-/// Canonical identity of a same-key Hyprland bind family.
+/// Canonical identity of a same-key Hyprland bind family **in the wire
+/// form it was applied**: `keycode` is the xkb code (evdev + 8) for
+/// code-form identities; `0` = keysym-form identity (`key` is the Hyprland
+/// keysym name, e.g. `slash`). Cross-representation same-key binds are
+/// resolved at classification time, not identity time (§4.2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SinkKey {
     pub modmask: u16,
     pub key: String,
+    pub keycode: u32,
     pub mouse: bool,
+}
+
+/// XKB keycode convention: xkb = evdev + 8 (Hyprland
+/// `KeybindManager.cpp:367`, i3/sway `bindcode` convention).
+pub(crate) fn xkb_code(evdev_code: u32) -> u32 {
+    evdev_code + 8
+}
+
+/// `hyprctl keyword bind` argument in the layout-independent code form,
+/// e.g. `SUPER, code:61, exec, /bin/true`.
+pub(crate) fn hyprland_code_bind_arg(mods_string: &str, xkb: u32) -> String {
+    format!("{}, code:{xkb}, exec, /bin/true", mods_string)
+}
+
+/// `hyprctl keyword bind` argument in the first-layout keysym form (today's
+/// behavior), e.g. `SUPER, slash, exec, /bin/true`.
+pub(crate) fn hyprland_keysym_bind_arg(mods_string: &str, key: &str) -> String {
+    format!("{}, {}, exec, /bin/true", mods_string, key)
 }
 
 /// Everything needed to apply, verify, and remove one runtime sink bind.
@@ -704,13 +945,18 @@ pub(crate) struct SinkSpec {
     pub key: SinkKey,
     /// Human-readable combo for logs (e.g. `SUPER+slash`).
     pub display: String,
-    /// `hyprctl keyword bind` argument (e.g. `SUPER, slash, exec, /bin/true`).
+    /// Bind argument for the session's probed mode, e.g.
+    /// `SUPER, code:61, exec, /bin/true` (Code) or
+    /// `SUPER, slash, exec, /bin/true` (Keysym).
     pub runtime_bind: String,
-    /// `hyprctl keyword unbind` argument (e.g. `SUPER, slash`).
+    /// Matching unbind argument, e.g. `SUPER, code:61` or `SUPER, slash`.
     /// Note: unbind is key-wide — it removes **every** same-key bind, so it
     /// is only ever issued for an unreferenced, process-owned key after a
     /// fresh query proves the exact sink and no conflict.
     pub unbind_arg: String,
+    /// The mode this spec was generated for (drives verification
+    /// expectations and the one bounded Keysym fallback retry).
+    pub mode: SinkBindMode,
 }
 
 #[derive(Debug, Clone)]
@@ -800,23 +1046,72 @@ pub(crate) fn is_printable_key(raw: &str) -> bool {
 /// Canonical sink for a raw binding, or `Ok(None)` when no automatic sink is
 /// required. Platform applicability (Hyprland + Wayland) is decided by the
 /// manager; this is purely key-shape.
+///
+/// Keysym-form (today's behavior): callers that only need key-shape facts
+/// (`needs_listener_swap`, diagnostics) get identical results regardless of
+/// mode. The manager's ensure path uses [`sink_spec_with_mode`] with the
+/// probed mode.
 pub(crate) fn sink_spec(raw: &str) -> Result<Option<SinkSpec>, SinkError> {
+    sink_spec_with_mode(raw, SinkBindMode::Keysym)
+}
+
+/// Pure [`sink_spec`]: the caller picks the bind mode (tests, or the
+/// manager right after a fresh probe). Keys with a stable physical position
+/// resolve through the evdev table to `code:<xkb>` in Code mode; keys
+/// without one (media, mouse, named navigation keys) emit the Keysym form
+/// in both modes, unchanged from today.
+pub(crate) fn sink_spec_with_mode(
+    raw: &str,
+    mode: SinkBindMode,
+) -> Result<Option<SinkSpec>, SinkError> {
     if !is_printable_key(raw) {
         return Ok(None);
     }
     let parsed = ParsedBinding::parse(raw).expect("is_printable_key parsed it");
-    let Some(bind) = HyprlandBind::from_parsed(&parsed) else {
-        return Err(SinkError::Unmappable {
-            binding: raw.to_string(),
-            reason: "unmappable modifiers".to_string(),
-        });
+    let bind = HyprlandBind::from_parsed(&parsed).ok_or_else(|| SinkError::Unmappable {
+        binding: raw.to_string(),
+        reason: "unmappable modifiers".to_string(),
+    })?;
+
+    // Stable-position keys get the layout-independent code form; everything
+    // else (and mouse binds) keeps the keysym form regardless of mode.
+    let stable_code = if bind.mouse {
+        None
+    } else {
+        parsed
+            .key
+            .parse::<voxix_keys::Key>()
+            .ok()
+            .and_then(voxix_keys::platform_key_to_key_code)
     };
-    Ok(Some(SinkSpec {
-        key: bind.sink_key(),
-        display: bind.display(),
-        runtime_bind: bind.runtime_bind.clone(),
-        unbind_arg: bind.unbind_arg(),
-    }))
+
+    let spec = match (mode, stable_code) {
+        (SinkBindMode::Code, Some(evdev)) => {
+            let xkb = xkb_code(evdev);
+            SinkSpec {
+                key: SinkKey {
+                    modmask: bind.modmask,
+                    // keysym name kept for display and cross-form
+                    // resolution; identity is the keycode.
+                    key: bind.key.clone(),
+                    keycode: xkb,
+                    mouse: bind.mouse,
+                },
+                display: bind.display(),
+                runtime_bind: hyprland_code_bind_arg(&bind.mods_string, xkb),
+                unbind_arg: format!("{}, code:{}", bind.mods_string, xkb),
+                mode: SinkBindMode::Code,
+            }
+        }
+        _ => SinkSpec {
+            key: bind.sink_key(),
+            display: bind.display(),
+            runtime_bind: bind.runtime_bind.clone(),
+            unbind_arg: bind.unbind_arg(),
+            mode: SinkBindMode::Keysym,
+        },
+    };
+    Ok(Some(spec))
 }
 
 /// Failure of a sink operation. `Unmappable` is not a safety failure: the
@@ -885,6 +1180,9 @@ impl ControlError {
 pub(crate) trait HyprlandControl: Send + Sync {
     /// `hyprctl binds -j`, parsed.
     fn list_binds(&self) -> Result<Vec<HyprBind>, ControlError>;
+    /// `hyprctl version`, parsed (first line). `Err` when hyprctl is
+    /// missing or the output is unparsable.
+    fn version(&self) -> Result<HyprlandVersion, ControlError>;
     /// `hyprctl keyword bind <runtime_bind>`.
     fn bind(&self, spec: &SinkSpec) -> Result<(), ControlError>;
     /// `hyprctl keyword unbind <unbind_arg>` — key-wide removal.
@@ -900,6 +1198,10 @@ pub(crate) trait HyprlandControl: Send + Sync {
 /// Production control: real `hyprctl` plus the Hyprland event socket.
 pub(crate) struct HyprctlControl {
     conn: Mutex<Option<EventConnection>>,
+    /// One-shot `hyprctl version` cache. The version is immutable per
+    /// session: a parsed value and a definitive parse failure are both
+    /// cached; a transient spawn failure is not (the next call retries).
+    version_cache: OnceLock<Result<HyprlandVersion, String>>,
 }
 
 #[cfg(unix)]
@@ -935,6 +1237,7 @@ impl Default for HyprctlControl {
     fn default() -> Self {
         Self {
             conn: Mutex::new(None),
+            version_cache: OnceLock::new(),
         }
     }
 }
@@ -966,6 +1269,37 @@ fn connect_event_socket() -> Option<UnixStream> {
 }
 
 impl HyprlandControl for HyprctlControl {
+    fn version(&self) -> Result<HyprlandVersion, ControlError> {
+        // Already resolved (success OR a definitive unparsable-output
+        // failure): return the cached answer without another spawn.
+        if let Some(cached) = self.version_cache.get() {
+            return cached.clone().map_err(ControlError::Failed);
+        }
+        let output = std::process::Command::new("hyprctl")
+            .arg("version")
+            .output()
+            .map_err(|e| ControlError::Unavailable(format!("failed to run hyprctl: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ControlError::Failed(format!(
+                "hyprctl version failed: {}",
+                stderr.trim()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let first_line = stdout.lines().next().unwrap_or_default();
+        let parsed = parse_hyprland_version(first_line);
+        if parsed == (0, 0, 0) {
+            // Definitive failure (bad output shape): cache it so every
+            // later call agrees without respawning.
+            let msg = format!("could not parse hyprctl version output: {first_line}");
+            let _ = self.version_cache.set(Err(msg.clone()));
+            return Err(ControlError::Failed(msg));
+        }
+        let _ = self.version_cache.set(Ok(parsed));
+        Ok(parsed)
+    }
+
     fn list_binds(&self) -> Result<Vec<HyprBind>, ControlError> {
         let output = std::process::Command::new("hyprctl")
             .args(["binds", "-j"])
@@ -1336,12 +1670,43 @@ impl<R: Runtime> HotkeySinkManager<R> {
         binding_id: &str,
         raw: &str,
     ) -> Result<EnsureReceipt, SinkError> {
-        let spec = match sink_spec(raw) {
-            Ok(Some(spec)) if self.applies() => spec,
-            Ok(_) => return Ok(EnsureReceipt::noop(binding_id)),
+        let spec = match self.ensure_spec(raw) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return Ok(EnsureReceipt::noop(binding_id)),
             Err(e) => return Err(e),
         };
         self.ensure_key_locked(state, &spec, raw, binding_id, true)
+    }
+
+    /// Resolve the sink spec for `raw` under the session's probed bind
+    /// mode. The manager's own `hyprctl version` probe decides the mode
+    /// (cached per control; the version is immutable per session). A probe
+    /// error logs `warn!` once per ensure attempt (cheap: the prod control
+    /// caches after the first definitive answer) and falls back to Keysym
+    /// (a logged degradation, not a banner — binding stays registered as
+    /// today, with the known layout caveat).
+    fn ensure_spec(&self, raw: &str) -> Result<Option<SinkSpec>, SinkError> {
+        if !self.applies() {
+            return Ok(None);
+        }
+        let mode = match self.control.version() {
+            Ok(version) => {
+                let mode = sink_bind_mode(version);
+                debug!(
+                    "hyprctl version {}.{}.{} -> sink bind mode {:?}",
+                    version.0, version.1, version.2, mode
+                );
+                mode
+            }
+            Err(e) => {
+                warn!(
+                    "hyprctl version probe failed ({}); using keysym binds for this session",
+                    e.message()
+                );
+                SinkBindMode::Keysym
+            }
+        };
+        sink_spec_with_mode(raw, mode)
     }
 
     /// Core ensure, keyed by canonical [`SinkKey`] rather than binding id:
@@ -1458,12 +1823,46 @@ impl<R: Runtime> HotkeySinkManager<R> {
                             true,
                         )));
                     }
-                    self.verify_applied_locked(spec, binding_id, raw)?;
+                    let mut applied = spec.clone();
+                    if let Err(e) = self.verify_applied_locked(spec, binding_id, raw) {
+                        // ONE bounded fallback: a Code-mode apply that never
+                        // verifies retries once with the Keysym spec (and
+                        // records THAT spec in DesiredSink so unbind/remove
+                        // use the applied form). A second failure is the
+                        // normal Blocked path; no other retry loops exist.
+                        if spec.mode == SinkBindMode::Code {
+                            warn!(
+                                "code-mode sink for {} did not verify ({}); retrying once with the keysym form",
+                                spec.display,
+                                e.message()
+                            );
+                            let keysym_spec = sink_spec_with_mode(raw, SinkBindMode::Keysym)?
+                                .expect("printable key has a keysym spec");
+                            if let Err(apply_err) = self.control.bind(&keysym_spec) {
+                                return Err(SinkError::Safety(HotkeySafetyError::new(
+                                    HotkeySafetyCode::ApplyFailed,
+                                    binding_id,
+                                    raw,
+                                    format!(
+                                        "Could not apply the runtime key sink for {} ({}): {}",
+                                        raw,
+                                        keysym_spec.display,
+                                        apply_err.message()
+                                    ),
+                                    true,
+                                )));
+                            }
+                            self.verify_applied_locked(&keysym_spec, binding_id, raw)?;
+                            applied = keysym_spec;
+                        } else {
+                            return Err(e);
+                        }
+                    }
                     let generation = state.monitor_generation;
                     state.desired.insert(
                         spec.key.clone(),
                         DesiredSink {
-                            spec: spec.clone(),
+                            spec: applied,
                             ownership: SinkOwnership::Owned { generation },
                             references: vec![binding_id.to_string()],
                         },
@@ -1528,7 +1927,13 @@ impl<R: Runtime> HotkeySinkManager<R> {
     }
 
     /// Single bounded post-apply verification: re-query until the exact
-    /// consuming bind is observed (never unbounded).
+    /// consuming bind is observed (never unbounded). Asserts the exact
+    /// mode: in Code mode a verified bind must have the expected keycode
+    /// (`bind.keycode == expected`) with `bind.key` empty **or** at least
+    /// not a *different* resolvable keysym (a 0.57.x build may report code
+    /// binds with a non-empty `key`; serde `#[serde(default)]` absorbs the
+    /// field-shape drift — re-verify binds JSON shape on a 0.57 VM per the
+    /// plan's §8 before trusting the `key` field there).
     fn verify_applied_locked(
         &self,
         spec: &SinkSpec,
@@ -1541,7 +1946,16 @@ impl<R: Runtime> HotkeySinkManager<R> {
             }
             match self.control.list_binds() {
                 Ok(binds) => match classify_binds(&binds, &spec.key) {
-                    BindClassification::Exact => return Ok(()),
+                    BindClassification::Exact => {
+                        if spec.mode == SinkBindMode::Code && !code_bind_observed(&binds, spec) {
+                            // Classified exact only through the
+                            // cross-representation resolver: a keysym bind
+                            // on the same physical key is NOT our code
+                            // bind. Treat as unverified.
+                            continue;
+                        }
+                        return Ok(());
+                    }
                     BindClassification::Conflict(matches) => {
                         let action = conflicting_action(&matches);
                         return Err(SinkError::Safety(HotkeySafetyError {
@@ -1628,10 +2042,16 @@ impl<R: Runtime> HotkeySinkManager<R> {
         }
         if owned {
             // Fresh exact + no-conflict verification immediately before
-            // the key-wide unbind.
+            // the key-wide unbind (unbind arg matches the observed wire
+            // form; see [`unbind_arg_for`]).
             let removed = match self.control.list_binds() {
                 Ok(binds) if classify_binds(&binds, key) == BindClassification::Exact => {
-                    matches!(self.control.unbind(&spec), Ok(()))
+                    let arg = unbind_arg_for(&spec, &binds);
+                    let spec_for_unbind = SinkSpec {
+                        unbind_arg: arg,
+                        ..spec
+                    };
+                    matches!(self.control.unbind(&spec_for_unbind), Ok(()))
                 }
                 _ => false,
             };
@@ -1713,13 +2133,21 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// (including conflict-blocked keys, which never record a sink).
     pub fn tracked_ownership(&self, raw: &str) -> Option<&'static str> {
         let state = self.inner.lock().unwrap();
-        let spec_owned = sink_spec(raw).ok()?;
-        let spec = spec_owned.as_ref()?;
-        let desired = state.desired.get(&spec.key)?;
-        Some(match desired.ownership {
-            SinkOwnership::External => "external",
-            SinkOwnership::Owned { .. } => "owned",
-        })
+        // Wire-form identities: check both candidate forms (the applied
+        // spec wins; see `diagnostic_remove` for the same dual lookup).
+        let keysym_spec = sink_spec(raw).ok()??;
+        let code_spec = sink_spec_with_mode(raw, SinkBindMode::Code)
+            .ok()
+            .flatten();
+        for candidate in [Some(&keysym_spec), code_spec.as_ref()].into_iter().flatten() {
+            if let Some(desired) = state.desired.get(&candidate.key) {
+                return Some(match desired.ownership {
+                    SinkOwnership::External => "external",
+                    SinkOwnership::Owned { .. } => "owned",
+                });
+            }
+        }
+        None
     }
 
     /// Diagnostic (debug UI) apply: ensure the exact consuming sink for
@@ -1731,9 +2159,9 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// removed).
     pub fn diagnostic_apply(&self, raw: &str) -> Result<EnsureReceipt, SinkError> {
         let mut state = self.inner.lock().unwrap();
-        let spec = match sink_spec(raw) {
-            Ok(Some(spec)) if self.applies() => spec,
-            Ok(_) => {
+        let spec = match self.ensure_spec(raw) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => {
                 return Err(SinkError::Unmappable {
                     binding: raw.to_string(),
                     reason: if self.applies() {
@@ -1748,8 +2176,19 @@ impl<R: Runtime> HotkeySinkManager<R> {
         };
 
         // Already tracked (a real binding or an earlier diagnostic apply):
-        // the sink already exists, so nothing more to do.
-        if let Some(desired) = state.desired.get(&spec.key) {
+        // the sink already exists, so nothing more to do. Check both wire
+        // forms — the desired map is keyed by the form that was applied.
+        let keysym_key = sink_spec(raw).ok().flatten().map(|s| s.key);
+        let code_key = sink_spec_with_mode(raw, SinkBindMode::Code)
+            .ok()
+            .flatten()
+            .map(|s| s.key);
+        if let Some(desired) = code_key
+            .as_ref()
+            .and_then(|k| state.desired.get(k))
+            .or_else(|| keysym_key.as_ref().and_then(|k| state.desired.get(k)))
+            .or_else(|| state.desired.get(&spec.key))
+        {
             return Ok(EnsureReceipt {
                 binding_id: "diagnostic".to_string(),
                 sink_key: Some(spec.key.clone()),
@@ -1869,7 +2308,10 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// other state is a `Refused` with an actionable reason; the bind is
     /// left untouched.
     pub fn diagnostic_remove(&self, raw: &str) -> Result<DiagnosticRemoveOutcome, String> {
-        let spec = match sink_spec(raw) {
+        // The desired map is keyed by the wire-form identity the spec was
+        // APPLIED with; a pure keysym-form lookup misses code-form entries.
+        // Resolve both candidate forms and use the one actually tracked.
+        let keysym_spec = match sink_spec(raw) {
             Ok(Some(spec)) => spec,
             Ok(None) => {
                 return Ok(DiagnosticRemoveOutcome::Refused(
@@ -1879,8 +2321,18 @@ impl<R: Runtime> HotkeySinkManager<R> {
             }
             Err(e) => return Err(e.message()),
         };
+        let code_spec = sink_spec_with_mode(raw, SinkBindMode::Code)
+            .ok()
+            .flatten();
         let mut state = self.inner.lock().unwrap();
-        let Some(desired) = state.desired.get(&spec.key).cloned() else {
+        let mut found: Option<(SinkSpec, DesiredSink)> = None;
+        for candidate in [Some(&keysym_spec), code_spec.as_ref()].into_iter().flatten() {
+            if let Some(desired) = state.desired.get(&candidate.key) {
+                found = Some((candidate.clone(), desired.clone()));
+                break;
+            }
+        }
+        let Some((spec, desired)) = found else {
             return Ok(DiagnosticRemoveOutcome::Refused(
                 "Voxix is not managing a key sink for this hotkey, so there is nothing to remove."
                     .to_string(),
@@ -1908,10 +2360,16 @@ impl<R: Runtime> HotkeySinkManager<R> {
                     )));
                 }
                 // Fresh exact + no-conflict verification immediately before
-                // the key-wide unbind.
+                // the key-wide unbind (unbind arg matches the observed wire
+                // form; see [`unbind_arg_for`]).
                 let removed = match self.control.list_binds() {
                     Ok(binds) if classify_binds(&binds, &spec.key) == BindClassification::Exact => {
-                        matches!(self.control.unbind(&spec), Ok(()))
+                        let arg = unbind_arg_for(&spec, &binds);
+                        let spec_for_unbind = SinkSpec {
+                            unbind_arg: arg,
+                            ..spec.clone()
+                        };
+                        matches!(self.control.unbind(&spec_for_unbind), Ok(()))
                     }
                     _ => false,
                 };
@@ -2642,7 +3100,12 @@ impl<R: Runtime> HotkeySinkManager<R> {
                             }
                             continue;
                         }
-                        match self.control.unbind(&spec) {
+                        let arg = unbind_arg_for(&spec, &binds);
+                        let spec_for_unbind = SinkSpec {
+                            unbind_arg: arg,
+                            ..spec.clone()
+                        };
+                        match self.control.unbind(&spec_for_unbind) {
                             Ok(()) => {
                                 info!("hotkey sink shutdown: removed owned sink {}", spec.display);
                                 state.desired.remove(key);
@@ -2927,6 +3390,9 @@ fn build_linux_sink_info(app: &AppHandle) -> HotkeySinkInfo {
             } else {
                 match info.compositor.as_str() {
                     "hyprland" => fill_hyprland_sink_info(&mut info, app, &binding),
+                    // Per-compositor config-line generators (Batch A §4.4);
+                    // sway stays banner-only until Batch B flips it to the
+                    // managed IPC sink.
                     "sway" | "niri" => {
                         let compositor = info.compositor.clone();
                         let line = ParsedBinding::parse(&binding).as_ref().and_then(|parsed| {
@@ -3108,6 +3574,16 @@ mod tests {
         fail_apply: Option<ControlError>,
         bind_calls: Vec<String>,
         unbind_calls: Vec<String>,
+        /// Probed version. `None` = the default, the host's verified
+        /// 0.51.1, so every pre-existing scenario exercises the Code path
+        /// with unchanged expectations.
+        version: Option<HyprlandVersion>,
+        /// `version()` fails with this flag until cleared.
+        fail_version: bool,
+        /// When > 0, the next N `bind` calls are accepted (hyprctl `ok`)
+        /// but NOT stored — the compositor-side "never stored" behavior
+        /// the 0.56.x regression exhibits; verification then sees Missing.
+        drop_next_binds: usize,
     }
 
     impl FakeControl {
@@ -3126,9 +3602,27 @@ mod tests {
         fn unbind_calls(&self) -> Vec<String> {
             self.inner.lock().unwrap().unbind_calls.clone()
         }
+        fn set_version(&self, version: Option<HyprlandVersion>) {
+            self.inner.lock().unwrap().version = version;
+        }
+        fn fail_version(&self, fail: bool) {
+            self.inner.lock().unwrap().fail_version = fail;
+        }
+        fn drop_next_binds(&self, n: usize) {
+            self.inner.lock().unwrap().drop_next_binds = n;
+        }
     }
 
     impl HyprlandControl for FakeControl {
+        fn version(&self) -> Result<HyprlandVersion, ControlError> {
+            let inner = self.inner.lock().unwrap();
+            if inner.fail_version {
+                return Err(ControlError::Unavailable(
+                    "fake version probe failure".to_string(),
+                ));
+            }
+            Ok(inner.version.unwrap_or((0, 51, 1)))
+        }
         fn list_binds(&self) -> Result<Vec<HyprBind>, ControlError> {
             let mut inner = self.inner.lock().unwrap();
             if let Some(e) = inner.fail_query.take() {
@@ -3143,11 +3637,20 @@ mod tests {
                 return Err(e);
             }
             inner.bind_calls.push(spec.runtime_bind.clone());
-            // Apply = add the exact sink bind for this key.
-            let (modmask, key, mouse) = parse_runtime_bind(&spec.runtime_bind);
+            // Scripted silent drop (0.56.x never-store behavior): hyprctl
+            // answers ok but the bind never appears.
+            if inner.drop_next_binds > 0 {
+                inner.drop_next_binds -= 1;
+                return Ok(());
+            }
+            // Apply = add the exact sink bind for this key (the fake stores
+            // the wire shape Hyprland reports: keysym name in `key`, xkb
+            // code in `keycode`, mirroring 0.51.1 `code:` behavior).
+            let (modmask, key, keycode, mouse) = parse_runtime_bind(&spec.runtime_bind);
             inner.binds.push(HyprBind {
                 modmask,
                 key,
+                keycode,
                 mouse,
                 non_consuming: false,
                 dispatcher: "exec".to_string(),
@@ -3162,10 +3665,19 @@ mod tests {
                 return Err(e);
             }
             inner.unbind_calls.push(spec.unbind_arg.clone());
-            let (modmask, key, mouse) = parse_runtime_bind(&spec.runtime_bind);
-            inner
-                .binds
-                .retain(|b| !(b.modmask == modmask && b.key == key && b.mouse == mouse));
+            // Parse the UNBIND argument (what real hyprctl sees): the key
+            // part may be `code:N` or a keysym name; removal matches the
+            // same-form bind for the key.
+            let (modmask, key, keycode, mouse) = parse_unbind_arg(&spec.unbind_arg);
+            inner.binds.retain(|b| {
+                !(b.modmask == modmask
+                    && b.mouse == mouse
+                    && if keycode != 0 {
+                        b.keycode == keycode
+                    } else {
+                        b.key == key && b.keycode == 0
+                    })
+            });
             Ok(())
         }
 
@@ -3174,14 +3686,16 @@ mod tests {
         }
     }
 
-    /// Parse `MODS, KEY, exec, /bin/true` back into a key triple (the fake
+    /// Parse `MODS, KEY, exec, /bin/true` back into a key tuple (the fake
     /// cannot reuse `HyprlandBind::from_parsed` because the runtime bind
     /// string uses Hyprland key names like `slash` that `hyprland_key`
-    /// doesn't map — it maps OUR raw tokens).
-    fn parse_runtime_bind(runtime_bind: &str) -> (u16, String, bool) {
+    /// doesn't map — it maps OUR raw tokens). `code:N` parses to the xkb
+    /// keycode with an empty key name, mirroring how 0.51.1 `binds -j`
+    /// reports code binds (`key: ""`, `keycode: N`).
+    fn parse_runtime_bind(runtime_bind: &str) -> (u16, String, u32, bool) {
         let parts: Vec<&str> = runtime_bind.split(',').map(|p| p.trim()).collect();
         let mods = parts[0];
-        let key = parts[1].to_string();
+        let key_part = parts[1];
         let mut modmask = 0u16;
         if mods.split_whitespace().any(|m| m == "SHIFT") {
             modmask |= 1;
@@ -3195,8 +3709,39 @@ mod tests {
         if mods.split_whitespace().any(|m| m == "SUPER") {
             modmask |= 64;
         }
-        let mouse = key.starts_with("mouse:");
-        (modmask, key, mouse)
+        if let Some(code) = key_part.strip_prefix("code:") {
+            let keycode = code.parse::<u32>().expect("fake bind code:N parses");
+            return (modmask, String::new(), keycode, false);
+        }
+        let mouse = key_part.starts_with("mouse:");
+        (modmask, key_part.to_string(), 0, mouse)
+    }
+
+    /// Parse `MODS, KEY` (the unbind argument) with the same rules as
+    /// [`parse_runtime_bind`] for the key part.
+    fn parse_unbind_arg(unbind_arg: &str) -> (u16, String, u32, bool) {
+        let parts: Vec<&str> = unbind_arg.split(',').map(|p| p.trim()).collect();
+        let mods = parts.first().copied().unwrap_or_default();
+        let key_part = parts.get(1).copied().unwrap_or_default();
+        let mut modmask = 0u16;
+        if mods.split_whitespace().any(|m| m == "SHIFT") {
+            modmask |= 1;
+        }
+        if mods.split_whitespace().any(|m| m == "CTRL") {
+            modmask |= 4;
+        }
+        if mods.split_whitespace().any(|m| m == "ALT") {
+            modmask |= 8;
+        }
+        if mods.split_whitespace().any(|m| m == "SUPER") {
+            modmask |= 64;
+        }
+        if let Some(code) = key_part.strip_prefix("code:") {
+            let keycode = code.parse::<u32>().expect("fake unbind code:N parses");
+            return (modmask, String::new(), keycode, false);
+        }
+        let mouse = key_part.starts_with("mouse:");
+        (modmask, key_part.to_string(), 0, mouse)
     }
 
     /// Recording registrar fake. Tracks `(id, raw)` pairs: real backends
@@ -3321,6 +3866,7 @@ mod tests {
         HyprBind {
             modmask: bind.modmask,
             key: bind.key,
+            keycode: 0,
             mouse: bind.mouse,
             non_consuming: false,
             dispatcher: "exec".to_string(),
@@ -3871,4 +4417,319 @@ mod tests {
             .iter()
             .any(|(id, _)| id == "push_to_talk"));
     }
+
+    // ==================================================================
+    // Batch A: version probe + code/keysym bind modes
+    // ==================================================================
+
+    /// A code-form exact sink `HyprBind` as 0.51.1 reports it
+    /// (`key: ""`, `keycode: <xkb>`).
+    fn exact_code_bind(raw: &str) -> HyprBind {
+        let spec = sink_spec_with_mode(raw, SinkBindMode::Code)
+            .expect("printable")
+            .expect("sink spec");
+        HyprBind {
+            modmask: spec.key.modmask,
+            key: String::new(),
+            keycode: spec.key.keycode,
+            mouse: false,
+            non_consuming: false,
+            dispatcher: "exec".to_string(),
+            arg: "/bin/true".to_string(),
+        }
+    }
+
+    #[test]
+    fn parse_hyprland_version_fixtures() {
+        // Host shape (verified live on 0.51.1).
+        assert_eq!(
+            parse_hyprland_version("Hyprland 0.51.1 built from branch main at ..."),
+            (0, 51, 1)
+        );
+        // Defensive: release-tag shape.
+        assert_eq!(
+            parse_hyprland_version("Hyprland, version 0.57.2"),
+            (0, 57, 2)
+        );
+        // Two-digit major and missing patch.
+        assert_eq!(parse_hyprland_version("Hyprland 1.0"), (1, 0, 0));
+        assert_eq!(
+            parse_hyprland_version("Hyprland 0.56.0 (2026-07-20)"),
+            (0, 56, 0)
+        );
+        // Garbage -> (0,0,0).
+        assert_eq!(parse_hyprland_version(""), (0, 0, 0));
+        assert_eq!(
+            parse_hyprland_version("fatal: not a hyprland output"),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            parse_hyprland_version("Hyprland, version unknown"),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn sink_bind_mode_matrix() {
+        // Verified live: <0.56.0 binds by code.
+        assert_eq!(sink_bind_mode((0, 51, 1)), SinkBindMode::Code);
+        assert_eq!(sink_bind_mode((0, 41, 0)), SinkBindMode::Code);
+        // Regression window: keysym only.
+        assert_eq!(sink_bind_mode((0, 56, 0)), SinkBindMode::Keysym);
+        assert_eq!(sink_bind_mode((0, 56, 1)), SinkBindMode::Keysym);
+        assert_eq!(sink_bind_mode((0, 56, 2)), SinkBindMode::Keysym);
+        assert_eq!(sink_bind_mode((0, 56, 99)), SinkBindMode::Keysym);
+        // >=0.57: Keysym FOR NOW (plan §9: flip to Code only with the §8
+        // VM binds-JSON evidence; the CKey refactor changed the shape).
+        assert_eq!(sink_bind_mode((0, 57, 0)), SinkBindMode::Keysym);
+        assert_eq!(sink_bind_mode((0, 57, 2)), SinkBindMode::Keysym);
+        assert_eq!(sink_bind_mode((1, 0, 0)), SinkBindMode::Keysym);
+        // Unparsable: fail toward today's behavior.
+        assert_eq!(sink_bind_mode((0, 0, 0)), SinkBindMode::Keysym);
+    }
+
+    #[test]
+    fn xkb_code_offset() {
+        // xkb = evdev + 8; omarchy's SUPER+1..0 anchor (KEY_1 evdev=2 ->
+        // xkb=10) and the slash anchor.
+        assert_eq!(xkb_code(53), 61);
+        assert_eq!(xkb_code(2), 10);
+        assert_eq!(xkb_code(0), 8);
+    }
+
+    #[test]
+    fn code_bind_args_fixtures() {
+        // Code form (plan §4.2 fixture strings).
+        assert_eq!(
+            hyprland_code_bind_arg("SUPER", 61),
+            "SUPER, code:61, exec, /bin/true"
+        );
+        // Keysym form unchanged from today.
+        assert_eq!(
+            hyprland_keysym_bind_arg("SUPER", "slash"),
+            "SUPER, slash, exec, /bin/true"
+        );
+
+        // Full spec fixtures: `super+/` in Code mode.
+        let spec = sink_spec_with_mode("super+/", SinkBindMode::Code)
+            .expect("ok")
+            .expect("printable");
+        assert_eq!(spec.runtime_bind, "SUPER, code:61, exec, /bin/true");
+        assert_eq!(spec.unbind_arg, "SUPER, code:61");
+        assert_eq!(spec.mode, SinkBindMode::Code);
+        assert_eq!(spec.key.keycode, 61);
+        assert_eq!(spec.display, "SUPER+slash");
+
+        // Keysym mode: today's exact strings.
+        let keysym = sink_spec_with_mode("super+/", SinkBindMode::Keysym)
+            .expect("ok")
+            .expect("printable");
+        assert_eq!(keysym.runtime_bind, "SUPER, slash, exec, /bin/true");
+        assert_eq!(keysym.unbind_arg, "SUPER, slash");
+        assert_eq!(keysym.mode, SinkBindMode::Keysym);
+        // Wire-form identities differ across modes: the keysym spec's key
+        // carries the keysym name with keycode 0 (cross-form resolution
+        // happens at classification, not identity).
+        assert_eq!(keysym.key.keycode, 0);
+        assert_eq!(keysym.key.key, "slash");
+        assert_eq!(spec.key.key, "slash", "name kept for display/cross-form");
+
+        // A stable-position digit: super+1 -> code:11 (KEY_1 evdev=2+9? no:
+        // KEY_1=2 -> xkb=10 is 1; SUPER+1 binds code:10 per omarchy).
+        let one = sink_spec_with_mode("super+1", SinkBindMode::Code)
+            .expect("ok")
+            .expect("printable");
+        assert_eq!(one.runtime_bind, "SUPER, code:10, exec, /bin/true");
+
+        // Mouse bindings are not printable: no sink spec at all (unchanged).
+        assert!(sink_spec_with_mode("super+mouseleft", SinkBindMode::Code)
+            .expect("ok")
+            .is_none());
+    }
+
+    #[test]
+    fn bind_matches_code_and_keysym_forms() {
+        // Code-form identity: the 0.51.1 `key:""` shape.
+        let code_key = sink_spec_with_mode("super+/", SinkBindMode::Code)
+            .expect("ok")
+            .expect("spec")
+            .key;
+        let code_bind_051 = HyprBind {
+            modmask: 64,
+            key: String::new(),
+            keycode: 61,
+            mouse: false,
+            non_consuming: false,
+            dispatcher: "exec".to_string(),
+            arg: "/bin/true".to_string(),
+        };
+        assert!(bind_matches(&code_bind_051, &code_key));
+        // A DIFFERENT keycode does not match even with equal modmask.
+        let other_code = HyprBind {
+            keycode: 60,
+            ..code_bind_051.clone()
+        };
+        assert!(!bind_matches(&other_code, &code_key));
+
+        // Keysym-form identity.
+        let keysym_key = sink_spec_with_mode("super+/", SinkBindMode::Keysym)
+            .expect("ok")
+            .expect("spec")
+            .key;
+        let keysym_bind = exact_bind("super+/");
+        assert!(bind_matches(&keysym_bind, &keysym_key));
+        // A code bind does NOT match a keysym-form identity through
+        // bind_matches (cross-form resolution is classify_binds' job).
+        assert!(!bind_matches(&code_bind_051, &keysym_key));
+        // A code bind on a DIFFERENT physical key never matches either.
+        let other_position = HyprBind {
+            keycode: 60,
+            ..code_bind_051.clone()
+        };
+        assert!(!bind_matches(&other_position, &keysym_key));
+
+    }
+
+    #[test]
+    fn ensure_code_mode_adopt_apply_conflict() {
+        let h = Harness::hyprland_no_monitor();
+        // The fake reports the host's verified 0.51.1 -> Code mode expected.
+
+        // (adopt) A pre-existing exact CODE bind is adopted as External.
+        h.control.set_binds(vec![exact_code_bind("super+/")]);
+        let receipt = h
+            .manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect("adopt code bind");
+        assert!(receipt.adopted);
+        assert!(!receipt.created);
+        assert!(h.control.bind_calls().is_empty());
+
+        // (apply) A missing code bind is applied with the `code:61` string
+        // and verified against the fake's `keycode:61` fixture shape.
+        h.control.set_binds(vec![]);
+        let h2 = Harness::hyprland_no_monitor();
+        let receipt = h2
+            .manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect("apply code bind");
+        assert!(receipt.created);
+        assert_eq!(
+            h2.control.bind_calls().as_slice(),
+            &["SUPER, code:61, exec, /bin/true".to_string()]
+        );
+
+        // (conflict) A foreign same-form bind fails ensure closed with an
+        // actionable message (the cross-form same-key case lands with the
+        // dedicated conflict detection).
+        let h3 = Harness::hyprland_no_monitor();
+        h3.control.set_binds(vec![conflict_bind("super+/")]);
+        let err = h3
+            .manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect_err("same-form same-key conflict must fail closed");
+        let safety = err.safety().expect("safety");
+        assert_eq!(safety.code, HotkeySafetyCode::Conflict);
+        assert_eq!(
+            safety.conflicting_action.as_deref(),
+            Some("spawn /usr/bin/other-app")
+        );
+        assert!(h3.control.bind_calls().is_empty(), "nothing applied");
+    }
+
+    #[test]
+    fn code_verify_failure_retries_keysym_once() {
+        // Code apply verifies Missing once (the 0.56.x never-store
+        // behavior, scripted with drop_next_binds) -> the Keysym spec is
+        // retried, recorded in DesiredSink, and unbind uses the Keysym arg.
+        let h = Harness::hyprland_no_monitor();
+        h.control.drop_next_binds(1);
+
+        let outcome = h
+            .manager
+            .register_checked(&binding("transcribe", "super+/"));
+        assert!(outcome.is_ok(), "keysym retry must rescue: {outcome:?}");
+        assert_eq!(
+            h.control.bind_calls().as_slice(),
+            &[
+                "SUPER, code:61, exec, /bin/true".to_string(),
+                "SUPER, slash, exec, /bin/true".to_string(),
+            ],
+            "code apply then one keysym retry"
+        );
+        // DesiredSink records the APPLIED (keysym) spec so unbind uses the
+        // keysym arg.
+        {
+            let state = h.manager.inner.lock().unwrap();
+            let desired = state.desired.values().next().expect("desired recorded");
+            assert_eq!(desired.spec.mode, SinkBindMode::Keysym);
+            assert_eq!(desired.spec.unbind_arg, "SUPER, slash");
+        }
+        // Shutdown unbinds with the KEYSYM arg (the applied form).
+        h.manager.shutdown();
+        assert_eq!(
+            h.control.unbind_calls().as_slice(),
+            &["SUPER, slash".to_string()]
+        );
+    }
+
+    #[test]
+    fn code_verify_second_failure_blocks() {
+        // Both forms failing = the normal Blocked path (no extra loops).
+        let h = Harness::hyprland_no_monitor();
+        // BOTH applies drop silently: code verification Missing, then the
+        // keysym retry also never verifies.
+        h.control.drop_next_binds(2);
+        let outcome = h
+            .manager
+            .register_checked(&binding("transcribe", "super+/"));
+        let err = outcome.expect_err("second failure must block");
+        assert_eq!(
+            err.safety().expect("safety").code,
+            HotkeySafetyCode::VerificationFailed
+        );
+        // Exactly two applies happened (code + one keysym retry): bounded.
+        assert_eq!(h.control.bind_calls().len(), 2);
+    }
+
+    #[test]
+    fn version_probe_error_falls_back_to_keysym() {
+        let h = Harness::hyprland_no_monitor();
+        h.control.fail_version(true);
+        let receipt = h
+            .manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect("probe failure falls back to keysym, ensure succeeds");
+        assert!(receipt.created);
+        // The applied bind is the KEYSYM form.
+        assert_eq!(
+            h.control.bind_calls().as_slice(),
+            &["SUPER, slash, exec, /bin/true".to_string()]
+        );
+    }
+
+    #[test]
+    fn code_bind_observed_requires_code_form() {
+        // The Code-mode verification assertion: classification can be
+        // satisfied by a same-key keysym bind, but that is not OUR bind.
+        let spec = sink_spec_with_mode("super+/", SinkBindMode::Code)
+            .expect("ok")
+            .expect("spec");
+        let keysym_same_key = HyprBind {
+            modmask: 64,
+            key: "slash".to_string(),
+            keycode: 0,
+            mouse: false,
+            non_consuming: false,
+            dispatcher: "exec".to_string(),
+            arg: "/bin/true".to_string(),
+        };
+        assert!(!code_bind_observed(&[keysym_same_key], &spec));
+        assert!(code_bind_observed(&[exact_code_bind("super+/")], &spec));
+    }
+
+    // ==================================================================
+    // Batch A: fail-closed gate + config-line generators
+    // ==================================================================
+
 }

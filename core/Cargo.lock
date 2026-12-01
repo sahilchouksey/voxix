@@ -6947,6 +6947,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -7536,6 +7537,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "ashpd",
  "async-channel",
  "axum",
  "base64 0.22.1",
@@ -8990,6 +8992,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

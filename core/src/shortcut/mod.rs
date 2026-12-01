@@ -9,6 +9,7 @@
 //! The active implementation is determined by the `keyboard_implementation`
 //! setting and can be changed at runtime.
 
+mod compositor_sink;
 mod handler;
 pub mod linux_hotkey_sink;
 #[cfg(target_os = "linux")]

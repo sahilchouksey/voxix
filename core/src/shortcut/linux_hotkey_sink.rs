@@ -137,6 +137,13 @@ impl HotkeySafetyError {
             retryable,
         }
     }
+
+    /// Override the detected compositor name (drivers other than the
+    /// Hyprland default).
+    fn with_compositor(mut self, compositor: &str) -> Self {
+        self.compositor = compositor.to_string();
+        self
+    }
 }
 
 /// Payload of the `hotkey-safety-changed` event (the spec's
@@ -1405,6 +1412,8 @@ use tauri::{Emitter as _, Runtime};
 
 use crate::settings::ShortcutBinding;
 
+use super::compositor_sink::{CompositorSinkDriver, DriverEvent, EnsureReceiptKind};
+
 /// Failure of a hyprctl operation, classified for the safety codes.
 #[derive(Debug)]
 pub(crate) enum ControlError {
@@ -1689,6 +1698,93 @@ impl HyprlandControl for HyprctlControl {
 }
 
 // ============================================================================
+// Compositor sink driver (Batch B): Hyprland driver over HyprlandControl
+// ============================================================================
+
+/// Hyprland implementation of the compositor-agnostic driver contract.
+/// The manager keeps the state machine and every bookkeeping decision
+/// (ownership classification, the bounded Keysym fallback retry, Code-mode
+/// verification); the driver wraps the [`HyprlandControl`] seam so the
+/// manager can be driven by any compositor backend. Hyprland behavior is
+/// unchanged: `remove` runs the same key-wide unbind, `health_check` runs
+/// the same fresh-query classification, and `next_event` translates the
+/// `configreloaded>>` socket line into [`DriverEvent::ConfigReloaded`].
+pub(crate) struct HyprlandDriver {
+    control: Arc<dyn HyprlandControl>,
+}
+
+impl HyprlandDriver {
+    pub(crate) fn new(control: Arc<dyn HyprlandControl>) -> Self {
+        Self { control }
+    }
+
+    /// Access the underlying control seam (the manager's spec-mode probe,
+    /// ensure, verification, and the diagnostic/info flows still need the
+    /// Hyprland query/bind surface).
+    pub(crate) fn control(&self) -> &Arc<dyn HyprlandControl> {
+        &self.control
+    }
+}
+
+impl CompositorSinkDriver for HyprlandDriver {
+    fn compositor(&self) -> &'static str {
+        "hyprland"
+    }
+
+    fn ensure(&self, spec: &SinkSpec) -> Result<EnsureReceiptKind, HotkeySafetyError> {
+        // Hyprland ensure is classification-driven (adopt-external /
+        // apply-owned / conflict with the bounded Keysym fallback), which is
+        // manager state work; it stays in `ensure_key_locked` operating on
+        // the control seam below. Only sway implements a fully
+        // driver-contained ensure.
+        let _ = spec;
+        unreachable!("Hyprland ensure runs through HotkeySinkManager::ensure_key_locked")
+    }
+
+    fn remove(&self, spec: &SinkSpec) -> Result<(), String> {
+        self.control.unbind(spec).map_err(|e| e.message())
+    }
+
+    fn health_check(&self, owned: &[SinkSpec]) -> Vec<SinkKey> {
+        // One fresh query over every desired key; each mismatch must be
+        // re-ensured. A failed query reports ALL owned keys (fail closed:
+        // the manager reconciles them into Blocked).
+        match self.control.list_binds() {
+            Ok(binds) => owned
+                .iter()
+                .filter(|spec| classify_binds(&binds, &spec.key) != BindClassification::Exact)
+                .map(|spec| spec.key.clone())
+                .collect(),
+            Err(_) => owned.iter().map(|spec| spec.key.clone()).collect(),
+        }
+    }
+
+    fn next_event(&self) -> Result<Option<DriverEvent>, ()> {
+        // The raw socket line carries `name>>payload`; only a config reload
+        // reconciles (all other Hyprland events are ignored, as before).
+        self.control.next_event().map(|line| {
+            line.filter(|line| {
+                line.split_once(">>")
+                    .is_some_and(|(name, _)| name == "configreloaded")
+            })
+            .map(|_| DriverEvent::ConfigReloaded)
+        })
+    }
+
+    fn reconcile(&self, specs: &[SinkSpec]) -> Vec<Result<EnsureReceiptKind, HotkeySafetyError>> {
+        // Same containment as `ensure`: the manager's reconcile path
+        // (`reclassify_locked`) does classification + ownership work against
+        // the control seam, so a driver-level reconcile has nothing to add.
+        let _ = specs;
+        unreachable!("Hyprland reconcile runs through HotkeySinkManager::reconcile_locked")
+    }
+
+    fn hyprland_control(&self) -> Option<Arc<dyn HyprlandControl>> {
+        Some(self.control.clone())
+    }
+}
+
+// ============================================================================
 // Backend registrar / event emitter seams (production + test fakes)
 // ============================================================================
 
@@ -1821,7 +1917,10 @@ pub struct HotkeySinkManager<R: Runtime = tauri::Wry> {
     app: AppHandle<R>,
     inner: Mutex<SinkState>,
     stop: Arc<AtomicBool>,
-    control: Arc<dyn HyprlandControl>,
+    /// The compositor driver behind this manager (Hyprland today; sway when
+    /// the sway driver is selected). Hyprland-specific work still goes
+    /// through [`HyprlandDriver::control`].
+    driver: Arc<dyn CompositorSinkDriver>,
     registrar: Arc<dyn ShortcutRegistrar<R>>,
     emitter: Arc<dyn SafetyEmitter<R>>,
     monitor: Mutex<Option<JoinHandle<()>>>,
@@ -1838,11 +1937,12 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// primitives dispatch into the Wry-bound backends.
     pub fn new(app: AppHandle<tauri::Wry>) -> Arc<HotkeySinkManager<tauri::Wry>> {
         let control: Arc<dyn HyprlandControl> = Arc::new(HyprctlControl::default());
+        let driver: Arc<dyn CompositorSinkDriver> = Arc::new(HyprlandDriver::new(control));
         let registrar: Arc<dyn ShortcutRegistrar<tauri::Wry>> = Arc::new(BackendRegistrar);
         let emitter: Arc<dyn SafetyEmitter<tauri::Wry>> = Arc::new(AppEmitter);
         HotkeySinkManager::<tauri::Wry>::spawn(
             app,
-            control,
+            driver,
             registrar,
             emitter,
             PlatformProbe::Auto,
@@ -1871,9 +1971,10 @@ impl<R: Runtime> HotkeySinkManager<R> {
         backoff: Vec<Duration>,
         start_monitor: bool,
     ) -> Arc<Self> {
+        let driver: Arc<dyn CompositorSinkDriver> = Arc::new(HyprlandDriver::new(control));
         Self::spawn(
             app,
-            control,
+            driver,
             registrar,
             emitter,
             platform,
@@ -1884,7 +1985,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
 
     fn spawn(
         app: AppHandle<R>,
-        control: Arc<dyn HyprlandControl>,
+        driver: Arc<dyn CompositorSinkDriver>,
         registrar: Arc<dyn ShortcutRegistrar<R>>,
         emitter: Arc<dyn SafetyEmitter<R>>,
         platform: PlatformProbe,
@@ -1895,7 +1996,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
             app,
             inner: Mutex::new(SinkState::default()),
             stop: Arc::new(AtomicBool::new(false)),
-            control,
+            driver,
             registrar,
             emitter,
             monitor: Mutex::new(None),
@@ -1908,11 +2009,11 @@ impl<R: Runtime> HotkeySinkManager<R> {
         });
         if start_monitor && manager.applies() {
             let stop = manager.stop.clone();
-            let control = manager.control.clone();
+            let driver = manager.driver.clone();
             let worker = manager.clone();
             if let Ok(handle) = std::thread::Builder::new()
                 .name("hotkey-sink-monitor".into())
-                .spawn(move || monitor_loop(worker, control, stop))
+                .spawn(move || monitor_loop(worker, driver, stop))
             {
                 *manager.monitor.lock().unwrap() = Some(handle);
             }
@@ -1928,6 +2029,21 @@ impl<R: Runtime> HotkeySinkManager<R> {
             PlatformProbe::Unaffected => false,
             PlatformProbe::Auto => wayland_session() && detect_compositor() == "hyprland",
         }
+    }
+
+    /// The Hyprland control seam behind this manager's driver. Manager
+    /// flows that are inherently Hyprland-shaped (the version-probed spec
+    /// mode, classification-driven ensure/verify, diagnostic apply/remove)
+    /// keep operating on it directly; only the driver-agnostic seams
+    /// (`remove`, `health_check`, `next_event`) route through
+    /// [`CompositorSinkDriver`].
+    fn hypr_control(&self) -> Arc<dyn HyprlandControl> {
+        // The manager is only ever constructed with a HyprlandDriver today
+        // (sway gets its own contained driver with no manager-state reuse).
+        // Reaching through the driver keeps a single source of control.
+        self.driver
+            .hyprland_control()
+            .expect("manager driver is a HyprlandDriver")
     }
 
     /// True while at least one sink-backed binding is tracked (gates the
@@ -1977,7 +2093,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
         if !self.applies() {
             return Ok(None);
         }
-        let mode = match self.control.version() {
+        let mode = match self.hypr_control().version() {
             Ok(version) => {
                 let mode = sink_bind_mode(version);
                 debug!(
@@ -2042,7 +2158,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
             });
         }
 
-        match self.control.list_binds() {
+        match self.hypr_control().list_binds() {
             Err(ControlError::Unavailable(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
                 HotkeySafetyCode::HyprctlUnavailable,
                 binding_id,
@@ -2097,7 +2213,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                     })
                 }
                 BindClassification::Missing => {
-                    if let Err(e) = self.control.bind(&spec) {
+                    if let Err(e) = self.hypr_control().bind(&spec) {
                         return Err(SinkError::Safety(HotkeySafetyError::new(
                             HotkeySafetyCode::ApplyFailed,
                             binding_id,
@@ -2126,7 +2242,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                             );
                             let keysym_spec = sink_spec_with_mode(raw, SinkBindMode::Keysym)?
                                 .expect("printable key has a keysym spec");
-                            if let Err(apply_err) = self.control.bind(&keysym_spec) {
+                            if let Err(apply_err) = self.hypr_control().bind(&keysym_spec) {
                                 return Err(SinkError::Safety(HotkeySafetyError::new(
                                     HotkeySafetyCode::ApplyFailed,
                                     binding_id,
@@ -2232,7 +2348,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
             if attempt > 0 {
                 std::thread::sleep(VERIFY_DELAY);
             }
-            match self.control.list_binds() {
+            match self.hypr_control().list_binds() {
                 Ok(binds) => match classify_binds(&binds, &spec.key) {
                     BindClassification::Exact => {
                         if spec.mode == SinkBindMode::Code && !code_bind_observed(&binds, spec) {
@@ -2332,14 +2448,14 @@ impl<R: Runtime> HotkeySinkManager<R> {
             // Fresh exact + no-conflict verification immediately before
             // the key-wide unbind (unbind arg matches the observed wire
             // form; see [`unbind_arg_for`]).
-            let removed = match self.control.list_binds() {
+            let removed = match self.hypr_control().list_binds() {
                 Ok(binds) if classify_binds(&binds, key) == BindClassification::Exact => {
                     let arg = unbind_arg_for(&spec, &binds);
                     let spec_for_unbind = SinkSpec {
                         unbind_arg: arg,
                         ..spec
                     };
-                    matches!(self.control.unbind(&spec_for_unbind), Ok(()))
+                    matches!(self.hypr_control().unbind(&spec_for_unbind), Ok(()))
                 }
                 _ => false,
             };
@@ -2486,7 +2602,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
             });
         }
 
-        match self.control.list_binds() {
+        match self.hypr_control().list_binds() {
             Err(ControlError::Unavailable(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
                 HotkeySafetyCode::HyprctlUnavailable,
                 "diagnostic",
@@ -2531,7 +2647,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                     })
                 }
                 BindClassification::Missing => {
-                    if let Err(e) = self.control.bind(&spec) {
+                    if let Err(e) = self.hypr_control().bind(&spec) {
                         return Err(SinkError::Safety(HotkeySafetyError::new(
                             HotkeySafetyCode::ApplyFailed,
                             "diagnostic",
@@ -2652,14 +2768,14 @@ impl<R: Runtime> HotkeySinkManager<R> {
                 // Fresh exact + no-conflict verification immediately before
                 // the key-wide unbind (unbind arg matches the observed wire
                 // form; see [`unbind_arg_for`]).
-                let removed = match self.control.list_binds() {
+                let removed = match self.hypr_control().list_binds() {
                     Ok(binds) if classify_binds(&binds, &spec.key) == BindClassification::Exact => {
                         let arg = unbind_arg_for(&spec, &binds);
                         let spec_for_unbind = SinkSpec {
                             unbind_arg: arg,
                             ..spec.clone()
                         };
-                        matches!(self.control.unbind(&spec_for_unbind), Ok(()))
+                        matches!(self.hypr_control().unbind(&spec_for_unbind), Ok(()))
                     }
                     _ => false,
                 };
@@ -2997,7 +3113,10 @@ impl<R: Runtime> HotkeySinkManager<R> {
             reason,
             ReconcileReason::ConfigReloaded | ReconcileReason::Reconnect
         );
-        let binds = match pre.map(Ok).unwrap_or_else(|| self.control.list_binds()) {
+        let binds = match pre
+            .map(Ok)
+            .unwrap_or_else(|| self.hypr_control().list_binds())
+        {
             Ok(binds) => binds,
             Err(e) => {
                 // Fail closed: the sinks cannot be verified, so no listener
@@ -3204,7 +3323,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                 Ok(())
             }
             BindClassification::Missing => {
-                if let Err(e) = self.control.bind(&spec) {
+                if let Err(e) = self.hypr_control().bind(&spec) {
                     return Err(HotkeySafetyError::new(
                         HotkeySafetyCode::ApplyFailed,
                         id,
@@ -3275,7 +3394,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
             if state.suspended || !Self::has_desired_sinks(&state) {
                 None
             } else {
-                match self.control.list_binds() {
+                match self.hypr_control().list_binds() {
                     Ok(binds) => {
                         let mismatched = state
                             .desired
@@ -3377,7 +3496,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
             .map(|(key, _)| key.clone())
             .collect();
         if !owned.is_empty() {
-            match self.control.list_binds() {
+            match self.hypr_control().list_binds() {
                 Ok(binds) => {
                     for key in &owned {
                         let Some(spec) = state.desired.get(key).map(|d| d.spec.clone()) else {
@@ -3395,7 +3514,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                             unbind_arg: arg,
                             ..spec.clone()
                         };
-                        match self.control.unbind(&spec_for_unbind) {
+                        match self.hypr_control().unbind(&spec_for_unbind) {
                             Ok(()) => {
                                 info!("hotkey sink shutdown: removed owned sink {}", spec.display);
                                 state.desired.remove(key);
@@ -3471,16 +3590,17 @@ fn sleep_stoppable(stop: &AtomicBool, duration: Duration) -> bool {
     false
 }
 
-/// Monitor thread: follow the Hyprland event socket. `configreloaded`
-/// triggers the full fail-closed reconcile; the 60 s health check is
-/// time-based and runs regardless of event traffic (a busy session would
-/// otherwise starve it indefinitely, leaving a vanished sink — including an
-/// adopted external one — silently leaky); disconnects fail closed and
-/// reconnect with bounded backoff (1, 2, 5, 15 s while shortcuts are
-/// initialized), reconciling before re-registration.
+/// Monitor thread: follow the compositor driver's lifecycle events. A
+/// config reload (`configreloaded>>` on Hyprland, the workspace::reload
+/// IPC event on sway) triggers the full fail-closed reconcile; the 60 s
+/// health check is time-based and runs regardless of event traffic (a busy
+/// session would otherwise starve it indefinitely, leaving a vanished sink
+/// — including an adopted external one — silently leaky); disconnects fail
+/// closed and reconnect with bounded backoff (1, 2, 5, 15 s while
+/// shortcuts are initialized), reconciling before re-registration.
 fn monitor_loop<R: Runtime>(
     manager: Arc<HotkeySinkManager<R>>,
-    control: Arc<dyn HyprlandControl>,
+    driver: Arc<dyn CompositorSinkDriver>,
     stop: Arc<AtomicBool>,
 ) {
     let mut backoff_idx = 0usize;
@@ -3490,23 +3610,28 @@ fn monitor_loop<R: Runtime>(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match control.next_event() {
-            Ok(Some(line)) => {
+        match driver.next_event() {
+            Ok(Some(event)) => {
                 backoff_idx = 0;
                 if reconnecting {
                     reconnecting = false;
                     last_health = std::time::Instant::now();
-                    info!("hotkey sink monitor: reconnected to the Hyprland event socket; reconciling");
+                    info!(
+                        "hotkey sink monitor: reconnected to the {} event stream; reconciling",
+                        driver.compositor()
+                    );
                     manager.reconcile_active_shortcuts(ReconcileReason::Reconnect);
                 }
-                if let Some(event) = line.split_once(">>").map(|(name, _)| name) {
-                    if event == "configreloaded" {
-                        debug!("hotkey sink monitor: configreloaded; reconciling");
+                match event {
+                    DriverEvent::ConfigReloaded => {
+                        debug!(
+                            "hotkey sink monitor: {} config reload; reconciling",
+                            driver.compositor()
+                        );
                         manager.reconcile_active_shortcuts(ReconcileReason::ConfigReloaded);
                     }
-                    // All other Hyprland events are ignored.
                 }
-                // The event socket is alive; run the health check when its
+                // The event stream is alive; run the health check when its
                 // interval elapsed regardless of event traffic, so a vanished
                 // sink (including an adopted external) is re-ensured and a
                 // failed re-ensure lands in the Blocked banner state instead
@@ -3526,7 +3651,10 @@ fn monitor_loop<R: Runtime>(
                 manager.check_health();
             }
             Err(()) => {
-                warn!("hotkey sink monitor: Hyprland event socket disconnected; failing closed");
+                warn!(
+                    "hotkey sink monitor: {} event stream disconnected; failing closed",
+                    driver.compositor()
+                );
                 manager.handle_disconnect();
                 if !manager.has_active_sinks() {
                     // Nothing to protect right now: stay alive with a light
@@ -5254,5 +5382,143 @@ mod tests {
         assert!(blocked_hint_line("labwc", "super+/").is_some());
         assert!(blocked_hint_line("wayfire", "super+/").is_some());
         assert!(blocked_hint_line("niri", "super+/").is_some());
+    }
+
+    // ==================================================================
+    // Batch B: driver extraction — Hyprland behavior unchanged
+    // ==================================================================
+
+    #[test]
+    fn hyprland_behavior_unchanged() {
+        // Replay-diff of the full sink lifecycle (apply → verify → reload →
+        // unbind) over FakeControl: the emitted control-call and
+        // listener-event sequences must equal the pre-extraction fixture.
+        let h = Harness::hyprland_no_monitor();
+
+        // 1. Initial registration: exactly one code-form apply (0.51.1
+        //    probes Code), then the listener registers.
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial registration");
+        assert_eq!(
+            h.control.bind_calls().as_slice(),
+            &["SUPER, code:61, exec, /bin/true".to_string()],
+            "apply sequence fixture (0.51.1 Code mode)"
+        );
+        assert_eq!(
+            h.registrar.registered().as_slice(),
+            &[("transcribe".to_string(), "super+/".to_string())],
+            "listener registration fixture"
+        );
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(matches!(
+                state.desired.values().next().expect("tracked").ownership,
+                SinkOwnership::Owned { .. }
+            ));
+        }
+
+        // 2. Config reload wipes runtime binds: the full reconcile
+        //    re-applies (idempotent overwrite on the real compositor) and
+        //    emits exactly one Healthy event.
+        h.control.set_binds(vec![]);
+        h.emitter.clear();
+        h.manager
+            .reconcile_active_shortcuts(ReconcileReason::ConfigReloaded);
+        assert_eq!(
+            h.control.bind_calls().as_slice(),
+            &[
+                "SUPER, code:61, exec, /bin/true".to_string(),
+                "SUPER, code:61, exec, /bin/true".to_string(),
+            ],
+            "reload reconcile re-applies the same code bind"
+        );
+        let events = h.emitter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, HotkeySafetyStatus::Healthy);
+        assert_eq!(
+            events[0].affected_binding_ids,
+            vec!["transcribe".to_string()]
+        );
+        assert!(events[0].error.is_none());
+
+        // 3. Unregistration releases the owned reference and unbinds with
+        //    the applied (code) form.
+        h.manager
+            .unregister_checked(&binding("transcribe", "super+/"))
+            .expect("unregister");
+        assert_eq!(
+            h.control.unbind_calls().as_slice(),
+            &["SUPER, code:61".to_string()],
+            "unbind sequence fixture"
+        );
+        assert!(h.registrar.registered().is_empty());
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(state.desired.is_empty());
+        }
+
+        // 4. Adopt-external path: a pre-existing exact sink is adopted and
+        //    never removed (no bind/unbind traffic at all).
+        let h2 = Harness::hyprland_no_monitor();
+        h2.control.set_binds(vec![exact_bind("super+/")]);
+        h2.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("adopt external");
+        assert!(h2.control.bind_calls().is_empty());
+        h2.manager.shutdown();
+        assert!(h2.control.unbind_calls().is_empty(), "external is kept");
+
+        // 5. Health-check mismatch heal: drift triggers exactly one
+        //    re-apply + Healthy emission (RC9 time-based contract is driven
+        //    by the manager; the check itself runs the same fresh query).
+        let h3 = Harness::hyprland_no_monitor();
+        h3.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial");
+        h3.control.set_binds(vec![]);
+        h3.emitter.clear();
+        h3.manager.check_health();
+        assert_eq!(
+            h3.control.bind_calls().len(),
+            2,
+            "drift heal re-applies once"
+        );
+        assert_eq!(
+            h3.emitter.events().last().expect("heal event").status,
+            HotkeySafetyStatus::Healthy
+        );
+
+        // 6. Driver seams: compositor name, event translation, health
+        //    fallback to all-owned on query failure.
+        let driver = h3.manager.driver.clone();
+        assert_eq!(driver.compositor(), "hyprland");
+        assert!(driver.next_event().is_err(), "FakeControl has no socket");
+        let owned = vec![sink_spec_with_mode("super+/", SinkBindMode::Code)
+            .expect("spec")
+            .expect("printable")];
+        h3.control.fail_query(Some(ControlError::Unavailable(
+            "fake query failure".to_string(),
+        )));
+        assert_eq!(driver.health_check(&owned).len(), 1, "fail closed");
+        h3.control.fail_query(None);
+        // The heal re-applied the bind in step 5, so the fake now reports
+        // the exact code bind: healthy.
+        let binds_after_heal = h3.control.list_binds().expect("fake query");
+        assert_eq!(
+            classify_binds(&binds_after_heal, &owned[0].key),
+            BindClassification::Exact,
+            "the heal re-applied the code bind (keycode 61, key empty)"
+        );
+        assert!(driver.health_check(&owned).is_empty(), "exact = healthy");
+        h3.control.set_binds(vec![]);
+        assert_eq!(
+            driver.health_check(&owned).len(),
+            1,
+            "missing bind is a mismatch"
+        );
+        // The driver exposes the Hyprland control seam for the manager's
+        // Hyprland-shaped flows; a sway driver must not.
+        assert!(driver.hyprland_control().is_some());
     }
 }

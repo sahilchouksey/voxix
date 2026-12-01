@@ -16,7 +16,7 @@ pub mod rdev_backend;
 pub mod tauri_impl;
 pub mod voxix_keys;
 
-use log::{error, warn};
+use log::{error, info, warn};
 use serde::Serialize;
 use specta::Type;
 #[cfg(target_os = "linux")]
@@ -173,14 +173,74 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
     register_shortcut_unchecked(app, &binding)
 }
 
+/// The fail-closed gate for printable-key bindings on Wayland compositors
+/// without a consumption path (manager absent): classify the session and,
+/// when nothing can consume the key, emit the Blocked banner and return the
+/// command error. Returns `Some(error_message)` when blocked, `None` when
+/// the binding may proceed.
+#[cfg(target_os = "linux")]
+fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Option<String> {
+    use linux_hotkey_sink::{
+        blocked_hint_line, blocked_no_sink_message, classify_sink_support, detect_compositor,
+        emit_gate_blocked, is_printable_key, SinkSupport,
+    };
+
+    // Gate only printable-key bindings: modifier-only and named non-text
+    // keys keep the existing behavior everywhere.
+    if !is_printable_key(&binding.current_binding) {
+        return None;
+    }
+    let wayland = crate::utils::is_wayland();
+    let compositor = detect_compositor();
+    let support = classify_sink_support("auto", &compositor, wayland);
+    let message = match support {
+        // Hyprland with no manager state is a pre-setup race, not an
+        // unsupported session: let the unchecked path register (same as
+        // today) rather than block on our own initialization order.
+        SinkSupport::HyprlandSink => return None,
+        // Batches B/C land here: log the coming mechanism, behave as
+        // Blocked-with-hint until then.
+        SinkSupport::SwaySink => {
+            info!("sway IPC sink lands in a later batch; blocking printable binding until then");
+            blocked_no_sink_message("sway", &binding.current_binding)
+        }
+        SinkSupport::Portal => {
+            info!("GlobalShortcuts portal lands in a later batch; blocking printable binding until then");
+            blocked_no_sink_message(&compositor, &binding.current_binding)
+        }
+        SinkSupport::BlockedNoSink => {
+            blocked_no_sink_message(&compositor, &binding.current_binding)
+        }
+    };
+    let hint = blocked_hint_line(&compositor, &binding.current_binding);
+    emit_gate_blocked(
+        app,
+        &binding.id,
+        &binding.current_binding,
+        &compositor,
+        message.clone(),
+        hint,
+    );
+    Some(message)
+}
+
 /// Checked registration on sink-managed platforms: the manager verifies the
 /// consuming sink first (fail closed on any conflict or verification failure
 /// — the shortcut stays disabled rather than the key leaking into inputs),
 /// then registers the listener and tracks it for reconcile/shutdown.
 ///
 /// When no sink manager applies (unaffected platforms, or before setup
-/// manages the state) this is exactly [`register_shortcut_unchecked`].
+/// manages the state) this runs the fail-closed session gate, then falls
+/// through to [`register_shortcut_unchecked`].
 pub fn register_shortcut_checked(app: &AppHandle, binding: &ShortcutBinding) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if sink_manager(app).is_none() {
+            if let Some(message) = gate_unsupported_session(app, binding) {
+                return Err(message);
+            }
+        }
+    }
     if let Some(manager) = sink_manager(app) {
         return manager.register_checked(binding).map_err(|e| e.message());
     }
@@ -472,8 +532,10 @@ pub fn change_binding(
     let mut updated_binding = binding_to_modify.clone();
     updated_binding.current_binding = binding;
 
-    // Register the new binding
-    if let Err(e) = register_shortcut(&app, updated_binding.clone()) {
+    // Register the new binding (checked: the fail-closed session gate also
+    // covers changes when no sink manager applies; on Hyprland the manager
+    // path inside the transaction above already ran instead).
+    if let Err(e) = register_shortcut_checked(&app, &updated_binding) {
         let error_msg = format!("Failed to register shortcut: {}", e);
         error!("change_binding error: {}", error_msg);
         restore_registration(&app, &binding_to_modify);
@@ -593,7 +655,19 @@ pub fn resume_all_shortcuts(app: &AppHandle) {
         );
         let result = match &manager {
             Some(manager) => manager.resume_binding(binding).map_err(|e| e.message()),
-            None => register_shortcut(app, binding.clone()),
+            // Manager-absent: the same fail-closed gate as registration —
+            // a blocked binding resumes as Blocked (+ `warn!`), never as a
+            // leaky listener.
+            None => match register_shortcut_checked(app, binding) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    warn!(
+                        "resume_all_shortcuts: gate blocked '{}' ({}): {}",
+                        id, binding.current_binding, e
+                    );
+                    Err(e)
+                }
+            },
         };
         if let Err(e) = result {
             warn!("resume_all_shortcuts: could not register '{}': {}", id, e);
@@ -1396,5 +1470,72 @@ mod tests {
         // Ok(None) for both sides and the raw strings differ — the swap is
         // required even though the modifier set is identical.
         assert!(needs_listener_swap("alt+space", "option+space"));
+    }
+
+    // ==================================================================
+    // Batch A: fail-closed gate routing (manager-absent + Wayland)
+    // ==================================================================
+
+    /// The gate classification is pure-compositor/env; test the decision
+    /// routing through `classify_sink_support` + the printable check (the
+    /// exact inputs `gate_unsupported_session` feeds it), holding
+    /// ENV_TEST_LOCK while the desktop env is mutated.
+    #[test]
+    fn gate_routing_blocks_printable_wayland_allows_modifier_only() {
+        use crate::utils::{restore_desktop_env, save_desktop_env};
+        let _guard = crate::utils::ENV_TEST_LOCK.lock().unwrap();
+        let saved = save_desktop_env();
+        // The helpers don't cover the Hyprland/compositor-specific vars;
+        // save/restore them here (this host runs Hyprland).
+        let his = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+        let swaysock = std::env::var("SWAYSOCK").ok();
+        let desktop_session = std::env::var("DESKTOP_SESSION").ok();
+        std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE");
+        std::env::remove_var("SWAYSOCK");
+        std::env::remove_var("DESKTOP_SESSION");
+
+        // A GNOME Wayland env (no sink manager in tests): the same inputs
+        // the gate consults.
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
+        std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
+        std::env::remove_var("KDE_SESSION_VERSION");
+
+        let compositor = linux_hotkey_sink::detect_compositor();
+        assert_eq!(compositor, "gnome", "GNOME desktop must detect");
+        let support = linux_hotkey_sink::classify_sink_support("wayland", &compositor, true);
+        assert_eq!(
+            support,
+            linux_hotkey_sink::SinkSupport::Portal,
+            "GNOME Wayland classifies as Portal (blocked until Batch C)"
+        );
+        // Printable → blocked decision (the gate returns a message).
+        assert!(linux_hotkey_sink::is_printable_key("super+/"));
+        let message = linux_hotkey_sink::blocked_no_sink_message(&compositor, "super+/");
+        assert!(message.contains("GNOME Wayland"));
+
+        // Modifier-only → gate never engages.
+        assert!(!linux_hotkey_sink::is_printable_key("ctrl+super"));
+        // Non-printable named key → gate never engages.
+        assert!(!linux_hotkey_sink::is_printable_key("super+escape"));
+
+        // X11: the gate is a pass-through (classify returns HyprlandSink
+        // for non-Wayland sessions — native grabs consume).
+        let x11_support = linux_hotkey_sink::classify_sink_support("x11", "gnome", false);
+        assert_eq!(x11_support, linux_hotkey_sink::SinkSupport::HyprlandSink);
+
+        restore_desktop_env(saved);
+        match his {
+            Some(v) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", v),
+            None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
+        }
+        match swaysock {
+            Some(v) => std::env::set_var("SWAYSOCK", v),
+            None => std::env::remove_var("SWAYSOCK"),
+        }
+        match desktop_session {
+            Some(v) => std::env::set_var("DESKTOP_SESSION", v),
+            None => std::env::remove_var("DESKTOP_SESSION"),
+        }
     }
 }

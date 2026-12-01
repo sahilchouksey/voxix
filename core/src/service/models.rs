@@ -759,6 +759,7 @@ mod tests {
             max_audio_seconds: 60,
             session_resume_window_ms: 30_000,
             opus_enabled: false,
+            bind_is_default: false,
         };
         let (stream_text, _rx) = tokio::sync::broadcast::channel(8);
         Arc::new(ServiceState::new(

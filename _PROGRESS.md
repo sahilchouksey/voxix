@@ -1265,3 +1265,208 @@ injection inside disposable docker containers). One harness-side hiccup:
 `tests/env/lib.sh` sets `set -euo pipefail`, so bare failing command
 substitutions abort probe scripts — worked around in the probe only
 (guards), no harness file edits needed.
+
+## Cross-platform Batch C-lite agent log — 2026-12-02
+
+Implementer session for the three disjoint Batch-C-lite slices of
+`_PLAN_crossplatform_hotkeys.md` (portal state machine, paste messaging,
+macOS hardening). The gate integration (Portal branch upgrade,
+`HotkeySafetyCode::PortalPending/Unavailable/Failed` variants, consent
+timers, UI union) is explicitly NOT in this batch — it lands with
+C-integration after Batch B. Branch `dev`.
+
+### Commits (3, staging by explicit path / index-level content)
+
+- `83ad813` feat(portal): GlobalShortcuts consent state machine and ashpd backend
+- `b96ef28` feat(paste): uinput probe and actionable GNOME/KDE paste guidance
+- `356d49b` feat(macos): separate permission surfaces, F5 dual-code resolution, Sequoia chord guard
+
+### Slice 1 — `core/src/shortcut/portal_backend.rs` (new file only)
+
+Pure consent state machine (no zbus in unit tests): `PortalConsent`
+{Granted, Pending, Unavailable}, `ConsentEvent`
+{BindOk, BindErr, ListEmpty, ListNonEmpty, StreamDeath, ProbeUnavailable},
+`next_state(state, event)` + 8 transition tests and a lifecycle replay.
+Pending vs denied is not distinguishable through the portal API
+(electron#52218 / portal spec); both surface as Pending with the honest
+"waiting for approval … System Settings" text, bounded re-poll constants
+(15 s interval × 10 min budget) recorded for the gate's timer. Message
+fixtures: `portal_pending_message` (GNOME/KDE System Settings pointer),
+`portal_failed_message` (retryable post-grant failure),
+`portal_unavailable_message` (GNOME 48+/KDE Plasma 6 floor).
+`PortalShortcut {binding_id, raw}` → `NewShortcut` WITHOUT
+`preferred_trigger` (portal trigger spec is keysym-based; PR #172 omits
+it for the same reason — the evdev trigger remains the only firing path).
+
+Async layer behind the state machine (ashpd):
+`PortalBackend::{connect, probe_and_bind, poll_consent, rebind_all,
+spawn_liveness_logger}` modeled on global-hotkey PR #172: bind response
+deliberately ignored (GNOME 48 xdp-gnome#177; fixed in 49 — evidence comes
+from `poll_consent`'s `list_shortcuts` after a grace delay; non-empty ⇒
+Granted via the permission store), portal-restart recovery =
+error-tolerant session close → recreate → rebind. `Activated`/
+`Deactivated`/session-closed streams are LOG-ONLY (double-fire guard,
+plan §2.3 — never dispatched). `PORTAL_APP_ID = "dev.xix3r.voxix"`.
+
+**Dependency decision (plan §6.5 risk, verified):** the plan pinned ashpd
+0.14.3, but 0.14.3's `zbus = "^6"` would pull a SECOND registry zbus 6.x
+alongside the vendored `[patch.crates-io]` zbus 5.13.2 (verified against
+crates.io metadata: ashpd 0.14.0–0.14.3 all require zbus ^6; 0.13.0–
+0.13.13 require zbus ^5.13). Pinned **ashpd 0.13.13** instead — the
+GlobalShortcuts API surface is identical between 0.13.13 and 0.14.3
+(verified against both sources: `new/version/create_session/
+bind_shortcuts/list_shortcuts/receive_activated/receive_deactivated/
+receive_shortcuts_changed`, `NewShortcut::{new,preferred_trigger}`,
+`Session::{close,receive_closed}`, `BindShortcutsOptions`,
+`ListShortcutsOptions`, `CreateSessionOptions`, `Error::PortalNotFound`,
+`ResponseError::{Cancelled,Other}`). `cargo tree` proof: ashpd →
+zbus 5.13.2 (path, the vendored fork) — exactly one D-Bus stack; NO
+gtk4/glib deps (its `tokio` feature flips the vendored zbus to the tokio
+runtime; lock delta is exactly the ashpd package + the `tokio` line in
+zbus + the `tracing` line in tokio). getrandom 0.4.1 / enumflags2 0.7.12
+already in the lock; rust-version 1.87 ≤ toolchain 1.100.
+
+The mod.rs module declaration rode into Batch B's `939fcd5` commit (the
+file was concurrently rewritten by that agent; its commit swept the
+already-staged decl). Functionally identical placement — recorded here
+for the audit trail.
+
+### Slice 2 — `core/src/clipboard.rs` (§6.2)
+
+Current WARN strings verified first (they changed in d93b4da). Changes:
+GNOME chord-tool WARN → the plan fixture (dotool uinput rule + `input`
+group / ydotoold systemd unit + `input` group, switch to Direct for
+typing, XWayland still works); KDE WARN mentions kwtype (KWin fake-input)
+for Direct + dotool/ydotool for chords. New `uinput_writable()` probe
+(`/dev/uinput` OpenOptions write check, same shape as
+`check_dotool_ready`) gates the permission-hint suffix ("grant the
+`input` group / udev rule, then re-login"). Message assembly is the pure
+`chord_tool_warn_text(desktop, tool_present, uinput_ok)` with 4 fixture
+tests (GNOME/KDE × uinput-ok/denied + tool-present variant). NO chain
+reordering (wtype → dotool → ydotool untouched), NO default change
+(Direct stays), NO settings.rs touch; Batch A's honest WARN +
+`PasteOutcome` machinery unchanged.
+
+### Slice 3 — macOS hardening (§6.3, compile-gated)
+
+- `core/src/macos_permissions.rs` (new): `MacosGrant`,
+  `MacosPermissionStatus {accessibility, input_monitoring, event_posting,
+  degraded_mode}`, `#[tauri::command] #[specta::specta]
+  macos_permission_status_command`. Direct FFI, no new dependency:
+  `AXIsProcessTrustedWithOptions` (ApplicationServices;
+  kAXTrustedCheckOptionPrompt=false, CFDictionary built/released by hand)
+  + `IOHIDCheckAccess` (IOKit). **FFI values verified against Apple
+  headers via the objc2-io-kit bindings** (not guessed):
+  kIOHIDRequestTypeListenEvent=1 / PostEvent=0; Granted=0 / Denied=1 /
+  Unknown=2. The FFI shape follows tauri-plugin-macos-input-monitor [S8]
+  (cross-checked its live repo, now `tauri-plugin-key-intercept`).
+  `degraded_mode_text()` covers the VoiceInk #735 silent-failure class
+  (Accessibility granted + Input Monitoring missing ⇒ tap delivers only
+  FlagsChanged) and the enigo paste case (Accessibility missing ⇒
+  CGEventPost fails silently [S6]); `log_startup_permissions()` is the
+  warn-once hook beside `secure_input::init`.
+- voxix-keys F5 duality: `map_function_row_keycode(keycode,
+  secondary_fn)` — 0x60 → F5 always; 0xB0 + fn-flag → Dictation; 0xB0
+  without → F5 (media-mode F5 was missed entirely [S8]). Wired into
+  `event_tap_callback` KeyDown/KeyUp via `flags_have_fn(flags)`; 4
+  macos-cfg'd tests. `Key::Dictation` semantics unchanged.
+- Sequoia chord guard: `core/src/shortcut/sequoia_chord.rs` (new) — pure
+  `sequoia_option_chord_degraded(raw, OsVersion)` (15.0–15.1 window;
+  option/shift-only chord classification; revert shipped in 15.2; 7
+  tests, runnable on any OS via a standalone harness) + compile-gated
+  `NSProcessInfo.operatingSystemVersion` probe (objc_msgSend on
+  Foundation, injectable `OsVersion` for tests). Wired warn-only into
+  `tauri_impl::validate_shortcut` and `voxix_keys::validate_shortcut`
+  (registration proceeds — never hard-fail on the reverted OS bug).
+
+macOS compile evidence: `cargo check --target aarch64-apple-darwin
+--all-targets` = 0 errors for voxix-keys locally; the core module was
+verified with a standalone crate harness on the same target (0 errors
+including its test module; the full-core mac cross-check dies earlier in
+objc2-exception-helper's ObjC build, which needs a real mac toolchain —
+**the repo's macos-26 release CI job is the authoritative compile gate**;
+not run here, plainly owed).
+
+### Gates (verbatim, final tree at 356d49b)
+
+- `cd core && cargo test -p voxix`: **330 lib passed, 0 failed** +
+  integration 1 / 13 / 11 / 16 / 5, 0 failed (Batch B's landed tests
+  included; Batch A baseline was 301 lib).
+- `cargo test -p voxix-keys` (in crates/voxix-keys): **83 unit + 6 doc,
+  0 failed**.
+- `cargo check -p voxix`: **18 lib warnings** (exactly the Batch A
+  baseline; ashpd/portal adds zero — the file carries the same
+  `#![allow(dead_code)]` checkpoint posture as linux_hotkey_sink).
+- `cargo build -p voxix`: success.
+- `rustfmt --check` on every touched file: clean (the only fmt drift in
+  the tree is in `managers/transcription.rs` / `service/batch.rs` —
+  another session's in-flight files, not touched here).
+- `bun run lint` clean; `bunx tsc --noEmit` clean (C-lite touches no UI).
+
+### Unit-tested vs owed-simulation split
+
+Unit-tested here: portal transitions + message fixtures, paste-message
+fixtures (pure), Sequoia classification + version window, macOS
+degradation classifier + IOHID trichotomy + serde round-trip, F5 dual-code
+matrix (macos-cfg'd, compile-gated on Linux).
+
+Owed to C-integration / manual (plan §8 C rows, NOT run here):
+portal-granted path (nested KWin + xdp-kde with permission-store
+pre-grant, `flatpak permission-*` for `dev.xix3r.voxix`); portal dialog UX
+(GNOME 48/49 VM, dismiss ⇒ Pending banner, grant ⇒ Healthy,
+`flatpak permission-reset`); portal-absent path on headless sway; paste
+tooling probes (dotool/ydotoold into headless sway, kwtype into nested
+KWin, message text matches §6.2 fixtures); macOS runtime checklist
+(separate Accessibility/Input Monitoring toggles, F5 in both function-key
+modes, Sequoia 15.0/15.1 chord behavior, degraded-mode warning text);
+CI mac compile gate observation.
+
+### Integration lines owed to C-integration (exact list)
+
+1. `core/src/lib.rs`: `app_handle.manage(...)` for the portal backend
+   state (one line, beside the existing HotkeySinkManager manage at the
+   top of `initialize_core_logic`), and the
+   `macos_permission_status_command` registration in the
+   `collect_commands![...]` list (+ `MacosPermissionStatus` in the specta
+   type export list) + the `macos_permissions::log_startup_permissions()`
+   call beside `secure_input::init`.
+2. `core/src/shortcut/mod.rs`: the `SinkSupport::Portal` branch in
+   `gate_unsupported_session` upgrades from the Blocked-with-hint message
+   to `probe_and_bind` + consent polling (Pending/Granted/Unavailable →
+   `HotkeySafetyCode::PortalPending/PortalFailed/BlockedNoSink` emission,
+   15 s × 10 min re-poll timer then settles Blocked).
+3. `core/src/shortcut/linux_hotkey_sink.rs`: new `HotkeySafetyCode`
+   variants `PortalPending`, `PortalUnavailable`, `PortalFailed`
+   (Specta enum; the file is Batch-B-owned right now — do not touch
+   concurrently).
+4. `ui/voxix/useHotkeySafety.ts`: extend the `code` union with
+   `portal_pending` / `portal_unavailable` / `portal_failed`; regenerate
+   `ui/bindings.ts` via the Specta flow.
+
+### Coordination notes
+
+- Batch B committed concurrently (bfc4913, 4da424a, 939fcd5, bbca8d6);
+  `linux_hotkey_sink.rs` / `mod.rs` / `sway_hotkey_sink.rs` /
+  `compositor_sink.rs` were treated as foreign at all times. One transient
+  conflict: their mid-write `linux_hotkey_sink.rs` briefly broke the lib
+  build (unresolved import, then non-exhaustive match while adding
+  `PlatformProbe::SwayWayland`) — resolved itself when their commits
+  landed; re-ran gates on the merged tree. Their `bbca8d6` accidentally
+  carried one line of my staged Cargo.lock (the ashpd package block);
+  this session's portal commit carries the matching Cargo.toml line and
+  the two feature-forced lock lines, so the dependency as a whole is
+  coherent as of `83ad813`.
+- Protected pids 1887656/1887731: gone from the process table before any
+  work started (environment restart, confirmed via /proc) — nothing was
+  started, stopped, or signaled. No settings writes; no synthetic input;
+  no compositor commands in the live session; no git history operations
+  beyond commit/stage of my own files (never reset/checkout/stash-restore
+  user content; two Cargo.lock stash push/pops were self-contained
+  lockfile-only probes that ended clean).
+- Two aborted early commit attempts (5ec280d/53a5bb9) had swept Batch B's
+  in-flight dev-deps into the Cargo.toml/lock via `git commit <paths>`
+  (which commits working-tree content, not the index); both were
+  discarded before final landing — the landed portal commit stages
+  index-level content only. `git commit --amend` (61330ff) and the final
+  `83ad813` both verified committed content byte-for-byte against the
+  intended ashpd-only manifest.

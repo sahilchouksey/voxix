@@ -12,8 +12,10 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 #[cfg(target_os = "linux")]
 use crate::utils::{is_gnome_wayland, is_kde_plasma, is_kde_wayland, is_wayland};
 
-/// Neither KWin nor Mutter implement zwp_virtual_keyboard_manager_v1, so
-/// wtype can only work on wlroots-style compositors.
+/// wtype is usable when the binary exists and the compositor is not
+/// KDE/GNOME (KWin and Mutter lack zwp_virtual_keyboard_manager_v1). This
+/// proves the tool can RUN, not that a chord reaches the target — wtype
+/// exits 0 either way; delivery is reported via `PasteOutcome::Unverified`.
 #[cfg(target_os = "linux")]
 fn is_wtype_usable() -> bool {
     crate::utils::virtual_keyboard_protocol_available() && is_wtype_available()
@@ -55,6 +57,41 @@ fn should_restore_clipboard(chord_result: &Result<(), String>) -> bool {
     !matches!(chord_result, Err(e) if e == ENIGO_UNAVAILABLE)
 }
 
+/// Outcome of one paste attempt, decided only from observable inputs (the
+/// injection call's result and whether the method round-trips the clipboard).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PasteOutcome {
+    /// Injected without a clipboard round-trip; the injection call reported
+    /// success (enigo reports per-key errors; native tools report exit status).
+    Delivered,
+    /// The tool exited 0, but nothing can prove the target received the
+    /// chord. Wayland offers no read-back for injected keys — reported
+    /// honestly instead of faked.
+    Unverified,
+    /// The paste path failed; the message says why.
+    Failed(String),
+}
+
+/// Pure outcome classifier: `direct` is true for typing paths (no clipboard,
+/// no chord), false for clipboard-chord paths.
+fn classify_paste_outcome(direct: bool, tool_result: &Result<(), String>) -> PasteOutcome {
+    match tool_result {
+        Err(e) => PasteOutcome::Failed(e.clone()),
+        Ok(()) if direct => PasteOutcome::Delivered,
+        Ok(()) => PasteOutcome::Unverified,
+    }
+}
+
+/// Warns once per process that a clipboard-chord paste cannot be verified.
+static UNVERIFIED_PASTE_WARNED: std::sync::Once = std::sync::Once::new();
+fn warn_unverified_paste_once() {
+    UNVERIFIED_PASTE_WARNED.call_once(|| {
+        log::warn!(
+            "Clipboard-chord paste cannot be verified on Wayland; if text does not appear, switch Settings → Paste method to Direct (types the text, never touches the clipboard)"
+        );
+    });
+}
+
 /// Pastes text using the clipboard: saves current content, writes text, sends paste keystroke, restores clipboard.
 fn paste_via_clipboard(
     text: &str,
@@ -81,15 +118,20 @@ fn paste_via_clipboard(
     #[cfg(target_os = "linux")]
     {
         // Clear any prior image so the target app doesn't prefer image/png over text/plain
-        let _ = clipboard.clear();
+        if let Err(e) = clipboard.clear() {
+            log::debug!("Pre-paste clipboard clear failed: {e}");
+        }
         if is_wayland() {
             // Stdio::null + status(): wl-copy forks a selection daemon that
             // inherits piped fds, so .output() would hang (same as the write path).
-            let _ = std::process::Command::new("wl-copy")
+            let status = std::process::Command::new("wl-copy")
                 .arg("--clear")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
+            if let Err(e) = status {
+                log::debug!("wl-copy --clear failed: {e}");
+            }
             std::thread::sleep(Duration::from_millis(30));
         }
     }
@@ -144,16 +186,8 @@ fn paste_via_clipboard(
         // Do not fail the paste if X11 tools are missing (native Wayland
         // targets read the Wayland clipboard, already written above).
         if is_x11_clipboard_tool_available() {
-            let deadline = std::time::Instant::now() + Duration::from_millis(500);
-            loop {
-                if read_x11_clipboard_text().as_deref() == Some(text) {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    log::warn!("X11 clipboard did not converge to pasted text in time");
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
+            if !wait_for_x11_clipboard_text(text, 500) {
+                log::warn!("X11 clipboard did not converge to pasted text in time");
             }
         }
     }
@@ -199,13 +233,27 @@ fn paste_via_clipboard(
     // the case that used to silently wipe screenshots.
     if let Some(clipboard_content) = saved_text {
         // Restore to both clipboards (see write path above)
-        let _ = clipboard.write_text(&clipboard_content);
+        if let Err(e) = clipboard.write_text(&clipboard_content) {
+            log::warn!("Failed to restore previous clipboard text: {e}");
+        }
         #[cfg(target_os = "linux")]
         if is_wayland() {
             if is_wl_copy_available() {
-                let _ = write_clipboard_via_wl_copy(&clipboard_content);
+                if let Err(e) = write_clipboard_via_wl_copy(&clipboard_content) {
+                    log::warn!("Failed to restore Wayland clipboard: {e}");
+                }
             }
-            let _ = write_x11_clipboard_text(&clipboard_content);
+            if let Err(e) = write_x11_clipboard_text(&clipboard_content) {
+                log::warn!("Failed to restore X11 clipboard: {e}");
+            }
+            // A failed restore used to be swallowed, leaving the transcript's
+            // xclip holder owning the clipboard indefinitely; verify the X11
+            // side actually converged so a stale holder is visibly reported.
+            if is_x11_clipboard_tool_available()
+                && !wait_for_x11_clipboard_text(&clipboard_content, 200)
+            {
+                log::warn!("X11 clipboard restore did not converge; a stale holder may still own the selection");
+            }
         }
     } else if let Some(image) = saved_image {
         info!("Restoring image to clipboard");
@@ -216,18 +264,32 @@ fn paste_via_clipboard(
         // desired paste content anyway.
     } else {
         // Nothing was there to begin with — don't leave the transcription behind.
-        let _ = clipboard.clear();
+        if let Err(e) = clipboard.clear() {
+            log::warn!("Failed to clear clipboard after paste: {e}");
+        }
         #[cfg(target_os = "linux")]
         if is_wayland() {
             // Leave no transcript on the X11 side either: an XWayland target
             // reading it on its next manual Ctrl+V would otherwise paste our
             // transcript. An empty write keeps a live (empty) selection; the
             // holder exits on the next ownership change, so nothing leaks.
-            let _ = write_x11_clipboard_text("");
+            if let Err(e) = write_x11_clipboard_text("") {
+                log::warn!("Failed to clear X11 clipboard after paste: {e}");
+            }
         }
     }
 
-    // Report the chord outcome only after restore has run.
+    // Report the chord outcome only after restore has run. Exit 0 from a
+    // chord tool proves the tool ran, not that the target pasted — say so
+    // instead of claiming success.
+    match classify_paste_outcome(false, &chord_result) {
+        PasteOutcome::Failed(e) => return Err(e),
+        PasteOutcome::Unverified => {
+            info!("Paste chord sent via {:?}; delivery not verified", paste_method);
+            warn_unverified_paste_once();
+        }
+        PasteOutcome::Delivered => {}
+    }
     chord_result
 }
 
@@ -716,6 +778,22 @@ fn read_x11_clipboard_text() -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+/// Polls the X11 CLIPBOARD until it holds `expected` or the deadline passes.
+/// Read-only probe (xclip -o / xsel --output) — never synthesizes input.
+#[cfg(target_os = "linux")]
+fn wait_for_x11_clipboard_text(expected: &str, timeout_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if read_x11_clipboard_text().as_deref() == Some(expected) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Send a key combination (e.g., Ctrl+V) via wtype on Wayland.
 /// Modifiers are released explicitly (-m) so a stuck modifier cannot survive
 /// an abnormal wtype exit.
@@ -944,6 +1022,7 @@ fn paste_direct(
     #[cfg(target_os = "linux")]
     {
         if try_direct_typing_linux(text, typing_tool)? {
+            info!("Direct paste delivered");
             return Ok(());
         }
         info!("Falling back to enigo for direct text input");
@@ -952,7 +1031,11 @@ fn paste_direct(
             .try_state::<EnigoState>()
             .ok_or_else(|| ENIGO_UNAVAILABLE.to_string())?;
         let mut enigo = lock_enigo(&enigo_state)?;
-        input::paste_text_direct(&mut enigo, text)
+        let result = input::paste_text_direct(&mut enigo, text);
+        if result.is_ok() {
+            info!("Direct paste delivered");
+        }
+        result
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -962,7 +1045,11 @@ fn paste_direct(
             .try_state::<EnigoState>()
             .ok_or_else(|| ENIGO_UNAVAILABLE.to_string())?;
         let mut enigo = lock_enigo(&enigo_state)?;
-        input::paste_text_direct(&mut enigo, text)
+        let result = input::paste_text_direct(&mut enigo, text);
+        if result.is_ok() {
+            info!("Direct paste delivered");
+        }
+        result
     }
 }
 
@@ -1110,6 +1197,8 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
 
     paste_result?;
 
+    info!("Paste complete via {:?}", paste_method);
+
     if should_send_auto_submit(settings.auto_submit, paste_method) {
         std::thread::sleep(Duration::from_millis(50));
         // Auto-submit is a bonus path: degrade to a warning instead of failing
@@ -1176,6 +1265,43 @@ mod tests {
         assert!(!should_restore_clipboard(&Err(
             ENIGO_UNAVAILABLE.to_string()
         )));
+    }
+
+    #[test]
+    fn classify_chord_exit_zero_is_unverified() {
+        // Exit 0 from a chord tool proves the tool ran, not that the target
+        // pasted; on Wayland there is no read-back, so it stays unverified.
+        assert_eq!(
+            classify_paste_outcome(false, &Ok(())),
+            PasteOutcome::Unverified
+        );
+    }
+
+    #[test]
+    fn classify_chord_tool_failure_is_failed() {
+        let outcome = classify_paste_outcome(false, &Err("wtype failed: no compositor".into()));
+        assert_eq!(
+            outcome,
+            PasteOutcome::Failed("wtype failed: no compositor".to_string())
+        );
+    }
+
+    #[test]
+    fn classify_direct_success_is_delivered() {
+        // Direct paths report per-key errors (enigo) or exit status (native
+        // tools); a success there is the best available delivery proof.
+        assert_eq!(
+            classify_paste_outcome(true, &Ok(())),
+            PasteOutcome::Delivered
+        );
+    }
+
+    #[test]
+    fn classify_direct_tool_failure_is_failed() {
+        assert_eq!(
+            classify_paste_outcome(true, &Err("dotool unavailable".into())),
+            PasteOutcome::Failed("dotool unavailable".to_string())
+        );
     }
 
     /// Round-trips text through the real X11 clipboard. Requires a running X

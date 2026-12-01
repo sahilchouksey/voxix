@@ -513,9 +513,21 @@ pub fn validate_shortcut(raw: &str) -> Result<(), String> {
     }
     // VoxixKeys accepts modifier-only, key-only, and modifier+key combos
     // Just verify the string is parseable
-    raw.parse::<Hotkey>()
+    let result = raw
+        .parse::<Hotkey>()
         .map(|_| ())
-        .map_err(|e| format!("Invalid shortcut for VoxixKeys: {}", e))
+        .map_err(|e| format!("Invalid shortcut for VoxixKeys: {}", e));
+
+    // Sequoia 15.0–15.1 option/shift-only chord guard: warn-only (log),
+    // registration proceeds — the ban was reverted in 15.2.
+    #[cfg(target_os = "macos")]
+    if result.is_ok() {
+        if let Some(warning) = super::sequoia_chord::sequoia_chord_warning_if_needed(raw) {
+            warn!("{}", warning);
+        }
+    }
+
+    result
 }
 
 /// Initialize voxix-keys shortcuts

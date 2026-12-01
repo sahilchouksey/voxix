@@ -1,0 +1,3874 @@
+//! Linux hotkey key-sink discovery, Hyprland runtime bind management, and the
+//! process-managed [`HotkeySinkManager`].
+//!
+//! Voxix observes hotkeys passively on Wayland. That means the key still
+//! reaches the focused app unless the compositor consumes it. This module
+//! detects the session/compositor, generates the correct no-op bind, and
+//! classifies/applies/removes a temporary Hyprland `exec, /bin/true` runtime
+//! bind. It never rewrites user config files, never uses EVIOCGRAB/uinput,
+//! and only ever removes sinks this process applied (in-memory ownership).
+//!
+//! ## Safety invariant
+//!
+//! On Hyprland + Wayland, an enabled **printable-key** binding (ASCII
+//! letters, digits, and the punctuation mapped by [`hyprland_key`]) is never
+//! registered with the shortcut backend unless its exact consuming sink
+//! (`non_consuming == false`, dispatcher `exec`, arg exactly `/bin/true`)
+//! was just verified. Any same-key bind that is not the exact sink is a
+//! conflict: Voxix never overwrites or unbinds it, and the affected shortcut
+//! stays disabled with a release-visible, actionable error.
+//!
+//! ## Ownership
+//!
+//! Hyprland `binds -j` exposes behavior but no reliable config-vs-runtime
+//! provenance, so ownership is tracked in memory only:
+//!
+//! - an exact sink found at process startup (or surviving a config reload)
+//!   is always [`SinkOwnership::External`] and is never removed;
+//! - an exact sink observed immediately after Voxix's own successful apply is
+//!   [`SinkOwnership::Owned`] and may be removed only while unreferenced and
+//!   still exact (re-verified immediately before unbind);
+//! - after a config reload, prior ownership is discarded before
+//!   reclassification;
+//! - after a crash, the next process adopts any surviving exact sink as
+//!   `External` and will not remove it. This may leave a dead swallowed combo
+//!   until a Hyprland reload/restart, but is safer than deleting a
+//!   user/config bind.
+//!
+//! The three diagnostic commands ([`get_hotkey_sink_info`], [`apply_hotkey_sink`],
+//! [`remove_hotkey_sink`]) are retained for debug compatibility and route
+//! through the same shared classification; manual removal obeys ownership.
+//!
+//! NOTE (checkpoint): the manager API and safety event types are wired into
+//! the app by the remaining phases (lib.rs state management, checked
+//! registration routing, event registration). Until then most of this API is
+//! unreachable from the crate root; keep the checkpoint signal clean instead
+//! of annotating every item. Remove this allow once the wiring lands.
+#![allow(dead_code)]
+
+use log::{debug, error, info, warn};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use tauri::AppHandle;
+
+// ============================================================================
+// Safety error / event contract (Specta types)
+// ============================================================================
+
+/// Machine-readable reason a shortcut safety check failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeySafetyCode {
+    /// A same-key Hyprland bind exists that is not the exact sink. The user
+    /// must remove/change it or pick another Voxix shortcut.
+    Conflict,
+    /// `hyprctl` could not be executed at all.
+    HyprctlUnavailable,
+    /// `hyprctl binds -j` failed or returned unparseable data.
+    QueryFailed,
+    /// Applying or removing a runtime bind failed.
+    ApplyFailed,
+    /// A bind was applied but the follow-up query did not observe the exact
+    /// consuming bind.
+    VerificationFailed,
+    /// Reload-recovery reconciliation failed.
+    ReloadRecoveryFailed,
+    /// Listener registration failed after its sink was verified.
+    RegistrationFailed,
+}
+
+/// Overall safety status reported on the `hotkey-safety-changed` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeySafetyStatus {
+    /// All desired sinks are verified and their listeners are active.
+    Healthy,
+    /// The Hyprland event connection was lost; affected listeners are
+    /// disabled while Voxix reconnects.
+    Recovering,
+    /// One or more desired shortcuts cannot be made safe (conflict or failed
+    /// verification). Affected listeners stay disabled.
+    Blocked,
+}
+
+/// Typed, actionable safety error for a single binding.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct HotkeySafetyError {
+    pub code: HotkeySafetyCode,
+    pub binding_id: String,
+    /// The raw binding string the error applies to (e.g. `super+/`).
+    pub binding: String,
+    /// Detected compositor (`hyprland` for all safety errors).
+    pub compositor: String,
+    /// Sanitized `dispatcher arg` of the conflicting bind, present only for
+    /// [`HotkeySafetyCode::Conflict`].
+    pub conflicting_action: Option<String>,
+    /// Actionable, release-visible message. Localized in the frontend later.
+    pub message: String,
+    /// Whether retrying without user action can succeed.
+    pub retryable: bool,
+}
+
+impl HotkeySafetyError {
+    fn new(
+        code: HotkeySafetyCode,
+        binding_id: &str,
+        binding: &str,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            code,
+            binding_id: binding_id.to_string(),
+            binding: binding.to_string(),
+            compositor: "hyprland".to_string(),
+            conflicting_action: None,
+            message: message.into(),
+            retryable,
+        }
+    }
+}
+
+/// Payload of the `hotkey-safety-changed` event (the spec's
+/// `HotkeySafetyEvent`). The type is named `HotkeySafetyChanged` because
+/// tauri-specta derives the wire event name by kebab-casing the type
+/// identifier, and the wire name is fixed at `hotkey-safety-changed`.
+#[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
+pub struct HotkeySafetyChanged {
+    pub status: HotkeySafetyStatus,
+    /// Binding IDs whose listener state changed (disabled or re-enabled).
+    pub affected_binding_ids: Vec<String>,
+    pub error: Option<HotkeySafetyError>,
+}
+
+// ============================================================================
+// Diagnostic info (debug compatibility, unchanged wire shape)
+// ============================================================================
+
+#[derive(Serialize, Type, Clone, Debug)]
+pub struct HotkeySinkInfo {
+    /// Whether the developer-facing sink diagnostics should be rendered.
+    /// The sink implementation itself remains available in release builds;
+    /// only the raw setup/inspection UI is debug-only.
+    pub debug_ui: bool,
+    pub supported: bool,
+    pub platform: String,
+    pub session_type: String,
+    pub compositor: String,
+    pub distro_id: String,
+    pub distro_like: String,
+    pub keyd_running: bool,
+    pub binding: String,
+    pub modifier_only: bool,
+    pub sink_kind: String,
+    pub config_line: Option<String>,
+    pub runtime_bind: Option<String>,
+    pub can_apply: bool,
+    pub sink_active: bool,
+    pub active_known: bool,
+    pub status_note: String,
+}
+
+impl HotkeySinkInfo {
+    fn not_applicable() -> Self {
+        Self {
+            debug_ui: debug_ui_enabled(),
+            supported: false,
+            platform: platform_name().to_string(),
+            session_type: "unknown".to_string(),
+            compositor: "unknown".to_string(),
+            distro_id: String::new(),
+            distro_like: String::new(),
+            keyd_running: false,
+            binding: String::new(),
+            modifier_only: false,
+            sink_kind: "unsupported".to_string(),
+            config_line: None,
+            runtime_bind: None,
+            can_apply: false,
+            sink_active: false,
+            active_known: false,
+            status_note: "This platform uses native hotkey suppression; no key sink is needed."
+                .to_string(),
+        }
+    }
+}
+
+fn platform_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        "unknown"
+    }
+}
+
+const fn debug_ui_enabled() -> bool {
+    cfg!(debug_assertions)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_hotkey_sink_info(app: AppHandle) -> Result<HotkeySinkInfo, String> {
+    get_info(&app)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn apply_hotkey_sink(app: AppHandle) -> Result<HotkeySinkInfo, String> {
+    apply(&app)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn remove_hotkey_sink(app: AppHandle) -> Result<HotkeySinkInfo, String> {
+    remove(&app)
+}
+
+// ============================================================================
+// Parsing / mapping primitives (verbatim behavior)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ParsedBinding {
+    mods: Vec<String>,
+    key: String,
+}
+
+impl ParsedBinding {
+    fn parse(raw: &str) -> Option<Self> {
+        let parts: Vec<String> = raw
+            .split('+')
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+
+        let mut mods: Vec<String> = Vec::new();
+        let mut key: Option<String> = None;
+        for part in parts {
+            let normalized = match part.as_str() {
+                "shift" => Some("shift"),
+                "ctrl" | "control" => Some("ctrl"),
+                "alt" | "option" => Some("alt"),
+                "super" | "meta" | "cmd" | "command" | "win" | "windows" => Some("super"),
+                _ => None,
+            };
+            if let Some(m) = normalized {
+                if !mods.iter().any(|x| x == m) {
+                    mods.push(m.to_string());
+                }
+            } else if key.is_none() {
+                key = Some(part);
+            } else {
+                // More than one non-modifier key is not a valid binding.
+                return None;
+            }
+        }
+
+        Some(Self { mods, key: key? })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HyprlandBind {
+    modmask: u16,
+    mods_string: String,
+    key: String,
+    mouse: bool,
+    runtime_bind: String,
+}
+
+impl HyprlandBind {
+    fn from_parsed(parsed: &ParsedBinding) -> Option<Self> {
+        let mut modmask: u16 = 0;
+        let mut mods: Vec<&str> = Vec::new();
+        for m in &parsed.mods {
+            match m.as_str() {
+                "shift" => {
+                    modmask |= 1;
+                    mods.push("SHIFT");
+                }
+                "ctrl" => {
+                    modmask |= 4;
+                    mods.push("CTRL");
+                }
+                "alt" => {
+                    modmask |= 8;
+                    mods.push("ALT");
+                }
+                "super" => {
+                    modmask |= 64;
+                    mods.push("SUPER");
+                }
+                _ => return None,
+            }
+        }
+
+        let (key, mouse) = hyprland_key(&parsed.key)?;
+        let mods_string = mods.join(" ");
+        let runtime_bind = format!("{}, {}, exec, /bin/true", mods_string, key);
+        Some(Self {
+            modmask,
+            mods_string,
+            key,
+            mouse,
+            runtime_bind,
+        })
+    }
+
+    fn display(&self) -> String {
+        if self.mods_string.is_empty() {
+            self.key.clone()
+        } else {
+            format!("{}+{}", self.mods_string, self.key)
+        }
+    }
+
+    fn unbind_arg(&self) -> String {
+        format!("{}, {}", self.mods_string, self.key)
+    }
+
+    fn sink_key(&self) -> SinkKey {
+        SinkKey {
+            modmask: self.modmask,
+            key: self.key.clone(),
+            mouse: self.mouse,
+        }
+    }
+}
+
+fn hyprland_key(token: &str) -> Option<(String, bool)> {
+    if token.len() == 1 {
+        let c = token.chars().next()?;
+        if c.is_ascii_alphanumeric() {
+            return Some((token.to_string(), false));
+        }
+    }
+
+    if let Some(n) = token.strip_prefix('f').and_then(|s| s.parse::<u8>().ok()) {
+        if (1..=24).contains(&n) {
+            return Some((format!("F{n}"), false));
+        }
+    }
+
+    if let Some(n) = token.strip_prefix("num").and_then(|s| s.parse::<u8>().ok()) {
+        if n <= 9 {
+            return Some((format!("KP_{n}"), false));
+        }
+    }
+
+    let (name, mouse) = match token {
+        "space" => ("space", false),
+        "escape" => ("Escape", false),
+        "enter" => ("Return", false),
+        "numpadenter" => ("KP_Enter", false),
+        "tab" => ("Tab", false),
+        "backspace" => ("BackSpace", false),
+        "delete" => ("Delete", false),
+        "insert" => ("Insert", false),
+        "home" => ("Home", false),
+        "end" => ("End", false),
+        "pageup" => ("Page_Up", false),
+        "pagedown" => ("Page_Down", false),
+        "left" => ("Left", false),
+        "right" => ("Right", false),
+        "up" => ("Up", false),
+        "down" => ("Down", false),
+        "/" => ("slash", false),
+        "-" => ("minus", false),
+        "=" => ("equal", false),
+        "[" => ("bracketleft", false),
+        "]" => ("bracketright", false),
+        "\\" => ("backslash", false),
+        ";" => ("semicolon", false),
+        "'" => ("apostrophe", false),
+        "," => ("comma", false),
+        "." => ("period", false),
+        "`" => ("grave", false),
+        "mouseleft" => ("mouse:272", true),
+        "mouseright" => ("mouse:273", true),
+        "mousemiddle" => ("mouse:274", true),
+        "mouseback" => ("mouse:275", true),
+        "mouseforward" => ("mouse:276", true),
+        _ => return None,
+    };
+    Some((name.to_string(), mouse))
+}
+
+fn sway_line(parsed: &ParsedBinding) -> Option<String> {
+    let mut mods: Vec<&str> = Vec::new();
+    for m in &parsed.mods {
+        mods.push(match m.as_str() {
+            "shift" => "Shift",
+            "ctrl" => "Control",
+            "alt" => "Mod1",
+            "super" => "Mod4",
+            _ => return None,
+        });
+    }
+    let (key, mouse) = hyprland_key(&parsed.key)?;
+    if mouse {
+        return None;
+    }
+    let combo = if mods.is_empty() {
+        key
+    } else {
+        format!("{}+{}", mods.join("+"), key)
+    };
+    Some(format!("bindsym {} exec /bin/true", combo))
+}
+
+fn niri_line(parsed: &ParsedBinding) -> Option<String> {
+    let mut mods: Vec<&str> = Vec::new();
+    for m in &parsed.mods {
+        mods.push(match m.as_str() {
+            "shift" => "Shift",
+            "ctrl" => "Ctrl",
+            "alt" => "Alt",
+            "super" => "Mod",
+            _ => return None,
+        });
+    }
+    let (key, mouse) = hyprland_key(&parsed.key)?;
+    if mouse {
+        return None;
+    }
+    let key = niri_key(&key)?;
+    let combo = if mods.is_empty() {
+        key
+    } else {
+        format!("{}+{}", mods.join("+"), key)
+    };
+    Some(format!("{} {{ spawn \"/bin/true\"; }}", combo))
+}
+
+fn niri_key(hypr_key: &str) -> Option<String> {
+    let mapped = match hypr_key {
+        "slash" => "Slash",
+        "period" => "Period",
+        "comma" => "Comma",
+        "semicolon" => "Semicolon",
+        "apostrophe" => "Apostrophe",
+        "bracketleft" => "BracketLeft",
+        "bracketright" => "BracketRight",
+        "backslash" => "Backslash",
+        "grave" => "Grave",
+        "minus" => "Minus",
+        "equal" => "Equal",
+        "space" => "Space",
+        "BackSpace" => "Backspace",
+        "Page_Up" => "Page_Up",
+        "Page_Down" => "Page_Down",
+        "Escape" => "Escape",
+        "Return" => "Return",
+        "Tab" => "Tab",
+        "Delete" => "Delete",
+        "Insert" => "Insert",
+        "Home" => "Home",
+        "End" => "End",
+        "Left" => "Left",
+        "Right" => "Right",
+        "Up" => "Up",
+        "Down" => "Down",
+        other => {
+            if other.len() == 1 && other.chars().all(|c| c.is_ascii_lowercase()) {
+                return Some(other.to_uppercase());
+            }
+            other
+        }
+    };
+    Some(mapped.to_string())
+}
+
+/// Wayland session check. Local copy: `crate::utils::is_wayland` is
+/// Linux-cfg-gated and this module compiles on every target.
+fn wayland_session() -> bool {
+    std::env::var("WAYLAND_DISPLAY").is_ok()
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
+
+/// Session type for diagnostics: `wayland`, `x11`, or `unknown`.
+fn session_type() -> &'static str {
+    if wayland_session() {
+        return "wayland";
+    }
+    let xdg = std::env::var("XDG_SESSION_TYPE")
+        .unwrap_or_default()
+        .to_lowercase();
+    if xdg == "x11" || std::env::var("DISPLAY").is_ok() {
+        return "x11";
+    }
+    "unknown"
+}
+
+fn detect_compositor() -> String {
+    let current = format!(
+        "{} {}",
+        std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        std::env::var("DESKTOP_SESSION").unwrap_or_default()
+    )
+    .to_lowercase();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_uppercase();
+
+    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() || current.contains("hyprland") {
+        return "hyprland".to_string();
+    }
+    if std::env::var("SWAYSOCK").is_ok() || current.contains("sway") {
+        return "sway".to_string();
+    }
+    if std::env::var("NIRI_SOCKET").is_ok() || current.contains("niri") {
+        return "niri".to_string();
+    }
+    if desktop.contains("GNOME") {
+        return "gnome".to_string();
+    }
+    if desktop.contains("KDE") || std::env::var("KDE_SESSION_VERSION").is_ok() {
+        return "kde".to_string();
+    }
+    if current.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        "other".to_string()
+    }
+}
+
+fn parse_os_release(content: &str) -> (String, String) {
+    let mut id = String::new();
+    let mut like = String::new();
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        match key {
+            "ID" => id = value,
+            "ID_LIKE" => like = value,
+            _ => {}
+        }
+    }
+    (id, like)
+}
+
+fn read_os_release() -> (String, String) {
+    let content = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .unwrap_or_default();
+    parse_os_release(&content)
+}
+
+fn process_running(name: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-x", name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn keyd_running() -> bool {
+    process_running("keyd")
+        || process_running("keyd.rvaiya")
+        || std::path::Path::new("/run/keyd.socket").exists()
+}
+
+fn hyprctl_available() -> bool {
+    std::process::Command::new("hyprctl")
+        .arg("version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+// ============================================================================
+// Bind query / classification
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub(crate) struct HyprBind {
+    #[serde(default)]
+    modmask: u16,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    mouse: bool,
+    #[serde(default)]
+    non_consuming: bool,
+    #[serde(default)]
+    dispatcher: String,
+    #[serde(default)]
+    arg: String,
+}
+
+/// Run `hyprctl binds -j` and parse it.
+fn hyprland_binds() -> Result<Vec<HyprBind>, String> {
+    let output = std::process::Command::new("hyprctl")
+        .args(["binds", "-j"])
+        .output()
+        .map_err(|e| format!("failed to run hyprctl binds -j: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("hyprctl binds -j failed: {}", stderr.trim()));
+    }
+    serde_json::from_slice::<Vec<HyprBind>>(&output.stdout)
+        .map_err(|e| format!("failed to parse hyprctl binds JSON: {e}"))
+}
+
+fn bind_matches(bind: &HyprBind, key: &SinkKey) -> bool {
+    bind.modmask == key.modmask && bind.key == key.key && bind.mouse == key.mouse
+}
+
+fn is_sink_bind(bind: &HyprBind) -> bool {
+    !bind.non_consuming && bind.dispatcher == "exec" && bind.arg == "/bin/true"
+}
+
+/// Classification of every same-key bind. A non-sink match wins over an
+/// exact match: duplicate dispatch on one key is ambiguous, and a same-key
+/// foreign action must never be shadowed.
+#[derive(Debug, PartialEq)]
+pub(crate) enum BindClassification {
+    /// No bind exists for this key.
+    Missing,
+    /// Every same-key bind is the exact consuming sink.
+    Exact,
+    /// At least one same-key bind is not the exact sink (all matches kept
+    /// for the actionable error).
+    Conflict(Vec<HyprBind>),
+}
+
+/// Classify all binds matching `key`. Queries **all** matches — the legacy
+/// first-match-only lookup is gone because an exact sink plus a same-key
+/// conflict must classify as conflict.
+fn classify_binds(binds: &[HyprBind], key: &SinkKey) -> BindClassification {
+    let matches: Vec<HyprBind> = binds
+        .iter()
+        .filter(|b| bind_matches(b, key))
+        .cloned()
+        .collect();
+    if matches.is_empty() {
+        BindClassification::Missing
+    } else if matches.iter().any(|b| !is_sink_bind(b)) {
+        BindClassification::Conflict(matches)
+    } else {
+        BindClassification::Exact
+    }
+}
+
+/// Sanitized `dispatcher arg` description of the first conflicting bind.
+fn conflicting_action(binds: &[HyprBind]) -> String {
+    format!("{} {}", binds[0].dispatcher, binds[0].arg)
+}
+
+// ============================================================================
+// Sink identity / spec / state
+// ============================================================================
+
+/// Canonical identity of a same-key Hyprland bind family.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SinkKey {
+    pub modmask: u16,
+    pub key: String,
+    pub mouse: bool,
+}
+
+/// Everything needed to apply, verify, and remove one runtime sink bind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SinkSpec {
+    pub key: SinkKey,
+    /// Human-readable combo for logs (e.g. `SUPER+slash`).
+    pub display: String,
+    /// `hyprctl keyword bind` argument (e.g. `SUPER, slash, exec, /bin/true`).
+    pub runtime_bind: String,
+    /// `hyprctl keyword unbind` argument (e.g. `SUPER, slash`).
+    /// Note: unbind is key-wide — it removes **every** same-key bind, so it
+    /// is only ever issued for an unreferenced, process-owned key after a
+    /// fresh query proves the exact sink and no conflict.
+    pub unbind_arg: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SinkOwnership {
+    /// Present before Voxix applied (startup adoption, or post-reload
+    /// reclassification). Never removed by Voxix.
+    External,
+    /// Applied by this process. `generation` is the manager generation at
+    /// apply time; stale pre-reload ownership is discarded, never honored.
+    Owned { generation: u64 },
+}
+
+/// One desired sink and who still needs it.
+#[derive(Debug, Clone)]
+struct DesiredSink {
+    spec: SinkSpec,
+    ownership: SinkOwnership,
+    /// Enabled binding IDs referencing this sink. The sink is only unbound
+    /// when this is empty **and** the ownership is `Owned`, so one shortcut
+    /// change cannot remove a sink another enabled binding still needs.
+    references: Vec<String>,
+}
+
+/// Manager-owned state. Mutated only under the `HotkeySinkManager` mutex.
+#[derive(Debug, Default)]
+struct SinkState {
+    /// True while at least one sink-backed binding is tracked; gates the 60 s
+    /// health check and the disconnect reconnect backoff.
+    initialized: bool,
+    /// True while the UI is capturing a new shortcut: listeners are
+    /// unregistered but ownership is untouched, and reconcile skips
+    /// re-registration until resume.
+    suspended: bool,
+    desired: HashMap<SinkKey, DesiredSink>,
+    /// Binding ID -> its sink key (bindings whose current binding needs an
+    /// automatic sink).
+    bindings_by_id: HashMap<String, SinkKey>,
+    /// Binding ID -> raw binding string (rebuilds the listener registration
+    /// during reconcile).
+    raw_by_id: HashMap<String, String>,
+    /// Binding IDs whose listener is currently registered (believed active)
+    /// through the checked path, sink-backed or not.
+    active: HashSet<String>,
+    /// Binding IDs whose listener is disabled by a safety failure (conflict,
+    /// failed verification, or failed registration).
+    blocked: HashSet<String>,
+    /// Bumped on every binding-transaction commit and ownership
+    /// invalidation; an in-flight reconcile holding an older generation
+    /// discards its result so stale monitor events cannot undo a newer
+    /// binding transaction.
+    monitor_generation: u64,
+}
+
+// ============================================================================
+// Printable classifier / sink spec
+// ============================================================================
+
+/// Pure printable-key classifier over the parsed binding: ASCII letters and
+/// digits plus the punctuation mapped by [`hyprland_key`]
+/// (`/ - = [ ] \ ; ' , . \``). Named non-text keys, function keys, mouse
+/// buttons, and modifier-only bindings are not printable and keep the
+/// existing behavior (no automatic sink).
+pub(crate) fn is_printable_key(raw: &str) -> bool {
+    let Some(parsed) = ParsedBinding::parse(raw) else {
+        return false;
+    };
+    let token = parsed.key.as_str();
+    if token.len() == 1 {
+        // ASCII letters/digits, or the printable punctuation mapped by
+        // [`hyprland_key`] (every punctuation token is a single char, so
+        // this branch must also accept it — an early alphanumeric-only
+        // return here would silently exclude `/ - = [ ] \ ; ' , . ` and
+        // leave those hotkeys unprotected).
+        let c = match token.chars().next() {
+            Some(c) => c,
+            None => return false,
+        };
+        return c.is_ascii_alphanumeric()
+            || matches!(
+                token,
+                "/" | "-" | "=" | "[" | "]" | "\\" | ";" | "'" | "," | "." | "`"
+            );
+    }
+    false
+}
+
+/// Canonical sink for a raw binding, or `Ok(None)` when no automatic sink is
+/// required. Platform applicability (Hyprland + Wayland) is decided by the
+/// manager; this is purely key-shape.
+pub(crate) fn sink_spec(raw: &str) -> Result<Option<SinkSpec>, SinkError> {
+    if !is_printable_key(raw) {
+        return Ok(None);
+    }
+    let parsed = ParsedBinding::parse(raw).expect("is_printable_key parsed it");
+    let Some(bind) = HyprlandBind::from_parsed(&parsed) else {
+        return Err(SinkError::Unmappable {
+            binding: raw.to_string(),
+            reason: "unmappable modifiers".to_string(),
+        });
+    };
+    Ok(Some(SinkSpec {
+        key: bind.sink_key(),
+        display: bind.display(),
+        runtime_bind: bind.runtime_bind.clone(),
+        unbind_arg: bind.unbind_arg(),
+    }))
+}
+
+/// Failure of a sink operation. `Unmappable` is not a safety failure: the
+/// binding simply has no automatic sink (backend validation handles invalid
+/// strings upstream).
+#[derive(Debug)]
+pub enum SinkError {
+    Unmappable { binding: String, reason: String },
+    Safety(HotkeySafetyError),
+}
+
+impl SinkError {
+    /// The typed safety error, when this is one.
+    pub fn safety(&self) -> Option<&HotkeySafetyError> {
+        match self {
+            Self::Safety(e) => Some(e),
+            Self::Unmappable { .. } => None,
+        }
+    }
+
+    /// Actionable message for command responses.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unmappable { binding, reason } => {
+                format!("Voxix can't map the hotkey '{binding}' to a key sink: {reason}")
+            }
+            Self::Safety(e) => e.message.clone(),
+        }
+    }
+}
+
+// ============================================================================
+// Hyprland control (hyprctl + event socket) — trait-extracted for tests
+// ============================================================================
+
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+use tauri::{Emitter as _, Runtime};
+
+use crate::settings::ShortcutBinding;
+
+/// Failure of a hyprctl operation, classified for the safety codes.
+#[derive(Debug)]
+pub(crate) enum ControlError {
+    /// `hyprctl` could not be executed at all
+    /// (maps to [`HotkeySafetyCode::HyprctlUnavailable`]).
+    Unavailable(String),
+    /// `hyprctl` ran but failed or returned unparseable data
+    /// (maps to [`HotkeySafetyCode::QueryFailed`] for queries and
+    /// [`HotkeySafetyCode::ApplyFailed`] for bind/unbind).
+    Failed(String),
+}
+
+impl ControlError {
+    fn message(&self) -> String {
+        match self {
+            Self::Unavailable(m) | Self::Failed(m) => m.clone(),
+        }
+    }
+}
+
+/// Test seam over the compositor control plane: the `hyprctl binds` query,
+/// runtime `bind`/`unbind` application, and the Hyprland event socket.
+pub(crate) trait HyprlandControl: Send + Sync {
+    /// `hyprctl binds -j`, parsed.
+    fn list_binds(&self) -> Result<Vec<HyprBind>, ControlError>;
+    /// `hyprctl keyword bind <runtime_bind>`.
+    fn bind(&self, spec: &SinkSpec) -> Result<(), ControlError>;
+    /// `hyprctl keyword unbind <unbind_arg>` — key-wide removal.
+    fn unbind(&self, spec: &SinkSpec) -> Result<(), ControlError>;
+    /// Next event line from the Hyprland event socket. `Ok(Some(line))` is an
+    /// event (e.g. `configreloaded>>`), `Ok(None)` means the health-check
+    /// interval elapsed without an event (the caller runs the 60 s check),
+    /// `Err(())` means the socket is disconnected (the caller fails closed
+    /// and reconnects with backoff).
+    fn next_event(&self) -> Result<Option<String>, ()>;
+}
+
+/// Production control: real `hyprctl` plus the Hyprland event socket.
+pub(crate) struct HyprctlControl {
+    conn: Mutex<Option<EventConnection>>,
+}
+
+#[cfg(unix)]
+struct EventConnection {
+    stream: UnixStream,
+    /// Partial line carried across `next_event` calls.
+    partial: Vec<u8>,
+}
+
+#[cfg(not(unix))]
+struct EventConnection;
+
+/// Health-check interval: the event read timeout doubles as the 60 s ticker.
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Bounded post-apply verification: re-query until the exact consuming bind is
+/// observed, never unbounded.
+const VERIFY_ATTEMPTS: usize = 10;
+const VERIFY_DELAY: Duration = Duration::from_millis(100);
+/// Disconnect reconnect backoff while shortcuts are initialized.
+const RECONNECT_BACKOFF: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+/// Wire name of the safety event. tauri-specta kebab-cases the registered
+/// event type `HotkeySafetyChanged`, so manual emissions must use the same
+/// exact string.
+const SAFETY_EVENT: &str = "hotkey-safety-changed";
+
+impl Default for HyprctlControl {
+    fn default() -> Self {
+        Self {
+            conn: Mutex::new(None),
+        }
+    }
+}
+
+/// Resolve and connect the Hyprland event socket:
+/// `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock`, with
+/// the documented legacy `/tmp/hypr/...` fallback only when present.
+#[cfg(unix)]
+fn connect_event_socket() -> Option<UnixStream> {
+    let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let path = std::path::Path::new(&dir)
+            .join("hypr")
+            .join(&signature)
+            .join(".socket2.sock");
+        if let Ok(stream) = UnixStream::connect(&path) {
+            return Some(stream);
+        }
+    }
+    let legacy = std::path::Path::new("/tmp/hypr")
+        .join(&signature)
+        .join(".socket2.sock");
+    if legacy.exists() {
+        if let Ok(stream) = UnixStream::connect(&legacy) {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+impl HyprlandControl for HyprctlControl {
+    fn list_binds(&self) -> Result<Vec<HyprBind>, ControlError> {
+        let output = std::process::Command::new("hyprctl")
+            .args(["binds", "-j"])
+            .output()
+            .map_err(|e| ControlError::Unavailable(format!("failed to run hyprctl: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ControlError::Failed(format!(
+                "hyprctl binds -j failed: {}",
+                stderr.trim()
+            )));
+        }
+        serde_json::from_slice::<Vec<HyprBind>>(&output.stdout)
+            .map_err(|e| ControlError::Failed(format!("failed to parse hyprctl binds JSON: {e}")))
+    }
+
+    fn bind(&self, spec: &SinkSpec) -> Result<(), ControlError> {
+        let output = std::process::Command::new("hyprctl")
+            .args(["keyword", "bind", &spec.runtime_bind])
+            .output()
+            .map_err(|e| ControlError::Unavailable(format!("failed to run hyprctl: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ControlError::Failed(format!(
+                "hyprctl bind {} failed: {}",
+                spec.display,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn unbind(&self, spec: &SinkSpec) -> Result<(), ControlError> {
+        // `unbind` is key-wide: callers guarantee the key is unreferenced,
+        // process-owned, and still exact (freshly verified) before invoking.
+        let output = std::process::Command::new("hyprctl")
+            .args(["keyword", "unbind", &spec.unbind_arg])
+            .output()
+            .map_err(|e| ControlError::Unavailable(format!("failed to run hyprctl: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ControlError::Failed(format!(
+                "hyprctl unbind {} failed: {}",
+                spec.display,
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn next_event(&self) -> Result<Option<String>, ()> {
+        #[cfg(not(unix))]
+        {
+            let _ = self.conn.lock().unwrap();
+            return Err(());
+        }
+        let mut guard = self.conn.lock().unwrap();
+        let conn = match guard.as_mut() {
+            Some(conn) => conn,
+            None => {
+                let stream = match connect_event_socket() {
+                    Some(stream) => stream,
+                    None => return Err(()),
+                };
+                if stream
+                    .set_read_timeout(Some(HEALTH_CHECK_INTERVAL))
+                    .is_err()
+                {
+                    return Err(());
+                }
+                *guard = Some(EventConnection {
+                    stream,
+                    partial: Vec::new(),
+                });
+                guard.as_mut().unwrap()
+            }
+        };
+        loop {
+            if let Some(pos) = conn.partial.iter().position(|&b| b == b'\n') {
+                let line: String = conn.partial[..pos].iter().map(|&b| b as char).collect();
+                conn.partial.drain(..=pos);
+                return Ok(Some(line));
+            }
+            let mut chunk = [0u8; 4096];
+            match conn.stream.read(&mut chunk) {
+                Ok(0) => {
+                    *guard = None;
+                    return Err(());
+                }
+                Ok(n) => conn.partial.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(_) => {
+                    *guard = None;
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Backend registrar / event emitter seams (production + test fakes)
+// ============================================================================
+
+/// Shortcut-backend seam. The production implementation calls the unchecked
+/// backend primitives in [`super`]; the manager never calls the checked
+/// public path, so there is no cycle (checked = ensure + unchecked, and the
+/// unchecked side never touches the manager). Generic over the runtime so
+/// tests can drive the manager with the mock runtime.
+pub(crate) trait ShortcutRegistrar<R: Runtime>: Send + Sync {
+    fn register(&self, app: &AppHandle<R>, binding: &ShortcutBinding) -> Result<(), String>;
+    fn unregister(&self, app: &AppHandle<R>, binding: &ShortcutBinding) -> Result<(), String>;
+}
+
+pub(crate) struct BackendRegistrar;
+
+// The unchecked primitives dispatch into the Wry-bound backends (Tauri
+// global-shortcut / voxix-keys state), so the production registrar instance
+// is Wry-only. Tests inject their own registrar fake for the mock runtime.
+impl ShortcutRegistrar<tauri::Wry> for BackendRegistrar {
+    fn register(
+        &self,
+        app: &AppHandle<tauri::Wry>,
+        binding: &ShortcutBinding,
+    ) -> Result<(), String> {
+        super::register_shortcut_unchecked(app, binding)
+    }
+
+    fn unregister(
+        &self,
+        app: &AppHandle<tauri::Wry>,
+        binding: &ShortcutBinding,
+    ) -> Result<(), String> {
+        super::unregister_shortcut_unchecked(app, binding)
+    }
+}
+
+/// Safety-event emission seam (production: Tauri event; tests: recorder).
+pub(crate) trait SafetyEmitter<R: Runtime>: Send + Sync {
+    fn emit(&self, app: &AppHandle<R>, payload: &HotkeySafetyChanged);
+}
+
+pub(crate) struct AppEmitter;
+
+impl<R: Runtime> SafetyEmitter<R> for AppEmitter {
+    fn emit(&self, app: &AppHandle<R>, payload: &HotkeySafetyChanged) {
+        let _ = app.emit(SAFETY_EVENT, payload);
+    }
+}
+
+/// Platform gate. Production reads the live session environment; tests
+/// inject a deterministic value so the unaffected-platform behavior is
+/// testable on any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlatformProbe {
+    /// Decide from the environment: Hyprland + Wayland only.
+    Auto,
+    /// Behave as Hyprland + Wayland.
+    HyprlandWayland,
+    /// Behave as an unaffected platform (X11, Sway, niri, GNOME, KDE,
+    /// macOS, Windows): the sink policy never engages.
+    Unaffected,
+}
+
+/// What triggered a reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconcileReason {
+    /// `configreloaded>>`: full fail-closed sequence with ownership
+    /// invalidation.
+    ConfigReloaded,
+    /// The event socket reconnected after a disconnect: same full sequence
+    /// (a compositor restart clears runtime binds).
+    Reconnect,
+    /// The 60 s health check observed a mismatch: targeted to affected sinks.
+    HealthMismatch,
+    /// A degraded binding transaction asked for one targeted reconcile.
+    Degraded,
+}
+
+/// Receipt of a successful ensure: what state this call created or adopted.
+#[derive(Debug, Clone)]
+pub struct EnsureReceipt {
+    pub binding_id: String,
+    /// `Some` when the binding requires an automatic sink.
+    pub sink_key: Option<SinkKey>,
+    /// This call applied the runtime sink (now process-owned).
+    pub created: bool,
+    /// A pre-existing exact sink was adopted (external, never removed).
+    pub adopted: bool,
+}
+
+impl EnsureReceipt {
+    fn noop(binding_id: &str) -> Self {
+        Self {
+            binding_id: binding_id.to_string(),
+            sink_key: None,
+            created: false,
+            adopted: false,
+        }
+    }
+}
+
+/// Outcome of a manual (debug UI) sink removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticRemoveOutcome {
+    /// The owned, unreferenced, still-exact sink was unbound.
+    Removed,
+    /// The sink was left in place; the string is the actionable reason.
+    Refused(String),
+}
+
+// ============================================================================
+// Manager
+// ============================================================================
+
+/// Outcome of a binding change transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeOutcome {
+    /// Full success.
+    Complete,
+    /// The in-memory shortcut switched but settings persistence failed;
+    /// one targeted reconcile was scheduled.
+    Degraded,
+}
+
+/// Process-managed owner of the Hyprland key sinks: classification, ensure,
+/// reload self-healing, and transactional cleanup. Managed once by Tauri
+/// during normal GUI setup on Linux. Generic over the Tauri runtime so tests
+/// can drive it with the mock runtime; production uses the default [`tauri::Wry`].
+pub struct HotkeySinkManager<R: Runtime = tauri::Wry> {
+    app: AppHandle<R>,
+    inner: Mutex<SinkState>,
+    stop: Arc<AtomicBool>,
+    control: Arc<dyn HyprlandControl>,
+    registrar: Arc<dyn ShortcutRegistrar<R>>,
+    emitter: Arc<dyn SafetyEmitter<R>>,
+    monitor: Mutex<Option<JoinHandle<()>>>,
+    platform: PlatformProbe,
+    /// Disconnect backoff schedule (production uses [`RECONNECT_BACKOFF`];
+    /// tests use tiny delays).
+    backoff: Vec<Duration>,
+}
+
+impl<R: Runtime> HotkeySinkManager<R> {
+    /// Production constructor: real hyprctl, the unchecked backend
+    /// primitives, and Tauri event emission. Starts the event monitor on a
+    /// detected Hyprland + Wayland session. Wry-only: the unchecked backend
+    /// primitives dispatch into the Wry-bound backends.
+    pub fn new(app: AppHandle<tauri::Wry>) -> Arc<HotkeySinkManager<tauri::Wry>> {
+        let control: Arc<dyn HyprlandControl> = Arc::new(HyprctlControl::default());
+        let registrar: Arc<dyn ShortcutRegistrar<tauri::Wry>> = Arc::new(BackendRegistrar);
+        let emitter: Arc<dyn SafetyEmitter<tauri::Wry>> = Arc::new(AppEmitter);
+        HotkeySinkManager::<tauri::Wry>::spawn(
+            app,
+            control,
+            registrar,
+            emitter,
+            PlatformProbe::Auto,
+            RECONNECT_BACKOFF.to_vec(),
+            true,
+        )
+    }
+
+    /// Test-only release of a binding's sink reference without touching the
+    /// listener (the fakes have no settings store to rebuild bindings from).
+    #[cfg(test)]
+    fn release_locked_for_test(&self, binding_id: &str) {
+        let mut state = self.inner.lock().unwrap();
+        self.release_locked(&mut state, binding_id);
+    }
+
+    /// Test constructor: injected fakes, deterministic platform, optional
+    /// monitor thread, tiny backoff.
+    #[cfg(test)]
+    pub(crate) fn with_deps(
+        app: AppHandle<R>,
+        control: Arc<dyn HyprlandControl>,
+        registrar: Arc<dyn ShortcutRegistrar<R>>,
+        emitter: Arc<dyn SafetyEmitter<R>>,
+        platform: PlatformProbe,
+        backoff: Vec<Duration>,
+        start_monitor: bool,
+    ) -> Arc<Self> {
+        Self::spawn(
+            app,
+            control,
+            registrar,
+            emitter,
+            platform,
+            backoff,
+            start_monitor,
+        )
+    }
+
+    fn spawn(
+        app: AppHandle<R>,
+        control: Arc<dyn HyprlandControl>,
+        registrar: Arc<dyn ShortcutRegistrar<R>>,
+        emitter: Arc<dyn SafetyEmitter<R>>,
+        platform: PlatformProbe,
+        backoff: Vec<Duration>,
+        start_monitor: bool,
+    ) -> Arc<Self> {
+        let manager = Arc::new(Self {
+            app,
+            inner: Mutex::new(SinkState::default()),
+            stop: Arc::new(AtomicBool::new(false)),
+            control,
+            registrar,
+            emitter,
+            monitor: Mutex::new(None),
+            platform,
+            backoff: if backoff.is_empty() {
+                RECONNECT_BACKOFF.to_vec()
+            } else {
+                backoff
+            },
+        });
+        if start_monitor && manager.applies() {
+            let stop = manager.stop.clone();
+            let control = manager.control.clone();
+            let worker = manager.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("hotkey-sink-monitor".into())
+                .spawn(move || monitor_loop(worker, control, stop))
+            {
+                *manager.monitor.lock().unwrap() = Some(handle);
+            }
+        }
+        manager
+    }
+
+    /// The sink policy applies only on a positively detected Hyprland +
+    /// Wayland session; every other platform keeps its existing behavior.
+    pub fn applies(&self) -> bool {
+        match self.platform {
+            PlatformProbe::HyprlandWayland => true,
+            PlatformProbe::Unaffected => false,
+            PlatformProbe::Auto => wayland_session() && detect_compositor() == "hyprland",
+        }
+    }
+
+    /// True while at least one sink-backed binding is tracked (gates the
+    /// 60 s health check and the disconnect backoff).
+    fn has_desired_sinks(state: &SinkState) -> bool {
+        !state.bindings_by_id.is_empty()
+    }
+
+    /// Ensure the exact consuming sink for a binding, when the policy
+    /// requires one. No-op (empty receipt) on unaffected platforms and for
+    /// non-printable bindings. Callers must run this before registering the
+    /// listener; the checked registration path does exactly that.
+    pub fn ensure_for_binding(
+        &self,
+        binding_id: &str,
+        raw: &str,
+    ) -> Result<EnsureReceipt, SinkError> {
+        let mut state = self.inner.lock().unwrap();
+        self.ensure_locked(&mut state, binding_id, raw)
+    }
+
+    /// Per-binding ensure: resolve the sink spec for `raw` (no-op when the
+    /// policy does not apply or the key is not printable) and delegate to
+    /// [`HotkeySinkManager::ensure_key_locked`].
+    fn ensure_locked(
+        &self,
+        state: &mut SinkState,
+        binding_id: &str,
+        raw: &str,
+    ) -> Result<EnsureReceipt, SinkError> {
+        let spec = match sink_spec(raw) {
+            Ok(Some(spec)) if self.applies() => spec,
+            Ok(_) => return Ok(EnsureReceipt::noop(binding_id)),
+            Err(e) => return Err(e),
+        };
+        self.ensure_key_locked(state, &spec, raw, binding_id, true)
+    }
+
+    /// Core ensure, keyed by canonical [`SinkKey`] rather than binding id:
+    /// classify the live binds, adopt an exact sink as `External`, apply +
+    /// verify a missing one as `Owned`, or fail on a same-key conflict.
+    /// `raw` is the binding string the spec was derived from (error messages
+    /// and `raw_by_id` use it verbatim). `record_binding` adds the
+    /// per-binding mapping/`raw_by_id`/blocked bookkeeping (set false only by
+    /// flows that manage those separately).
+    fn ensure_key_locked(
+        &self,
+        state: &mut SinkState,
+        spec: &SinkSpec,
+        raw: &str,
+        reference: &str,
+        record_binding: bool,
+    ) -> Result<EnsureReceipt, SinkError> {
+        let binding_id = reference;
+
+        // This sink is already tracked (shared sink, or re-ensure after a
+        // suspend/reconcile): just add the reference.
+        if state.desired.contains_key(&spec.key) {
+            let adopted = {
+                let desired = state.desired.get_mut(&spec.key).expect("checked above");
+                if !desired.references.iter().any(|r| r == binding_id) {
+                    desired.references.push(binding_id.to_string());
+                }
+                matches!(desired.ownership, SinkOwnership::External)
+            };
+            if record_binding {
+                state
+                    .bindings_by_id
+                    .insert(binding_id.to_string(), spec.key.clone());
+                state
+                    .raw_by_id
+                    .insert(binding_id.to_string(), raw.to_string());
+                state.blocked.remove(binding_id);
+            }
+            recompute_initialized(state);
+            return Ok(EnsureReceipt {
+                binding_id: binding_id.to_string(),
+                sink_key: Some(spec.key.clone()),
+                created: false,
+                adopted,
+            });
+        }
+
+        match self.control.list_binds() {
+            Err(ControlError::Unavailable(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
+                HotkeySafetyCode::HyprctlUnavailable,
+                binding_id,
+                raw,
+                format!(
+                    "Hyprland control (hyprctl) is unavailable, so the key sink for {raw} \
+                         could not be verified: {msg}"
+                ),
+                true,
+            ))),
+            Err(ControlError::Failed(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
+                HotkeySafetyCode::QueryFailed,
+                binding_id,
+                raw,
+                format!(
+                    "The Hyprland bind query failed, so the key sink for {raw} could not be \
+                     verified: {msg}"
+                ),
+                true,
+            ))),
+            Ok(binds) => match classify_binds(&binds, &spec.key) {
+                BindClassification::Exact => {
+                    // A pre-existing exact sink is always external: Voxix
+                    // never removes it.
+                    state.desired.insert(
+                        spec.key.clone(),
+                        DesiredSink {
+                            spec: spec.clone(),
+                            ownership: SinkOwnership::External,
+                            references: vec![binding_id.to_string()],
+                        },
+                    );
+                    if record_binding {
+                        state
+                            .bindings_by_id
+                            .insert(binding_id.to_string(), spec.key.clone());
+                        state
+                            .raw_by_id
+                            .insert(binding_id.to_string(), raw.to_string());
+                        state.blocked.remove(binding_id);
+                    }
+                    recompute_initialized(state);
+                    info!(
+                        "hotkey sink for {} ({}) adopted as external (pre-existing exact bind)",
+                        binding_id, spec.display
+                    );
+                    Ok(EnsureReceipt {
+                        binding_id: binding_id.to_string(),
+                        sink_key: Some(spec.key.clone()),
+                        created: false,
+                        adopted: true,
+                    })
+                }
+                BindClassification::Missing => {
+                    if let Err(e) = self.control.bind(&spec) {
+                        return Err(SinkError::Safety(HotkeySafetyError::new(
+                            HotkeySafetyCode::ApplyFailed,
+                            binding_id,
+                            raw,
+                            format!(
+                                "Could not apply the runtime key sink for {} ({}): {}",
+                                raw,
+                                spec.display,
+                                e.message()
+                            ),
+                            true,
+                        )));
+                    }
+                    self.verify_applied_locked(spec, binding_id, raw)?;
+                    let generation = state.monitor_generation;
+                    state.desired.insert(
+                        spec.key.clone(),
+                        DesiredSink {
+                            spec: spec.clone(),
+                            ownership: SinkOwnership::Owned { generation },
+                            references: vec![binding_id.to_string()],
+                        },
+                    );
+                    if record_binding {
+                        state
+                            .bindings_by_id
+                            .insert(binding_id.to_string(), spec.key.clone());
+                        state
+                            .raw_by_id
+                            .insert(binding_id.to_string(), raw.to_string());
+                        state.blocked.remove(binding_id);
+                    }
+                    recompute_initialized(state);
+                    info!(
+                        "hotkey sink for {} ({}) applied and verified (owned by this process)",
+                        binding_id, spec.display
+                    );
+                    Ok(EnsureReceipt {
+                        binding_id: binding_id.to_string(),
+                        sink_key: Some(spec.key.clone()),
+                        created: true,
+                        adopted: false,
+                    })
+                }
+                BindClassification::Conflict(matches) => {
+                    let action = conflicting_action(&matches);
+                    // The binding is tracked and marked blocked so the
+                    // affected shortcut stays disabled; no sink is recorded
+                    // because the conflicting bind is not Voxix's to manage.
+                    if record_binding {
+                        state
+                            .bindings_by_id
+                            .insert(binding_id.to_string(), spec.key.clone());
+                        state
+                            .raw_by_id
+                            .insert(binding_id.to_string(), raw.to_string());
+                        state.blocked.insert(binding_id.to_string());
+                    }
+                    recompute_initialized(state);
+                    warn!(
+                        "hotkey sink conflict for {} ({}): same-key bind runs '{action}'",
+                        binding_id, spec.display
+                    );
+                    Err(SinkError::Safety(HotkeySafetyError {
+                        code: HotkeySafetyCode::Conflict,
+                        binding_id: binding_id.to_string(),
+                        binding: raw.to_string(),
+                        compositor: "hyprland".to_string(),
+                        conflicting_action: Some(action.clone()),
+                        message: format!(
+                            "A Hyprland bind for {} already runs a different action ({action}). \
+                             Voxix will not overwrite or remove it. Remove or change that \
+                             Hyprland binding, or choose a different Voxix shortcut, then retry.",
+                            spec.display
+                        ),
+                        retryable: false,
+                    }))
+                }
+            },
+        }
+    }
+
+    /// Single bounded post-apply verification: re-query until the exact
+    /// consuming bind is observed (never unbounded).
+    fn verify_applied_locked(
+        &self,
+        spec: &SinkSpec,
+        binding_id: &str,
+        raw: &str,
+    ) -> Result<(), SinkError> {
+        for attempt in 0..VERIFY_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(VERIFY_DELAY);
+            }
+            match self.control.list_binds() {
+                Ok(binds) => match classify_binds(&binds, &spec.key) {
+                    BindClassification::Exact => return Ok(()),
+                    BindClassification::Conflict(matches) => {
+                        let action = conflicting_action(&matches);
+                        return Err(SinkError::Safety(HotkeySafetyError {
+                            code: HotkeySafetyCode::Conflict,
+                            binding_id: binding_id.to_string(),
+                            binding: raw.to_string(),
+                            compositor: "hyprland".to_string(),
+                            conflicting_action: Some(action.clone()),
+                            message: format!(
+                                "A conflicting same-key Hyprland bind ({action}) appeared while \
+                                 verifying the key sink for {} ({raw}).",
+                                spec.display
+                            ),
+                            retryable: false,
+                        }));
+                    }
+                    BindClassification::Missing => continue,
+                },
+                Err(e) => {
+                    return Err(SinkError::Safety(HotkeySafetyError::new(
+                        HotkeySafetyCode::VerificationFailed,
+                        binding_id,
+                        raw,
+                        format!(
+                            "Applied the key sink for {raw} but the verification query failed: {}",
+                            e.message()
+                        ),
+                        true,
+                    )));
+                }
+            }
+        }
+        Err(SinkError::Safety(HotkeySafetyError::new(
+            HotkeySafetyCode::VerificationFailed,
+            binding_id,
+            raw,
+            format!(
+                "Applied the key sink for {raw} but the exact consuming bind was not observed \
+                 in Hyprland within the verification window."
+            ),
+            true,
+        )))
+    }
+
+    /// Drop a binding's sink reference. Unbinds only when the sink becomes
+    /// unreferenced, is process-owned, and a fresh query proves it is still
+    /// the exact sink with no conflict. Any other state clears ownership and
+    /// leaves the bind untouched.
+    fn release_locked(&self, state: &mut SinkState, binding_id: &str) {
+        let Some(key) = state.bindings_by_id.remove(binding_id) else {
+            return;
+        };
+        state.raw_by_id.remove(binding_id);
+        state.blocked.remove(binding_id);
+        self.drop_sink_reference(state, &key, binding_id);
+    }
+
+    /// Drop one `reference` from the sink identified by `key`, unbinding it
+    /// only when it becomes unreferenced, process-owned, and still the exact
+    /// sink (fresh query immediately before the key-wide unbind). Looks the
+    /// sink up **by key**, never through `bindings_by_id` — during a binding
+    /// change the id may already map to the NEW sink, so a by-id lookup here
+    /// would drop a reference from the wrong sink (the same-id transaction
+    /// defect). Any mismatch clears ownership and leaves the bind untouched.
+    fn drop_sink_reference(&self, state: &mut SinkState, key: &SinkKey, reference: &str) {
+        let Some(spec) = state.desired.get(key).map(|d| d.spec.clone()) else {
+            return;
+        };
+        let display = spec.display.clone();
+        let (unreferenced, owned) = {
+            let Some(desired) = state.desired.get_mut(key) else {
+                return;
+            };
+            desired.references.retain(|r| r != reference);
+            (
+                desired.references.is_empty(),
+                matches!(desired.ownership, SinkOwnership::Owned { .. }),
+            )
+        };
+        if !unreferenced {
+            // Still needed by another enabled binding: keep the sink.
+            recompute_initialized(state);
+            return;
+        }
+        if owned {
+            // Fresh exact + no-conflict verification immediately before
+            // the key-wide unbind.
+            let removed = match self.control.list_binds() {
+                Ok(binds) if classify_binds(&binds, key) == BindClassification::Exact => {
+                    matches!(self.control.unbind(&spec), Ok(()))
+                }
+                _ => false,
+            };
+            if removed {
+                state.desired.remove(key);
+                info!(
+                    "hotkey sink {} removed (owned, unreferenced, still exact)",
+                    display
+                );
+            } else {
+                // State no longer matches exactly: stop tracking and leave
+                // the bind untouched (conservative orphan).
+                state.desired.remove(key);
+                warn!(
+                    "hotkey sink {} left in place: state no longer matches the exact owned \
+                     sink; cleared ownership instead of unbinding",
+                    display
+                );
+            }
+        } else {
+            // External: never removed; it is no longer desired by any
+            // binding.
+            state.desired.remove(key);
+            info!("hotkey sink {} released: external, left in place", display);
+        }
+        recompute_initialized(state);
+    }
+
+    /// Checked registration: ensure the sink (if required) and register the
+    /// listener, atomically under the manager mutex so a concurrent reload
+    /// reconcile cannot interleave. On registration failure only the state
+    /// created by this attempt is released; adopted external sinks are never
+    /// removed. The raw string is recorded for every registered binding —
+    /// sink-backed or not — so reconcile/shutdown can rebuild the exact
+    /// listener registration.
+    pub fn register_checked(&self, binding: &ShortcutBinding) -> Result<(), SinkError> {
+        let mut state = self.inner.lock().unwrap();
+        if let Err(e) = self.ensure_locked(&mut state, &binding.id, &binding.current_binding) {
+            return Err(e);
+        }
+        match self
+            .registrar
+            .register(&self.app, binding)
+            .map_err(|msg| self.backend_error(&state, &binding.id, &binding.current_binding, msg))
+        {
+            Ok(()) => {
+                state.active.insert(binding.id.clone());
+                // Every active binding's raw string must survive in
+                // `raw_by_id`: non-sink bindings never pass through
+                // `ensure_locked`'s bookkeeping, and shutdown/reconcile would
+                // otherwise rebuild them with `raw = id`.
+                state
+                    .raw_by_id
+                    .insert(binding.id.clone(), binding.current_binding.clone());
+                recompute_initialized(&mut state);
+                Ok(())
+            }
+            Err(e) => {
+                // Release only what this attempt created.
+                self.release_locked(&mut state, &binding.id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Checked unregistration: the listener goes first, then the owned sink
+    /// reference is released (possibly unbinding the now-unreferenced sink).
+    pub fn unregister_checked(&self, binding: &ShortcutBinding) -> Result<(), String> {
+        let mut state = self.inner.lock().unwrap();
+        let result = self.registrar.unregister(&self.app, binding);
+        state.active.remove(&binding.id);
+        self.release_locked(&mut state, &binding.id);
+        result
+    }
+
+    /// Ownership label of the tracked sink for `raw`, for the diagnostic
+    /// info: `"owned"` or `"external"`. `None` when the policy does not
+    /// apply, the key is not printable, or no sink is tracked for it
+    /// (including conflict-blocked keys, which never record a sink).
+    pub fn tracked_ownership(&self, raw: &str) -> Option<&'static str> {
+        let state = self.inner.lock().unwrap();
+        let spec_owned = sink_spec(raw).ok()?;
+        let spec = spec_owned.as_ref()?;
+        let desired = state.desired.get(&spec.key)?;
+        Some(match desired.ownership {
+            SinkOwnership::External => "external",
+            SinkOwnership::Owned { .. } => "owned",
+        })
+    }
+
+    /// Diagnostic (debug UI) apply: ensure the exact consuming sink for
+    /// `raw` and track it under the synthetic `"diagnostic"` reference.
+    /// PASSIVE: listener state (`active`/`blocked`/`bindings_by_id`/
+    /// `raw_by_id`) is never touched, so a later real ensure for the same
+    /// key merges into this entry and keeps the ownership (an owned sink
+    /// stays owned; an adopted external one stays external and is never
+    /// removed).
+    pub fn diagnostic_apply(&self, raw: &str) -> Result<EnsureReceipt, SinkError> {
+        let mut state = self.inner.lock().unwrap();
+        let spec = match sink_spec(raw) {
+            Ok(Some(spec)) if self.applies() => spec,
+            Ok(_) => {
+                return Err(SinkError::Unmappable {
+                    binding: raw.to_string(),
+                    reason: if self.applies() {
+                        "this hotkey does not type a printable key, so there is no key sink to apply"
+                            .to_string()
+                    } else {
+                        "key sinks are only managed on Hyprland under Wayland".to_string()
+                    },
+                })
+            }
+            Err(e) => return Err(e),
+        };
+
+        // Already tracked (a real binding or an earlier diagnostic apply):
+        // the sink already exists, so nothing more to do.
+        if let Some(desired) = state.desired.get(&spec.key) {
+            return Ok(EnsureReceipt {
+                binding_id: "diagnostic".to_string(),
+                sink_key: Some(spec.key.clone()),
+                created: false,
+                adopted: matches!(desired.ownership, SinkOwnership::External),
+            });
+        }
+
+        match self.control.list_binds() {
+            Err(ControlError::Unavailable(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
+                HotkeySafetyCode::HyprctlUnavailable,
+                "diagnostic",
+                raw,
+                format!(
+                    "Hyprland control (hyprctl) is unavailable, so the key sink for {raw} \
+                         could not be verified: {msg}"
+                ),
+                true,
+            ))),
+            Err(ControlError::Failed(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
+                HotkeySafetyCode::QueryFailed,
+                "diagnostic",
+                raw,
+                format!(
+                    "The Hyprland bind query failed, so the key sink for {raw} could not be \
+                     verified: {msg}"
+                ),
+                true,
+            ))),
+            Ok(binds) => match classify_binds(&binds, &spec.key) {
+                BindClassification::Exact => {
+                    // A pre-existing exact sink is always external: Voxix
+                    // never removes it.
+                    state.desired.insert(
+                        spec.key.clone(),
+                        DesiredSink {
+                            spec: spec.clone(),
+                            ownership: SinkOwnership::External,
+                            references: vec!["diagnostic".to_string()],
+                        },
+                    );
+                    info!(
+                        "diagnostic hotkey sink {} ({}) adopted as external (pre-existing exact bind)",
+                        raw, spec.display
+                    );
+                    Ok(EnsureReceipt {
+                        binding_id: "diagnostic".to_string(),
+                        sink_key: Some(spec.key.clone()),
+                        created: false,
+                        adopted: true,
+                    })
+                }
+                BindClassification::Missing => {
+                    if let Err(e) = self.control.bind(&spec) {
+                        return Err(SinkError::Safety(HotkeySafetyError::new(
+                            HotkeySafetyCode::ApplyFailed,
+                            "diagnostic",
+                            raw,
+                            format!(
+                                "Could not apply the runtime key sink for {} ({}): {}",
+                                raw,
+                                spec.display,
+                                e.message()
+                            ),
+                            true,
+                        )));
+                    }
+                    self.verify_applied_locked(&spec, "diagnostic", raw)?;
+                    let generation = state.monitor_generation;
+                    state.desired.insert(
+                        spec.key.clone(),
+                        DesiredSink {
+                            spec: spec.clone(),
+                            ownership: SinkOwnership::Owned { generation },
+                            references: vec!["diagnostic".to_string()],
+                        },
+                    );
+                    info!(
+                        "diagnostic hotkey sink {} ({}) applied and verified (owned by this process)",
+                        raw, spec.display
+                    );
+                    Ok(EnsureReceipt {
+                        binding_id: "diagnostic".to_string(),
+                        sink_key: Some(spec.key.clone()),
+                        created: true,
+                        adopted: false,
+                    })
+                }
+                BindClassification::Conflict(matches) => {
+                    let action = conflicting_action(&matches);
+                    warn!(
+                        "diagnostic hotkey sink conflict for {} ({}): same-key bind runs '{action}'",
+                        raw, spec.display
+                    );
+                    Err(SinkError::Safety(HotkeySafetyError {
+                        code: HotkeySafetyCode::Conflict,
+                        binding_id: "diagnostic".to_string(),
+                        binding: raw.to_string(),
+                        compositor: "hyprland".to_string(),
+                        conflicting_action: Some(action.clone()),
+                        message: format!(
+                            "A Hyprland bind for {} already runs a different action ({action}). \
+                             Voxix will not overwrite or remove it. Remove or change that \
+                             Hyprland binding, or choose a different Voxix shortcut, then retry.",
+                            spec.display
+                        ),
+                        retryable: false,
+                    }))
+                }
+            },
+        }
+    }
+
+    /// Diagnostic (debug UI) removal: unbind the tracked sink for `raw` only
+    /// when it is process-owned, not referenced by any active binding, and a
+    /// fresh query proves it is still the exact sink with no conflict. Every
+    /// other state is a `Refused` with an actionable reason; the bind is
+    /// left untouched.
+    pub fn diagnostic_remove(&self, raw: &str) -> Result<DiagnosticRemoveOutcome, String> {
+        let spec = match sink_spec(raw) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => {
+                return Ok(DiagnosticRemoveOutcome::Refused(
+                    "This hotkey does not use a key sink, so there is nothing to remove."
+                        .to_string(),
+                ))
+            }
+            Err(e) => return Err(e.message()),
+        };
+        let mut state = self.inner.lock().unwrap();
+        let Some(desired) = state.desired.get(&spec.key).cloned() else {
+            return Ok(DiagnosticRemoveOutcome::Refused(
+                "Voxix is not managing a key sink for this hotkey, so there is nothing to remove."
+                    .to_string(),
+            ));
+        };
+        match desired.ownership {
+            SinkOwnership::External => Ok(DiagnosticRemoveOutcome::Refused(format!(
+                "The key sink for {} was not applied by this Voxix process, so it is left in \
+                 place.",
+                spec.display
+            ))),
+            SinkOwnership::Owned { .. } => {
+                let active_refs: Vec<String> = desired
+                    .references
+                    .iter()
+                    .filter(|reference| state.active.contains(*reference))
+                    .cloned()
+                    .collect();
+                if !active_refs.is_empty() {
+                    return Ok(DiagnosticRemoveOutcome::Refused(format!(
+                        "The key sink for {} is still needed by the active shortcut(s) {}; \
+                         disable those shortcuts first.",
+                        spec.display,
+                        active_refs.join(", ")
+                    )));
+                }
+                // Fresh exact + no-conflict verification immediately before
+                // the key-wide unbind.
+                let removed = match self.control.list_binds() {
+                    Ok(binds) if classify_binds(&binds, &spec.key) == BindClassification::Exact => {
+                        matches!(self.control.unbind(&spec), Ok(()))
+                    }
+                    _ => false,
+                };
+                if removed {
+                    state.desired.remove(&spec.key);
+                    recompute_initialized(&mut state);
+                    info!(
+                        "diagnostic hotkey sink {} removed (owned, unreferenced, still exact)",
+                        spec.display
+                    );
+                    Ok(DiagnosticRemoveOutcome::Removed)
+                } else {
+                    Ok(DiagnosticRemoveOutcome::Refused(format!(
+                        "The key sink for {} could no longer be verified as the exact sink \
+                         applied by Voxix, so it was left in place.",
+                        spec.display
+                    )))
+                }
+            }
+        }
+    }
+
+    fn backend_error(
+        &self,
+        state: &SinkState,
+        binding_id: &str,
+        raw: &str,
+        msg: String,
+    ) -> SinkError {
+        if self.applies() && sink_spec(raw).is_ok_and(|s| s.is_some()) {
+            // The sink was ensured but the listener could not be registered.
+            state.blocked.contains(binding_id)
+                .then(|| SinkError::Safety(HotkeySafetyError::new(
+                    HotkeySafetyCode::RegistrationFailed,
+                    binding_id,
+                    raw,
+                    format!("The key sink for {raw} was verified but listener registration failed: {msg}"),
+                    true,
+                )))
+                .unwrap_or_else(|| SinkError::Safety(HotkeySafetyError::new(
+                    HotkeySafetyCode::RegistrationFailed,
+                    binding_id,
+                    raw,
+                    format!("Listener registration failed after the key sink was verified: {msg}"),
+                    true,
+                )))
+        } else {
+            SinkError::Safety(HotkeySafetyError::new(
+                HotkeySafetyCode::RegistrationFailed,
+                binding_id,
+                raw,
+                format!("Listener registration failed: {msg}"),
+                true,
+            ))
+        }
+    }
+
+    /// Unregister the listener during a UI capture session without altering
+    /// sink ownership, so resume can re-verify and re-register in place.
+    pub fn suspend_binding(&self, binding_id: &str, binding: &ShortcutBinding) {
+        let mut state = self.inner.lock().unwrap();
+        if !state.active.contains(binding_id) {
+            return;
+        }
+        state.suspended = true;
+        if let Err(e) = self.registrar.unregister(&self.app, binding) {
+            debug!("hotkey sink: could not unregister '{binding_id}' during suspend: {e}");
+        }
+        state.active.remove(binding_id);
+        debug!(
+            "hotkey sink: suspended '{binding_id}' ({}) for capture; ownership retained",
+            binding.current_binding
+        );
+    }
+
+    /// Re-verify the sink and re-register after a capture session. Uses the
+    /// checked path so a shortcut never becomes active without a verified
+    /// sink.
+    pub fn resume_binding(&self, binding: &ShortcutBinding) -> Result<(), SinkError> {
+        let mut state = self.inner.lock().unwrap();
+        state.suspended = false;
+        if state.active.contains(&binding.id) {
+            return Ok(());
+        }
+        if let Err(e) = self.ensure_locked(&mut state, &binding.id, &binding.current_binding) {
+            return Err(e);
+        }
+        match self
+            .registrar
+            .register(&self.app, binding)
+            .map_err(|msg| self.backend_error(&state, &binding.id, &binding.current_binding, msg))
+        {
+            Ok(()) => {
+                state.active.insert(binding.id.clone());
+                // Mirror `register_checked`: record the raw string for
+                // non-sink bindings too so shutdown/reconcile rebuilds them
+                // correctly.
+                state
+                    .raw_by_id
+                    .insert(binding.id.clone(), binding.current_binding.clone());
+                recompute_initialized(&mut state);
+                Ok(())
+            }
+            Err(e) => {
+                self.release_locked(&mut state, &binding.id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Transactional shortcut change (spec order):
+    /// 1. validate the new binding (sink feasibility);
+    /// 2. ensure/verify the new sink while the old listener/sink stay active
+    ///    (skipped when both strings resolve to the same canonical sink key);
+    /// 3. register the new listener;
+    /// 4. unregister the old listener;
+    /// 5. swap the manager ID mapping to the new binding, then drop the old
+    ///    sink reference **by key**;
+    /// 6. release/remove only the unreferenced, process-owned old sink.
+    ///
+    /// The swap-before-drop order is what keeps the same-id change (this
+    /// codebase keeps `old.id == new.id`) correct: the old key is captured
+    /// up front, step 5 first points the id at the new sink, and only then
+    /// is the OLD key's reference dropped by key — a by-id drop at that point
+    /// would find the new mapping and unbind the sink the new listener just
+    /// started using.
+    ///
+    /// Steps 2–3 failure: only newly created ownership is released and the
+    /// old registration is untouched. Old-unregister failure: the new
+    /// listener/sink is rolled back and the old is restored and re-verified.
+    /// Persistence/cleanup failure: the working new state is retained, the
+    /// outcome is `Degraded`, and one targeted reconcile is scheduled.
+    pub fn change_binding_transaction(
+        &self,
+        old: &ShortcutBinding,
+        new: &ShortcutBinding,
+    ) -> Result<ChangeOutcome, SinkError> {
+        let mut state = self.inner.lock().unwrap();
+        let old_raw = old.current_binding.as_str();
+        let new_raw = new.current_binding.as_str();
+
+        // Resolve both specs up front. `Ok(None)` means the key shape needs
+        // no sink at all; `Err` means unmappable (backend validation catches
+        // invalid strings upstream, so this is treated as "no sink" too).
+        let old_spec = sink_spec(old_raw).ok().flatten().filter(|_| self.applies());
+        let new_spec = sink_spec(new_raw).ok().flatten().filter(|_| self.applies());
+
+        // Same effective key: both strings map to the same canonical sink
+        // (including both needing no sink). The sink work is a no-op — only
+        // the raw string and listener need refreshing, and the old-sink
+        // release must not run (dropping the id from the shared sink would
+        // unbind it under the new listener).
+        // (None, None) is metadata-only here; mod.rs `change_binding` performs the
+        // listener swap for differing raw strings via `needs_listener_swap`.
+        let same_effective_key = match (&old_spec, &new_spec) {
+            (Some(a), Some(b)) => a.key == b.key,
+            (None, None) => true,
+            _ => false,
+        };
+
+        // 2. Ensure the new sink while the old one remains active.
+        if !same_effective_key {
+            if let Some(new_spec) = &new_spec {
+                if let Err(e) =
+                    self.ensure_key_locked(&mut state, new_spec, new_raw, &new.id, false)
+                {
+                    // Nothing changed: the old registration and settings stand.
+                    return Err(e);
+                }
+            }
+        }
+
+        // 3. Register the new listener (different accelerator, or the same
+        //    one re-registered idempotently when only metadata changed).
+        if !same_effective_key {
+            if let Err(e) = self
+                .registrar
+                .register(&self.app, new)
+                .map_err(|msg| self.backend_error(&state, &new.id, new_raw, msg))
+            {
+                // Steps 2–3 failure: release only the new ownership. The id
+                // may map to the new sink (ensure with `record_binding` was
+                // skipped, but the desired entry still references it), so
+                // release through both the id and the new key.
+                if let Some(new_spec) = &new_spec {
+                    self.release_locked(&mut state, &new.id);
+                    self.drop_sink_reference(&mut state, &new_spec.key, &new.id);
+                } else {
+                    self.release_locked(&mut state, &new.id);
+                }
+                return Err(e);
+            }
+        }
+
+        // Capture the old key BEFORE the mapping swap: after step 5 the id
+        // maps to the new sink, so the old key is unrecoverable from the id.
+        let old_key = old_spec.as_ref().map(|spec| {
+            state
+                .bindings_by_id
+                .get(&old.id)
+                .cloned()
+                .unwrap_or_else(|| spec.key.clone())
+        });
+
+        // 4. Unregister the old listener.
+        if !same_effective_key {
+            if let Err(e) = self.registrar.unregister(&self.app, old) {
+                error!(
+                    "hotkey sink: old listener unregister failed during change of '{}': {e}; rolling back",
+                    new.id
+                );
+                // Roll back: unregister new, release new ownership, then
+                // restore and re-verify the old registration.
+                if !same_effective_key {
+                    if let Err(e2) = self.registrar.unregister(&self.app, new) {
+                        error!("hotkey sink: rollback unregister of new binding failed: {e2}");
+                    }
+                    if let Some(new_spec) = &new_spec {
+                        self.release_locked(&mut state, &new.id);
+                        self.drop_sink_reference(&mut state, &new_spec.key, &new.id);
+                    } else {
+                        self.release_locked(&mut state, &new.id);
+                    }
+                }
+                let restore_err = match &old_spec {
+                    Some(old_spec) => self
+                        .ensure_key_locked(&mut state, old_spec, old_raw, &old.id, false)
+                        .and_then(|_| {
+                            self.registrar
+                                .register(&self.app, old)
+                                .map_err(|msg| self.backend_error(&state, &old.id, old_raw, msg))
+                        }),
+                    None => Ok(()),
+                };
+                match restore_err {
+                    Ok(()) => {
+                        // Restore the id mapping to the old sink (ensure with
+                        // `record_binding` was skipped).
+                        match &old_spec {
+                            Some(old_spec) => {
+                                state
+                                    .bindings_by_id
+                                    .insert(old.id.clone(), old_spec.key.clone());
+                            }
+                            None => {
+                                state.bindings_by_id.remove(&old.id);
+                            }
+                        }
+                        state.raw_by_id.insert(old.id.clone(), old_raw.to_string());
+                        state.active.insert(old.id.clone());
+                        recompute_initialized(&mut state);
+                    }
+                    Err(e3) => {
+                        error!("hotkey sink: restoring the old binding failed: {e3:?}");
+                    }
+                }
+                return Err(SinkError::Safety(HotkeySafetyError::new(
+                    HotkeySafetyCode::ApplyFailed,
+                    &new.id,
+                    new_raw,
+                    format!("Changing the shortcut failed while stopping the old listener ({e}); the previous shortcut was restored."),
+                    true,
+                )));
+            }
+        }
+
+        // 5. Swap the manager ID mapping to the new binding FIRST, then drop
+        //    the old reference by key (never by id).
+        state.raw_by_id.insert(new.id.clone(), new_raw.to_string());
+        if !same_effective_key {
+            match &new_spec {
+                Some(new_spec) => {
+                    state
+                        .bindings_by_id
+                        .insert(new.id.clone(), new_spec.key.clone());
+                }
+                None => {
+                    state.bindings_by_id.remove(&new.id);
+                }
+            }
+            // 6. Release only the old sink when it is unreferenced and
+            //    process-owned (fresh exact verification inside). The id now
+            //    maps to the NEW sink, so the old reference must be dropped
+            //    through the captured old key.
+            if let Some(old_key) = &old_key {
+                self.drop_sink_reference(&mut state, old_key, &old.id);
+            } else {
+                // The old binding needed no sink; just clear any stale
+                // mapping.
+                state.bindings_by_id.remove(&old.id);
+            }
+        }
+        state.active.remove(&old.id);
+        if !same_effective_key || state.active.contains(&new.id) {
+            state.active.insert(new.id.clone());
+        }
+        state.monitor_generation = state.monitor_generation.wrapping_add(1);
+        recompute_initialized(&mut state);
+        Ok(ChangeOutcome::Complete)
+    }
+
+    /// The shared 5-step reconciliation:
+    /// 1. unregister affected printable listeners (fail closed);
+    /// 2. invalidate pre-reload ownership (reload/reconnect reasons only);
+    /// 3. query `hyprctl binds -j`, classify each desired sink, adopt
+    ///    exact/external or apply+verify missing;
+    /// 4. re-register only verified bindings (skipped while suspended);
+    /// 5. return the payload for `Healthy` or actionable `Blocked` emission
+    ///    (emitted by the caller outside the mutex).
+    ///
+    /// Targeted reasons (`HealthMismatch`, `Degraded`) touch only sinks that
+    /// are currently not the exact sink; a fully consistent state is a no-op
+    /// so repeated triggers cannot duplicate bind/register work.
+    pub fn reconcile_active_shortcuts(&self, reason: ReconcileReason) {
+        let payload = {
+            let mut state = self.inner.lock().unwrap();
+            if Self::has_desired_sinks(&state) {
+                self.reconcile_locked(&mut state, reason, None)
+            } else {
+                None
+            }
+        };
+        if let Some(payload) = payload {
+            self.emitter.emit(&self.app, &payload);
+        }
+    }
+
+    fn reconcile_locked(
+        &self,
+        state: &mut SinkState,
+        reason: ReconcileReason,
+        pre: Option<Vec<HyprBind>>,
+    ) -> Option<HotkeySafetyChanged> {
+        let full = matches!(
+            reason,
+            ReconcileReason::ConfigReloaded | ReconcileReason::Reconnect
+        );
+        let binds = match pre.map(Ok).unwrap_or_else(|| self.control.list_binds()) {
+            Ok(binds) => binds,
+            Err(e) => {
+                // Fail closed: the sinks cannot be verified, so no listener
+                // may stay active.
+                let affected = Self::unregister_active(state, self, Self::active_sink_ids(state));
+                state.blocked.extend(state.bindings_by_id.keys().cloned());
+                state.monitor_generation = state.monitor_generation.wrapping_add(1);
+                recompute_initialized(state);
+                return Some(HotkeySafetyChanged {
+                    status: HotkeySafetyStatus::Blocked,
+                    affected_binding_ids: affected,
+                    error: Some(match e {
+                        ControlError::Unavailable(msg) => HotkeySafetyError::new(
+                            HotkeySafetyCode::HyprctlUnavailable,
+                            "hotkey-sink",
+                            "",
+                            format!(
+                                "Hyprland control became unavailable during reconciliation: {msg}"
+                            ),
+                            true,
+                        ),
+                        ControlError::Failed(msg) => HotkeySafetyError::new(
+                            HotkeySafetyCode::QueryFailed,
+                            "hotkey-sink",
+                            "",
+                            format!("The Hyprland bind query failed during reconciliation: {msg}"),
+                            true,
+                        ),
+                    }),
+                });
+            }
+        };
+
+        // Targeted reasons act only on sinks that are currently mismatched;
+        // a consistent state is a no-op (no duplicate bind/register).
+        let target_ids: Vec<String> = if full {
+            state.bindings_by_id.keys().cloned().collect()
+        } else {
+            state
+                .bindings_by_id
+                .iter()
+                .filter(|(_, key)| classify_binds(&binds, key) != BindClassification::Exact)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if target_ids.is_empty() {
+            return None;
+        }
+
+        // Step 1: immediately unregister the affected listeners (the final
+        // payload recomputes the still-affected set from listener state).
+        let _ = Self::unregister_active(state, self, target_ids.clone());
+
+        // Steps 2–3: reclassify (ownership invalidation for full reasons is
+        // folded into the reclassification below).
+        let mut verified: Vec<String> = Vec::new();
+        let mut blocked_errors: Vec<HotkeySafetyError> = Vec::new();
+        for id in &target_ids {
+            let key = state.bindings_by_id.get(id).cloned();
+            let Some(key) = key else { continue };
+            match self.reclassify_locked(state, &binds, id, &key, full) {
+                Ok(()) => verified.push(id.clone()),
+                Err(e) => {
+                    state.blocked.insert(id.clone());
+                    blocked_errors.push(e);
+                }
+            }
+        }
+
+        // Step 4: re-register only verified bindings.
+        if !state.suspended {
+            for id in &verified {
+                if state.active.contains(id) {
+                    continue;
+                }
+                let raw = state.raw_by_id.get(id).cloned().unwrap_or_default();
+                let binding = build_binding(&self.app, id, &raw);
+                match self.registrar.register(&self.app, &binding) {
+                    Ok(()) => {
+                        state.active.insert(id.clone());
+                        state.blocked.remove(id);
+                    }
+                    Err(msg) => {
+                        state.blocked.insert(id.clone());
+                        blocked_errors.push(HotkeySafetyError::new(
+                            HotkeySafetyCode::RegistrationFailed,
+                            id,
+                            &raw,
+                            format!("Listener re-registration after reconciliation failed: {msg}"),
+                            true,
+                        ));
+                    }
+                }
+            }
+            state.blocked.retain(|id| !verified.iter().any(|v| v == id));
+        }
+
+        state.monitor_generation = state.monitor_generation.wrapping_add(1);
+        recompute_initialized(state);
+        if state.suspended {
+            return None;
+        }
+
+        // Step 5: Healthy when every sink-backed binding is active again,
+        // otherwise Blocked with the first actionable error.
+        let all_active = state
+            .bindings_by_id
+            .keys()
+            .all(|id| state.active.contains(id));
+        if all_active && state.blocked.is_empty() && blocked_errors.is_empty() {
+            Some(HotkeySafetyChanged {
+                status: HotkeySafetyStatus::Healthy,
+                affected_binding_ids: verified,
+                error: None,
+            })
+        } else {
+            let affected: Vec<String> = state
+                .bindings_by_id
+                .keys()
+                .filter(|id| !state.active.contains(*id))
+                .cloned()
+                .collect();
+            Some(HotkeySafetyChanged {
+                status: HotkeySafetyStatus::Blocked,
+                affected_binding_ids: if affected.is_empty() {
+                    target_ids
+                } else {
+                    affected
+                },
+                error: blocked_errors.into_iter().next(),
+            })
+        }
+    }
+
+    /// IDs of bindings whose listener is currently active AND whose binding
+    /// is sink-backed (tracked in `bindings_by_id`): the set a fail-closed
+    /// reconcile must disable.
+    fn active_sink_ids(state: &SinkState) -> Vec<String> {
+        state
+            .bindings_by_id
+            .keys()
+            .filter(|id| state.active.contains(*id))
+            .cloned()
+            .collect()
+    }
+
+    /// Unregister exactly the listeners for `ids` (each only while it is
+    /// currently active). Returns the ids actually unregistered.
+    fn unregister_active(
+        state: &mut SinkState,
+        manager: &HotkeySinkManager<R>,
+        ids: Vec<String>,
+    ) -> Vec<String> {
+        let mut unregistered = Vec::new();
+        for id in ids {
+            if !state.active.contains(&id) {
+                continue;
+            }
+            let raw = state.raw_by_id.get(&id).cloned().unwrap_or_default();
+            let binding = build_binding(&manager.app, &id, &raw);
+            if let Err(e) = manager.registrar.unregister(&manager.app, &binding) {
+                debug!("hotkey sink: reconcile could not unregister '{id}': {e}");
+            }
+            state.active.remove(&id);
+            unregistered.push(id);
+        }
+        unregistered
+    }
+
+    /// Step 2–3 per binding: classify the fresh query, adopt an exact sink
+    /// (external after a reload/reconnect), or apply+verify a missing one
+    /// (owned). A same-key conflict blocks the binding.
+    fn reclassify_locked(
+        &self,
+        state: &mut SinkState,
+        binds: &[HyprBind],
+        id: &str,
+        key: &SinkKey,
+        invalidate: bool,
+    ) -> Result<(), HotkeySafetyError> {
+        let raw = state.raw_by_id.get(id).cloned().unwrap_or_default();
+        let spec = match state.desired.get(key).map(|d| d.spec.clone()) {
+            Some(spec) => spec,
+            None => match sink_spec(&raw) {
+                Ok(Some(spec)) => spec,
+                _ => return Ok(()),
+            },
+        };
+        match classify_binds(binds, key) {
+            BindClassification::Exact => {
+                let desired = state.desired.entry(key.clone()).or_insert(DesiredSink {
+                    spec: spec.clone(),
+                    ownership: SinkOwnership::External,
+                    references: Vec::new(),
+                });
+                if !desired.references.iter().any(|r| r == id) {
+                    desired.references.push(id.to_string());
+                }
+                if invalidate {
+                    // Discard pre-reload ownership: a surviving exact sink is
+                    // conservatively adopted as external.
+                    desired.ownership = SinkOwnership::External;
+                }
+                Ok(())
+            }
+            BindClassification::Missing => {
+                if let Err(e) = self.control.bind(&spec) {
+                    return Err(HotkeySafetyError::new(
+                        HotkeySafetyCode::ApplyFailed,
+                        id,
+                        &raw,
+                        format!(
+                            "Could not re-apply the key sink for {raw} ({}): {}",
+                            spec.display,
+                            e.message()
+                        ),
+                        true,
+                    ));
+                }
+                if let Err(e) = self.verify_applied_locked(&spec, id, &raw) {
+                    return Err(match e {
+                        SinkError::Safety(se) => se,
+                        SinkError::Unmappable { binding, reason } => HotkeySafetyError::new(
+                            HotkeySafetyCode::VerificationFailed,
+                            id,
+                            &raw,
+                            format!(
+                                "The key sink for {raw} could not be verified: {reason} ({binding})"
+                            ),
+                            true,
+                        ),
+                    });
+                }
+                let desired = state.desired.entry(key.clone()).or_insert(DesiredSink {
+                    spec: spec.clone(),
+                    ownership: SinkOwnership::External,
+                    references: Vec::new(),
+                });
+                // A freshly applied sink is owned by this process.
+                desired.ownership = SinkOwnership::Owned {
+                    generation: state.monitor_generation,
+                };
+                if !desired.references.iter().any(|r| r == id) {
+                    desired.references.push(id.to_string());
+                }
+                Ok(())
+            }
+            BindClassification::Conflict(matches) => {
+                let action = conflicting_action(&matches);
+                Err(HotkeySafetyError {
+                    code: HotkeySafetyCode::Conflict,
+                    binding_id: id.to_string(),
+                    binding: raw.clone(),
+                    compositor: "hyprland".to_string(),
+                    conflicting_action: Some(action.clone()),
+                    message: format!(
+                        "A Hyprland bind for {} runs a different action ({action}). Voxix will \
+                         not overwrite or remove it. Remove or change that Hyprland binding, or \
+                         choose a different Voxix shortcut, then retry.",
+                        spec.display
+                    ),
+                    retryable: false,
+                })
+            }
+        }
+    }
+
+    /// The 60 s health check: only while active Hyprland printable bindings
+    /// exist. One `hyprctl binds -j` query over the desired keys; any
+    /// mismatch (including a failed query) uses the same fail-closed
+    /// reconcile.
+    pub fn check_health(&self) {
+        let payload = {
+            let mut state = self.inner.lock().unwrap();
+            if state.suspended || !Self::has_desired_sinks(&state) {
+                None
+            } else {
+                match self.control.list_binds() {
+                    Ok(binds) => {
+                        let mismatched = state
+                            .desired
+                            .keys()
+                            .any(|key| classify_binds(&binds, key) != BindClassification::Exact);
+                        if mismatched {
+                            self.reconcile_locked(
+                                &mut state,
+                                ReconcileReason::HealthMismatch,
+                                Some(binds),
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    // Failed query: the same fail-closed reconcile.
+                    Err(_) => {
+                        self.reconcile_locked(&mut state, ReconcileReason::HealthMismatch, None)
+                    }
+                }
+            }
+        };
+        if let Some(payload) = payload {
+            self.emitter.emit(&self.app, &payload);
+        }
+    }
+
+    /// Socket disconnect is treated as unsafe: disable the affected
+    /// listeners and emit `Recovering` (no-op when nothing is active).
+    pub fn handle_disconnect(&self) {
+        let payload = {
+            let mut state = self.inner.lock().unwrap();
+            if state.suspended || !Self::has_desired_sinks(&state) {
+                None
+            } else {
+                let ids = Self::active_sink_ids(&state);
+                let affected = Self::unregister_active(&mut state, self, ids);
+                if affected.is_empty() {
+                    None
+                } else {
+                    state.monitor_generation = state.monitor_generation.wrapping_add(1);
+                    Some(HotkeySafetyChanged {
+                        status: HotkeySafetyStatus::Recovering,
+                        affected_binding_ids: affected,
+                        error: None,
+                    })
+                }
+            }
+        };
+        if let Some(payload) = payload {
+            self.emitter.emit(&self.app, &payload);
+        }
+    }
+
+    /// True while any sink-backed binding is tracked (regardless of
+    /// listener state); used by the monitor for the light-retry decision.
+    pub fn has_active_sinks(&self) -> bool {
+        Self::has_desired_sinks(&self.inner.lock().unwrap())
+    }
+
+    fn backoff_delay(&self, idx: usize) -> Duration {
+        self.backoff
+            .get(idx)
+            .copied()
+            .unwrap_or_else(|| *self.backoff.last().expect("non-empty backoff"))
+    }
+
+    /// Graceful shutdown: stop the monitor best-effort (join outside the
+    /// state mutex), unregister every listener first, then remove each
+    /// still-exact `Owned` sink. `External` sinks are never removed.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.monitor.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        let mut state = self.inner.lock().unwrap();
+        // 1. Unregister listeners first.
+        let ids: Vec<String> = state.active.iter().cloned().collect();
+        for id in &ids {
+            // `raw_by_id` covers every registered binding (sink-backed or
+            // not); the fallback guards only against a caller that registered
+            // outside the checked paths. An unknown id is skipped rather than
+            // unregistered as a garbage `id`-shaped binding string.
+            let Some(raw) = state.raw_by_id.get(id).cloned() else {
+                debug!("hotkey sink shutdown: no raw binding recorded for '{id}'; skipping");
+                continue;
+            };
+            let binding = build_binding(&self.app, id, &raw);
+            if let Err(e) = self.registrar.unregister(&self.app, &binding) {
+                debug!("hotkey sink shutdown: could not unregister '{id}': {e}");
+            }
+        }
+        state.active.clear();
+        // 2. Remove each still-exact Owned sink (one fresh query).
+        let owned: Vec<SinkKey> = state
+            .desired
+            .iter()
+            .filter(|(_, d)| matches!(d.ownership, SinkOwnership::Owned { .. }))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if !owned.is_empty() {
+            match self.control.list_binds() {
+                Ok(binds) => {
+                    for key in &owned {
+                        let Some(spec) = state.desired.get(key).map(|d| d.spec.clone()) else {
+                            continue;
+                        };
+                        if classify_binds(&binds, key) != BindClassification::Exact {
+                            // Changed/non-exact state is never unbound.
+                            if let Some(d) = state.desired.get_mut(key) {
+                                d.ownership = SinkOwnership::External;
+                            }
+                            continue;
+                        }
+                        match self.control.unbind(&spec) {
+                            Ok(()) => {
+                                info!("hotkey sink shutdown: removed owned sink {}", spec.display);
+                                state.desired.remove(key);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "hotkey sink shutdown: could not unbind {}: {}; left in place",
+                                    spec.display,
+                                    e.message()
+                                );
+                                if let Some(d) = state.desired.get_mut(key) {
+                                    d.ownership = SinkOwnership::External;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "hotkey sink shutdown: final bind query failed ({}); owned sinks left in place",
+                        e.message()
+                    );
+                    for d in state.desired.values_mut() {
+                        d.ownership = SinkOwnership::External;
+                    }
+                }
+            }
+        }
+        state.desired.clear();
+        state.bindings_by_id.clear();
+        state.raw_by_id.clear();
+        state.blocked.clear();
+        state.suspended = false;
+        state.monitor_generation = state.monitor_generation.wrapping_add(1);
+        recompute_initialized(&mut state);
+    }
+}
+
+/// Rebuild a minimal [`ShortcutBinding`] for backend calls during
+/// reconciliation; settings supply the stable metadata when available.
+fn build_binding<R: Runtime>(app: &AppHandle<R>, id: &str, raw: &str) -> ShortcutBinding {
+    if let Some(mut binding) = crate::settings::get_settings(app).bindings.get(id).cloned() {
+        binding.current_binding = raw.to_string();
+        binding
+    } else {
+        ShortcutBinding {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            default_binding: raw.to_string(),
+            current_binding: raw.to_string(),
+        }
+    }
+}
+
+/// Keep `initialized` in sync with the tracked sink-backed bindings.
+fn recompute_initialized(state: &mut SinkState) {
+    state.initialized = !state.bindings_by_id.is_empty();
+}
+
+/// Sleep in small slices so a stop request interrupts promptly.
+/// Returns true when stopped.
+fn sleep_stoppable(stop: &AtomicBool, duration: Duration) -> bool {
+    let mut waited = Duration::ZERO;
+    while waited < duration {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let slice = Duration::from_millis(50).min(duration - waited);
+        std::thread::sleep(slice);
+        waited += slice;
+    }
+    false
+}
+
+/// Monitor thread: follow the Hyprland event socket. `configreloaded`
+/// triggers the full fail-closed reconcile; the 60 s health check is
+/// time-based and runs regardless of event traffic (a busy session would
+/// otherwise starve it indefinitely, leaving a vanished sink — including an
+/// adopted external one — silently leaky); disconnects fail closed and
+/// reconnect with bounded backoff (1, 2, 5, 15 s while shortcuts are
+/// initialized), reconciling before re-registration.
+fn monitor_loop<R: Runtime>(
+    manager: Arc<HotkeySinkManager<R>>,
+    control: Arc<dyn HyprlandControl>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut backoff_idx = 0usize;
+    let mut reconnecting = false;
+    let mut last_health = std::time::Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match control.next_event() {
+            Ok(Some(line)) => {
+                backoff_idx = 0;
+                if reconnecting {
+                    reconnecting = false;
+                    last_health = std::time::Instant::now();
+                    info!("hotkey sink monitor: reconnected to the Hyprland event socket; reconciling");
+                    manager.reconcile_active_shortcuts(ReconcileReason::Reconnect);
+                }
+                if let Some(event) = line.split_once(">>").map(|(name, _)| name) {
+                    if event == "configreloaded" {
+                        debug!("hotkey sink monitor: configreloaded; reconciling");
+                        manager.reconcile_active_shortcuts(ReconcileReason::ConfigReloaded);
+                    }
+                    // All other Hyprland events are ignored.
+                }
+                // The event socket is alive; run the health check when its
+                // interval elapsed regardless of event traffic, so a vanished
+                // sink (including an adopted external) is re-ensured and a
+                // failed re-ensure lands in the Blocked banner state instead
+                // of leaking silently.
+                if last_health.elapsed() >= HEALTH_CHECK_INTERVAL {
+                    last_health = std::time::Instant::now();
+                    manager.check_health();
+                }
+            }
+            Ok(None) => {
+                backoff_idx = 0;
+                if reconnecting {
+                    reconnecting = false;
+                    manager.reconcile_active_shortcuts(ReconcileReason::Reconnect);
+                }
+                last_health = std::time::Instant::now();
+                manager.check_health();
+            }
+            Err(()) => {
+                warn!("hotkey sink monitor: Hyprland event socket disconnected; failing closed");
+                manager.handle_disconnect();
+                if !manager.has_active_sinks() {
+                    // Nothing to protect right now: stay alive with a light
+                    // retry so a later initialization is still monitored.
+                    sleep_stoppable(&stop, Duration::from_secs(1));
+                    continue;
+                }
+                let delay = manager.backoff_delay(backoff_idx);
+                backoff_idx = (backoff_idx + 1).min(manager.backoff.len().saturating_sub(1));
+                if sleep_stoppable(&stop, delay) {
+                    break;
+                }
+                reconnecting = true;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Diagnostic commands: info / apply / remove (debug compatibility)
+// ============================================================================
+
+/// Backend for `get_hotkey_sink_info`: environment, distro, keyd, and the
+/// live classification of the transcribe binding's sink state.
+fn get_info(app: &AppHandle) -> Result<HotkeySinkInfo, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        Ok(HotkeySinkInfo::not_applicable())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        Ok(build_linux_sink_info(app))
+    }
+}
+
+/// Backend for `apply_hotkey_sink`: apply the exact consuming sink for the
+/// transcribe binding through the shared manager classification. Only
+/// Hyprland + Wayland has a runtime sink to apply, and an untracked apply is
+/// refused (no manager state to own or remove it later).
+fn apply(app: &AppHandle) -> Result<HotkeySinkInfo, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        Err("Key sinks can only be managed on Linux.".to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager as _;
+
+        if session_type() != "wayland" || detect_compositor() != "hyprland" {
+            return Err(
+                "Key sinks can only be applied on Hyprland under Wayland. On other \
+                 compositors, copy the config line into the compositor configuration instead."
+                    .to_string(),
+            );
+        }
+        let binding = crate::settings::get_stored_binding(app, "transcribe").current_binding;
+        let manager = app.try_state::<Arc<HotkeySinkManager>>().ok_or_else(|| {
+            "The key sink manager is not initialized, so Voxix refuses to apply an \
+                 untracked sink."
+                .to_string()
+        })?;
+        manager
+            .diagnostic_apply(&binding)
+            .map_err(|e| e.message())?;
+        Ok(build_linux_sink_info(app))
+    }
+}
+
+/// Backend for `remove_hotkey_sink`: remove the transcribe binding's sink
+/// only when ownership and a fresh exact verification allow it; a refused
+/// removal is reported as an error so the UI never claims a removal that
+/// did not happen.
+fn remove(app: &AppHandle) -> Result<HotkeySinkInfo, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        Err("Key sinks can only be managed on Linux.".to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager as _;
+
+        if session_type() != "wayland" || detect_compositor() != "hyprland" {
+            return Err("Key sinks can only be removed on Hyprland under Wayland.".to_string());
+        }
+        let binding = crate::settings::get_stored_binding(app, "transcribe").current_binding;
+        let manager = app.try_state::<Arc<HotkeySinkManager>>().ok_or_else(|| {
+            "The key sink manager is not initialized, so Voxix refuses to remove an \
+                 untracked sink."
+                .to_string()
+        })?;
+        match manager.diagnostic_remove(&binding) {
+            Ok(DiagnosticRemoveOutcome::Removed) => Ok(build_linux_sink_info(app)),
+            Ok(DiagnosticRemoveOutcome::Refused(reason)) => Err(reason),
+            Err(reason) => Err(reason),
+        }
+    }
+}
+
+/// Build the full diagnostic info on Linux. The platform is `supported`
+/// (this is a platform where key-sink state matters); the sink kind,
+/// active state, and notes follow the session/compositor/binding shape.
+#[cfg(target_os = "linux")]
+fn build_linux_sink_info(app: &AppHandle) -> HotkeySinkInfo {
+    let mut info = HotkeySinkInfo::not_applicable();
+    info.supported = true;
+    info.session_type = session_type().to_string();
+    info.compositor = detect_compositor();
+    let (distro_id, distro_like) = read_os_release();
+    info.distro_id = distro_id;
+    info.distro_like = distro_like;
+    info.keyd_running = keyd_running();
+
+    // The diagnostic section tracks the transcribe binding: it is the
+    // always-present user shortcut whose leak the section reports.
+    let binding = crate::settings::get_stored_binding(app, "transcribe").current_binding;
+    info.binding = binding.clone();
+    let modifier_only = super::is_modifier_only(&binding);
+    info.modifier_only = modifier_only;
+
+    match info.session_type.as_str() {
+        "x11" => {
+            // Native X11 grabs consume the hotkey before the focused app can
+            // see it; no key sink is needed.
+            info.sink_kind = "x11-native".to_string();
+            info.active_known = true;
+            info.status_note =
+                "X11 shortcut grabs consume the hotkey before it reaches the focused app; \
+                 no key sink is needed."
+                    .to_string();
+        }
+        "unknown" => {
+            info.sink_kind = "unknown".to_string();
+            info.status_note = "The session type could not be determined, so whether the \
+                focused app receives the hotkey is unknown."
+                .to_string();
+        }
+        _ => {
+            // Wayland.
+            if modifier_only {
+                info.sink_kind = "modifier-only".to_string();
+                info.status_note =
+                    "Modifier-only hotkeys are handled by the keyboard listener backend; \
+                     no key sink is needed."
+                        .to_string();
+            } else {
+                match info.compositor.as_str() {
+                    "hyprland" => fill_hyprland_sink_info(&mut info, app, &binding),
+                    "sway" | "niri" => {
+                        let compositor = info.compositor.clone();
+                        let line = ParsedBinding::parse(&binding).as_ref().and_then(|parsed| {
+                            if compositor == "sway" {
+                                sway_line(parsed)
+                            } else {
+                                niri_line(parsed)
+                            }
+                        });
+                        info.sink_kind = compositor;
+                        info.config_line = line;
+                        info.active_known = false;
+                        info.can_apply = false;
+                        info.status_note = "Voxix cannot manage runtime binds on this \
+                            compositor; add the bind to its configuration to consume the \
+                            hotkey."
+                            .to_string();
+                    }
+                    _ => {
+                        info.sink_kind = "wayland-other".to_string();
+                        info.active_known = false;
+                        info.status_note =
+                            "On this Wayland compositor the focused app still receives the \
+                             hotkey; consume it with a bind in the compositor configuration."
+                                .to_string();
+                    }
+                }
+            }
+        }
+    }
+    info
+}
+
+/// Hyprland branch of [`build_linux_sink_info`]: printable bindings get the
+/// runtime bind line, apply capability, and the live classification (exact
+/// / missing / conflict, with the tracked ownership label); non-printable
+/// bindings get a no-sink-by-policy note.
+#[cfg(target_os = "linux")]
+fn fill_hyprland_sink_info(info: &mut HotkeySinkInfo, app: &AppHandle, binding: &str) {
+    use tauri::Manager as _;
+
+    info.sink_kind = "hyprland".to_string();
+    let spec = match sink_spec(binding) {
+        Ok(Some(spec)) => spec,
+        Ok(None) => {
+            // Non-printable key: no automatic sink by policy.
+            info.status_note =
+                "This hotkey does not type printable text into the focused app, so Voxix \
+                 does not manage a key sink for it."
+                    .to_string();
+            return;
+        }
+        Err(e) => {
+            info.status_note = e.message();
+            return;
+        }
+    };
+    info.config_line = Some(format!("bind = {}", spec.runtime_bind));
+    info.runtime_bind = Some(spec.runtime_bind.clone());
+    info.can_apply = hyprctl_available();
+
+    let ownership = app
+        .try_state::<Arc<HotkeySinkManager>>()
+        .as_ref()
+        .and_then(|manager| manager.tracked_ownership(binding));
+
+    match hyprland_binds() {
+        Err(_) => {
+            info.active_known = false;
+            info.status_note =
+                "The Hyprland bind query failed, so the sink state is unknown.".to_string();
+        }
+        Ok(binds) => match classify_binds(&binds, &spec.key) {
+            BindClassification::Exact => {
+                info.sink_active = true;
+                info.active_known = true;
+                info.status_note = match ownership {
+                    Some("owned") => "The key sink is active and owned by this Voxix process; \
+                        Voxix will remove it if no shortcut still needs it."
+                        .to_string(),
+                    Some("external") => "The key sink is active but was not applied by this \
+                        Voxix process, so Voxix will never remove it."
+                        .to_string(),
+                    // `None` (untracked); a different label is impossible
+                    // because [`HotkeySinkManager::tracked_ownership`] only
+                    // returns the two labels above.
+                    _ => "The key sink is active but not yet tracked by Voxix; it will be \
+                        adopted as external (never removed) once the shortcut initializes."
+                        .to_string(),
+                };
+            }
+            BindClassification::Missing => {
+                info.active_known = true;
+                info.status_note = "No key sink is active, so the focused app receives the \
+                    hotkey. Apply the sink (or the shortcut) to consume it."
+                    .to_string();
+            }
+            BindClassification::Conflict(matches) => {
+                let action = conflicting_action(&matches);
+                info.active_known = true;
+                info.status_note = format!(
+                    "A different Hyprland bind ({action}) already uses this key; Voxix will \
+                     not overwrite or remove it."
+                );
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestManager = HotkeySinkManager<tauri::test::MockRuntime>;
+
+    #[test]
+    fn mock_app_smoke() {
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let control: Arc<dyn HyprlandControl> = Arc::new(FakeControl::default());
+        let registrar: Arc<dyn ShortcutRegistrar<tauri::test::MockRuntime>> =
+            Arc::new(FakeRegistrar::default());
+        let emitter: Arc<dyn SafetyEmitter<tauri::test::MockRuntime>> =
+            Arc::new(FakeEmitter::default());
+        let manager = TestManager::with_deps(
+            handle,
+            control,
+            registrar,
+            emitter,
+            PlatformProbe::HyprlandWayland,
+            vec![Duration::from_millis(1)],
+            false,
+        );
+        assert!(manager.applies());
+    }
+
+    #[test]
+    fn unaffected_platform_noop() {
+        let app = tauri::test::mock_app();
+        let control = Arc::new(FakeControl::default());
+        let registrar = Arc::new(FakeRegistrar::default());
+        let emitter = Arc::new(FakeEmitter::default());
+        let manager = TestManager::with_deps(
+            app.handle().clone(),
+            control.clone(),
+            registrar.clone(),
+            emitter,
+            PlatformProbe::Unaffected,
+            vec![Duration::from_millis(1)],
+            false,
+        );
+        // Even a printable binding must be a no-op: no bind calls, receipt
+        // says no sink.
+        let receipt = manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect("ensure on unaffected platform must not fail");
+        assert!(receipt.sink_key.is_none());
+        assert!(!receipt.created);
+        assert_eq!(control.bind_calls().len(), 0);
+        assert_eq!(registrar.registered().len(), 0);
+    }
+
+    // ==================================================================
+    // Fakes
+    // ==================================================================
+
+    /// Deterministic in-memory `hyprctl` fake.
+    #[derive(Default)]
+    struct FakeControl {
+        inner: Mutex<FakeBinds>,
+    }
+
+    #[derive(Default)]
+    struct FakeBinds {
+        binds: Vec<HyprBind>,
+        /// `list_binds` fails with this error until cleared.
+        fail_query: Option<ControlError>,
+        /// `bind`/`unbind` fail with this error until cleared.
+        fail_apply: Option<ControlError>,
+        bind_calls: Vec<String>,
+        unbind_calls: Vec<String>,
+    }
+
+    impl FakeControl {
+        fn set_binds(&self, binds: Vec<HyprBind>) {
+            self.inner.lock().unwrap().binds = binds;
+        }
+        fn fail_query(&self, err: Option<ControlError>) {
+            self.inner.lock().unwrap().fail_query = err;
+        }
+        fn fail_apply(&self, err: Option<ControlError>) {
+            self.inner.lock().unwrap().fail_apply = err;
+        }
+        fn bind_calls(&self) -> Vec<String> {
+            self.inner.lock().unwrap().bind_calls.clone()
+        }
+        fn unbind_calls(&self) -> Vec<String> {
+            self.inner.lock().unwrap().unbind_calls.clone()
+        }
+    }
+
+    impl HyprlandControl for FakeControl {
+        fn list_binds(&self) -> Result<Vec<HyprBind>, ControlError> {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(e) = inner.fail_query.take() {
+                return Err(e);
+            }
+            Ok(inner.binds.clone())
+        }
+
+        fn bind(&self, spec: &SinkSpec) -> Result<(), ControlError> {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(e) = inner.fail_apply.take() {
+                return Err(e);
+            }
+            inner.bind_calls.push(spec.runtime_bind.clone());
+            // Apply = add the exact sink bind for this key.
+            let (modmask, key, mouse) = parse_runtime_bind(&spec.runtime_bind);
+            inner.binds.push(HyprBind {
+                modmask,
+                key,
+                mouse,
+                non_consuming: false,
+                dispatcher: "exec".to_string(),
+                arg: "/bin/true".to_string(),
+            });
+            Ok(())
+        }
+
+        fn unbind(&self, spec: &SinkSpec) -> Result<(), ControlError> {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(e) = inner.fail_apply.take() {
+                return Err(e);
+            }
+            inner.unbind_calls.push(spec.unbind_arg.clone());
+            let (modmask, key, mouse) = parse_runtime_bind(&spec.runtime_bind);
+            inner
+                .binds
+                .retain(|b| !(b.modmask == modmask && b.key == key && b.mouse == mouse));
+            Ok(())
+        }
+
+        fn next_event(&self) -> Result<Option<String>, ()> {
+            Err(())
+        }
+    }
+
+    /// Parse `MODS, KEY, exec, /bin/true` back into a key triple (the fake
+    /// cannot reuse `HyprlandBind::from_parsed` because the runtime bind
+    /// string uses Hyprland key names like `slash` that `hyprland_key`
+    /// doesn't map — it maps OUR raw tokens).
+    fn parse_runtime_bind(runtime_bind: &str) -> (u16, String, bool) {
+        let parts: Vec<&str> = runtime_bind.split(',').map(|p| p.trim()).collect();
+        let mods = parts[0];
+        let key = parts[1].to_string();
+        let mut modmask = 0u16;
+        if mods.split_whitespace().any(|m| m == "SHIFT") {
+            modmask |= 1;
+        }
+        if mods.split_whitespace().any(|m| m == "CTRL") {
+            modmask |= 4;
+        }
+        if mods.split_whitespace().any(|m| m == "ALT") {
+            modmask |= 8;
+        }
+        if mods.split_whitespace().any(|m| m == "SUPER") {
+            modmask |= 64;
+        }
+        let mouse = key.starts_with("mouse:");
+        (modmask, key, mouse)
+    }
+
+    /// Recording registrar fake. Tracks `(id, raw)` pairs: real backends
+    /// register per accelerator, so unregistering the OLD raw of a same-id
+    /// change must not drop the NEW registration.
+    #[derive(Default)]
+    struct FakeRegistrar {
+        inner: Mutex<FakeRegs>,
+    }
+
+    #[derive(Default)]
+    struct FakeRegs {
+        registered: Vec<(String, String)>,
+        unregistered: Vec<(String, String)>,
+        fail_register: bool,
+        fail_unregister: bool,
+    }
+
+    impl FakeRegistrar {
+        /// Whether a listener for `id` is currently registered (any raw).
+        fn has(&self, id: &str) -> bool {
+            self.inner
+                .lock()
+                .unwrap()
+                .registered
+                .iter()
+                .any(|(rid, _)| rid == id)
+        }
+        fn registered(&self) -> Vec<(String, String)> {
+            self.inner.lock().unwrap().registered.clone()
+        }
+        fn unregistered(&self) -> Vec<(String, String)> {
+            self.inner.lock().unwrap().unregistered.clone()
+        }
+        fn fail_register(&self, fail: bool) {
+            self.inner.lock().unwrap().fail_register = fail;
+        }
+        fn fail_unregister(&self, fail: bool) {
+            self.inner.lock().unwrap().fail_unregister = fail;
+        }
+    }
+
+    impl ShortcutRegistrar<tauri::test::MockRuntime> for FakeRegistrar {
+        fn register(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            binding: &ShortcutBinding,
+        ) -> Result<(), String> {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.fail_register {
+                return Err("mock register failure".to_string());
+            }
+            // Same-id re-register replaces the stale entry (the checked path
+            // guarantees at most one listener per id).
+            inner.registered.retain(|(rid, _)| rid != &binding.id);
+            inner
+                .registered
+                .push((binding.id.clone(), binding.current_binding.clone()));
+            Ok(())
+        }
+
+        fn unregister(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            binding: &ShortcutBinding,
+        ) -> Result<(), String> {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.fail_unregister {
+                return Err("mock unregister failure".to_string());
+            }
+            inner
+                .unregistered
+                .push((binding.id.clone(), binding.current_binding.clone()));
+            // Real backends drop the registration for THIS raw string; a
+            // same-id different-raw registration survives.
+            inner
+                .registered
+                .retain(|(rid, rraw)| !(rid == &binding.id && rraw == &binding.current_binding));
+            Ok(())
+        }
+    }
+
+    /// Recording safety-event emitter fake.
+    #[derive(Default)]
+    struct FakeEmitter {
+        events: Mutex<Vec<HotkeySafetyChanged>>,
+    }
+
+    impl FakeEmitter {
+        fn events(&self) -> Vec<HotkeySafetyChanged> {
+            self.events.lock().unwrap().clone()
+        }
+        fn clear(&self) {
+            self.events.lock().unwrap().clear();
+        }
+    }
+
+    impl SafetyEmitter<tauri::test::MockRuntime> for FakeEmitter {
+        fn emit(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            payload: &HotkeySafetyChanged,
+        ) {
+            self.events.lock().unwrap().push(payload.clone());
+        }
+    }
+
+    fn binding(id: &str, raw: &str) -> ShortcutBinding {
+        ShortcutBinding {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            default_binding: raw.to_string(),
+            current_binding: raw.to_string(),
+        }
+    }
+
+    /// The exact sink `HyprBind` for a raw binding like `super+/`.
+    fn exact_bind(raw: &str) -> HyprBind {
+        let parsed = ParsedBinding::parse(raw).expect("parse");
+        let bind = HyprlandBind::from_parsed(&parsed).expect("map");
+        HyprBind {
+            modmask: bind.modmask,
+            key: bind.key,
+            mouse: bind.mouse,
+            non_consuming: false,
+            dispatcher: "exec".to_string(),
+            arg: "/bin/true".to_string(),
+        }
+    }
+
+    /// A conflicting (non-sink) bind for the same key.
+    fn conflict_bind(raw: &str) -> HyprBind {
+        let exact = exact_bind(raw);
+        HyprBind {
+            dispatcher: "spawn".to_string(),
+            arg: "/usr/bin/other-app".to_string(),
+            ..exact
+        }
+    }
+
+    /// Manager + fakes bundle for the Hyprland-platform scenarios.
+    struct Harness {
+        manager: Arc<TestManager>,
+        control: Arc<FakeControl>,
+        registrar: Arc<FakeRegistrar>,
+        emitter: Arc<FakeEmitter>,
+        // Keep the app alive for the handle lifetime.
+        _app: tauri::App<tauri::test::MockRuntime>,
+    }
+
+    impl Harness {
+        fn hyprland(start_monitor: bool) -> Self {
+            let app = tauri::test::mock_builder()
+                .plugin(tauri_plugin_store::Builder::default().build())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app with store plugin");
+            let control = Arc::new(FakeControl::default());
+            let registrar = Arc::new(FakeRegistrar::default());
+            let emitter = Arc::new(FakeEmitter::default());
+            let manager = TestManager::with_deps(
+                app.handle().clone(),
+                control.clone(),
+                registrar.clone(),
+                emitter.clone(),
+                PlatformProbe::HyprlandWayland,
+                vec![Duration::from_millis(1)],
+                start_monitor,
+            );
+            Self {
+                manager,
+                control,
+                registrar,
+                emitter,
+                _app: app,
+            }
+        }
+
+        fn hyprland_no_monitor() -> Self {
+            Self::hyprland(false)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: ensure creates + verifies the sink
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ensure_applies_and_verifies_missing_sink() {
+        let h = Harness::hyprland_no_monitor();
+        // No pre-existing binds: the sink must be applied.
+        let receipt = h
+            .manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect("ensure must succeed with no conflicts");
+        assert!(receipt.sink_key.is_some());
+        assert!(receipt.created, "a missing sink must be applied");
+        assert!(!receipt.adopted);
+        assert_eq!(h.control.bind_calls().len(), 1);
+        // Applied bind is now visible in the fake compositor and classified
+        // exact.
+        let key = receipt.sink_key.clone().expect("checked");
+        let binds = h.control.list_binds().expect("fake query");
+        assert_eq!(classify_binds(&binds, &key), BindClassification::Exact);
+        // The binding is tracked (id -> key) with the raw string recorded.
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert_eq!(state.bindings_by_id.get("transcribe"), Some(&key));
+            assert_eq!(
+                state.raw_by_id.get("transcribe").map(String::as_str),
+                Some("super+/")
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: adopt a pre-existing exact sink (external, never removed)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ensure_adopts_preexisting_exact_sink_as_external() {
+        let h = Harness::hyprland_no_monitor();
+        // The exact sink already exists (another Voxix run, or the user).
+        h.control.set_binds(vec![exact_bind("super+/")]);
+        let receipt = h
+            .manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect("adopting an exact sink must succeed");
+        assert!(receipt.adopted, "pre-existing exact sink must be adopted");
+        assert!(!receipt.created);
+        assert!(h.control.bind_calls().is_empty(), "nothing applied");
+        // Ownership is external: releasing the reference must NOT unbind.
+        h.manager.release_locked_for_test("transcribe");
+        assert!(
+            h.control.unbind_calls().is_empty(),
+            "external sinks are never removed"
+        );
+        let binds = h.control.list_binds().expect("fake query");
+        let key = receipt.sink_key.expect("checked");
+        assert_eq!(classify_binds(&binds, &key), BindClassification::Exact);
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: conflicting action refuses ensure (fail closed)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ensure_refuses_on_same_key_conflict() {
+        let h = Harness::hyprland_no_monitor();
+        h.control.set_binds(vec![conflict_bind("super+/")]);
+        let err = h
+            .manager
+            .ensure_for_binding("transcribe", "super+/")
+            .expect_err("a same-key conflict must fail closed");
+        let safety = err.safety().expect("conflict is a safety error");
+        assert_eq!(safety.code, HotkeySafetyCode::Conflict);
+        assert!(!safety.retryable);
+        assert!(safety.conflicting_action.is_some());
+        // The binding is blocked, no sink tracked, nothing applied.
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(state.blocked.contains("transcribe"));
+            assert!(h.control.bind_calls().is_empty());
+            assert!(!state.desired.iter().any(|(_, d)| !d.references.is_empty()
+                && d.spec.key == state.bindings_by_id["transcribe"]
+                && matches!(d.ownership, SinkOwnership::Owned { .. })));
+        }
+        // The checked registration path refuses to register.
+        let reg_err = h
+            .manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect_err("registration with a conflict must fail");
+        assert_eq!(
+            reg_err.safety().expect("safety").code,
+            HotkeySafetyCode::Conflict
+        );
+        assert!(!h.registrar.has("transcribe") && !h.registrar.has("push_to_talk"));
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: configreloaded reconcile recreates owned sink + re-enables
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn configreloaded_reconcile_recreates_owned_sink_and_reenables_listener() {
+        let h = Harness::hyprland_no_monitor();
+        // Start from a registered, owned sink.
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial registration");
+        assert!(h.registrar.has("transcribe"));
+        assert!(!h.control.bind_calls().is_empty());
+
+        // Simulate `hyprctl reload`: runtime binds are wiped.
+        h.control.set_binds(vec![]);
+        h.emitter.clear();
+        h.manager
+            .reconcile_active_shortcuts(ReconcileReason::ConfigReloaded);
+
+        // The owned sink was re-applied and re-verified.
+        assert_eq!(h.control.bind_calls().len(), 2, "apply at init + reconcile");
+        let binds = h.control.list_binds().expect("fake query");
+        let parsed = ParsedBinding::parse("super+/").expect("parse");
+        let key = HyprlandBind::from_parsed(&parsed).expect("map").sink_key();
+        assert_eq!(classify_binds(&binds, &key), BindClassification::Exact);
+
+        // The listener was re-registered and the Healthy event emitted.
+        assert!(h.registrar.has("transcribe"));
+        let events = h.emitter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, HotkeySafetyStatus::Healthy);
+        assert!(events[0]
+            .affected_binding_ids
+            .contains(&"transcribe".to_string()));
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: disconnect fails closed, reconnect restores
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn disconnect_fails_closed_then_reconnect_restores() {
+        let h = Harness::hyprland_no_monitor();
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial registration");
+        assert!(h.registrar.has("transcribe"));
+
+        // Socket drop: listeners disabled immediately (fail closed).
+        h.manager.handle_disconnect();
+        assert!(
+            !h.registrar.has("transcribe"),
+            "an unreachable event socket must disable the listener"
+        );
+        let events = h.emitter.events();
+        assert_eq!(
+            events.last().expect("disconnect event").status,
+            HotkeySafetyStatus::Recovering
+        );
+
+        // Reconnect after the compositor wiped runtime binds: full reconcile
+        // re-applies the sink and re-registers.
+        h.emitter.clear();
+        h.control.set_binds(vec![]);
+        h.manager
+            .reconcile_active_shortcuts(ReconcileReason::Reconnect);
+        assert!(h.registrar.has("transcribe"));
+        let events = h.emitter.events();
+        assert_eq!(
+            events.last().expect("reconnect event").status,
+            HotkeySafetyStatus::Healthy
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario (regression): same-id change_binding_transaction keeps the
+    // new sink bound
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn same_id_transaction_keeps_new_sink_bound() {
+        let h = Harness::hyprland_no_monitor();
+        let old = binding("transcribe", "super+/");
+        h.manager.register_checked(&old).expect("initial");
+        assert!(!h.control.bind_calls().is_empty());
+
+        // Same binding id, different key: super+, -> super+.
+        let mut new = binding("transcribe", "super+.");
+        assert_eq!(new.id, old.id, "this codebase keeps old.id == new.id");
+
+        let outcome = h
+            .manager
+            .change_binding_transaction(&old, &new)
+            .expect("transaction must complete");
+        assert_eq!(outcome, ChangeOutcome::Complete);
+
+        // BOTH sinks exist in the compositor (the old one stays until
+        // verified-unreferenced, then it is removed; the new one must remain).
+        let binds = h.control.list_binds().expect("fake query");
+        let new_parsed = ParsedBinding::parse("super+.").expect("parse");
+        let new_key = HyprlandBind::from_parsed(&new_parsed)
+            .expect("map")
+            .sink_key();
+        assert_eq!(
+            classify_binds(&binds, &new_key),
+            BindClassification::Exact,
+            "THE DEFECT: the new sink must stay bound after the transaction"
+        );
+        let old_parsed = ParsedBinding::parse("super+/").expect("parse");
+        let old_key = HyprlandBind::from_parsed(&old_parsed)
+            .expect("map")
+            .sink_key();
+        assert_eq!(
+            classify_binds(&binds, &old_key),
+            BindClassification::Missing,
+            "the old owned sink was released"
+        );
+
+        // The id maps to the NEW sink and the listener is registered.
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert_eq!(state.bindings_by_id.get("transcribe"), Some(&new_key));
+            assert_eq!(
+                state.raw_by_id.get("transcribe").map(String::as_str),
+                Some("super+.")
+            );
+            assert!(state.active.contains("transcribe"));
+        }
+        assert!(h.registrar.has("transcribe"));
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: different-key transaction rollback on old-unregister failure
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn transaction_rollback_restores_old_sink_on_old_unregister_failure() {
+        let h = Harness::hyprland_no_monitor();
+        let old = binding("transcribe", "super+/");
+        h.manager.register_checked(&old).expect("initial");
+        let binds = h.control.list_binds().expect("fake query");
+        let old_parsed = ParsedBinding::parse("super+/").expect("parse");
+        let old_key = HyprlandBind::from_parsed(&old_parsed)
+            .expect("map")
+            .sink_key();
+        assert_eq!(classify_binds(&binds, &old_key), BindClassification::Exact);
+
+        // Force the step-4 old-unregister to fail.
+        h.registrar.fail_unregister(true);
+        let new = binding("transcribe", "super+.");
+        let err = h
+            .manager
+            .change_binding_transaction(&old, &new)
+            .expect_err("old-unregister failure must fail the transaction");
+        assert_eq!(
+            err.safety().expect("safety").code,
+            HotkeySafetyCode::ApplyFailed
+        );
+        h.registrar.fail_unregister(false);
+
+        // The old listener is re-registered and the old sink still bound.
+        assert!(h.registrar.has("transcribe"));
+        let binds = h.control.list_binds().expect("fake query");
+        assert_eq!(
+            classify_binds(&binds, &old_key),
+            BindClassification::Exact,
+            "rollback must restore the old owned sink"
+        );
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert_eq!(state.bindings_by_id.get("transcribe"), Some(&old_key));
+            assert_eq!(
+                state.raw_by_id.get("transcribe").map(String::as_str),
+                Some("super+/")
+            );
+            assert!(state.active.contains("transcribe"));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: diagnostic_remove only removes Owned + unreferenced + exact
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn diagnostic_remove_only_removes_owned_unreferenced_exact() {
+        let h = Harness::hyprland_no_monitor();
+
+        // (a) External: refused.
+        h.control.set_binds(vec![exact_bind("super+/")]);
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial (adopts external)");
+        match h
+            .manager
+            .diagnostic_remove("super+/")
+            .expect("external remove must answer")
+        {
+            DiagnosticRemoveOutcome::Refused(_) => {}
+            other => panic!("external sink must be refused, got {other:?}"),
+        }
+        h.manager
+            .unregister_checked(&binding("transcribe", "super+/"))
+            .expect("unregister");
+
+        // (b) Owned but referenced by an active listener: refused.
+        h.control.set_binds(vec![]);
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial (owned)");
+        match h
+            .manager
+            .diagnostic_remove("super+/")
+            .expect("referenced remove must answer")
+        {
+            DiagnosticRemoveOutcome::Refused(_) => {}
+            other => panic!("referenced sink must be refused, got {other:?}"),
+        }
+
+        // (c) Owned, unreferenced, but no longer exact (conflict appeared):
+        //     refused and the bind is untouched.
+        h.manager
+            .unregister_checked(&binding("transcribe", "super+/"))
+            .expect("unregister frees the reference");
+        // Re-apply as owned, then inject a same-key conflict.
+        h.manager.diagnostic_apply("super+/").expect("own the sink");
+        h.control.set_binds(vec![conflict_bind("super+/")]);
+        match h
+            .manager
+            .diagnostic_remove("super+/")
+            .expect("stale remove must answer")
+        {
+            DiagnosticRemoveOutcome::Refused(_) => {}
+            other => panic!("non-exact sink must be refused, got {other:?}"),
+        }
+
+        // (d) Owned + unreferenced + still exact: removed.
+        h.control.set_binds(vec![exact_bind("super+/")]);
+        // Clear tracking so the diagnostic apply re-owns it (state was
+        // invalidated by the conflict reclassification above).
+        h.manager.diagnostic_apply("super+/").expect("own the sink");
+        match h
+            .manager
+            .diagnostic_remove("super+/")
+            .expect("clean remove must answer")
+        {
+            DiagnosticRemoveOutcome::Removed => {}
+            other => panic!("owned+unreferenced+exact must be removed, got {other:?}"),
+        }
+        assert!(h.control.unbind_calls().len() >= 1);
+        let binds = h.control.list_binds().expect("fake query");
+        let old_parsed = ParsedBinding::parse("super+/").expect("parse");
+        let old_key = HyprlandBind::from_parsed(&old_parsed)
+            .expect("map")
+            .sink_key();
+        assert_eq!(
+            classify_binds(&binds, &old_key),
+            BindClassification::Missing,
+            "the diagnostic remove actually unbound the key"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: register_checked fail-closed on listener failure releases
+    // only what this attempt created
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn register_checked_listener_failure_releases_created_sink() {
+        let h = Harness::hyprland_no_monitor();
+        h.registrar.fail_register(true);
+        let err = h
+            .manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect_err("listener failure must surface");
+        assert_eq!(
+            err.safety().expect("safety").code,
+            HotkeySafetyCode::RegistrationFailed
+        );
+        h.registrar.fail_register(false);
+        // The sink this attempt applied was removed again.
+        let binds = h.control.list_binds().expect("fake query");
+        let parsed = ParsedBinding::parse("super+/").expect("parse");
+        let key = HyprlandBind::from_parsed(&parsed).expect("map").sink_key();
+        assert_eq!(
+            classify_binds(&binds, &key),
+            BindClassification::Missing,
+            "the freshly applied sink must be rolled back when the listener fails"
+        );
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(state.desired.is_empty());
+            assert!(!state.active.contains("transcribe"));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: 60 s health check heals a drifted sink
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn health_check_heals_drifted_sink() {
+        let h = Harness::hyprland_no_monitor();
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial");
+        // Drift: someone removed the sink out-of-band.
+        h.control.set_binds(vec![]);
+        h.emitter.clear();
+        h.manager.check_health();
+        let binds = h.control.list_binds().expect("fake query");
+        let parsed = ParsedBinding::parse("super+/").expect("parse");
+        let key = HyprlandBind::from_parsed(&parsed).expect("map").sink_key();
+        assert_eq!(classify_binds(&binds, &key), BindClassification::Exact);
+        assert!(h.registrar.has("transcribe"));
+        let events = h.emitter.events();
+        assert_eq!(
+            events.last().expect("heal event").status,
+            HotkeySafetyStatus::Healthy
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: shutdown removes owned sinks, never external ones
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn shutdown_removes_owned_and_keeps_external_sinks() {
+        // Owned sink: removed at shutdown.
+        let h = Harness::hyprland_no_monitor();
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial (owned)");
+        let parsed = ParsedBinding::parse("super+/").expect("parse");
+        let key = HyprlandBind::from_parsed(&parsed).expect("map").sink_key();
+        h.manager.shutdown();
+        let binds = h.control.list_binds().expect("fake query");
+        assert_eq!(
+            classify_binds(&binds, &key),
+            BindClassification::Missing,
+            "owned sinks are removed at shutdown"
+        );
+        assert!(!h.registrar.has("transcribe") && !h.registrar.has("push_to_talk"));
+
+        // External sink: kept.
+        let h2 = Harness::hyprland_no_monitor();
+        h2.control.set_binds(vec![exact_bind("super+/")]);
+        h2.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial (external)");
+        h2.manager.shutdown();
+        let binds = h2.control.list_binds().expect("fake query");
+        assert_eq!(
+            classify_binds(&binds, &key),
+            BindClassification::Exact,
+            "external sinks survive shutdown"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: raw_by_id populated for non-sink bindings (defect 2)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn raw_by_id_records_non_sink_bindings() {
+        let h = Harness::hyprland_no_monitor();
+        // alt+space is not a printable key: no sink, but the raw string must
+        // still be recorded so shutdown can rebuild the listener.
+        h.manager
+            .register_checked(&binding("push_to_talk", "alt+space"))
+            .expect("non-sink registration");
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(state.bindings_by_id.get("push_to_talk").is_none());
+            assert_eq!(
+                state.raw_by_id.get("push_to_talk").map(String::as_str),
+                Some("alt+space"),
+                "non-sink bindings must be recorded for shutdown/reconcile"
+            );
+            assert!(state.active.contains("push_to_talk"));
+        }
+        // Reconcile uses raw_by_id to re-register after a full pass.
+        h.control.set_binds(vec![]);
+        h.manager
+            .reconcile_active_shortcuts(ReconcileReason::ConfigReloaded);
+        // The non-sink binding has no sink key and is not re-registered by
+        // the sink reconcile (its listener was never tracked as sink-backed
+        // and stays untouched), while shutdown rebuilds from raw_by_id.
+        h.manager.shutdown();
+        assert!(h
+            .registrar
+            .unregistered()
+            .iter()
+            .any(|(id, _)| id == "push_to_talk"));
+    }
+}

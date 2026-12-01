@@ -1038,9 +1038,9 @@ fn unbind_arg_for(spec: &SinkSpec, binds: &[HyprBind]) -> String {
 /// assertion: classification alone can be satisfied by a same-physical-key
 /// keysym bind, which is not the bind Voxix applied.
 fn code_bind_observed(binds: &[HyprBind], spec: &SinkSpec) -> bool {
-    binds.iter().any(|b| {
-        bind_matches(b, &spec.key) && b.keycode == spec.key.keycode
-    })
+    binds
+        .iter()
+        .any(|b| bind_matches(b, &spec.key) && b.keycode == spec.key.keycode)
 }
 
 /// Conservative cross-representation conflict resolver: true when a foreign
@@ -2424,10 +2424,11 @@ impl<R: Runtime> HotkeySinkManager<R> {
         // Wire-form identities: check both candidate forms (the applied
         // spec wins; see `diagnostic_remove` for the same dual lookup).
         let keysym_spec = sink_spec(raw).ok()??;
-        let code_spec = sink_spec_with_mode(raw, SinkBindMode::Code)
-            .ok()
-            .flatten();
-        for candidate in [Some(&keysym_spec), code_spec.as_ref()].into_iter().flatten() {
+        let code_spec = sink_spec_with_mode(raw, SinkBindMode::Code).ok().flatten();
+        for candidate in [Some(&keysym_spec), code_spec.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if let Some(desired) = state.desired.get(&candidate.key) {
                 return Some(match desired.ownership {
                     SinkOwnership::External => "external",
@@ -2609,12 +2610,13 @@ impl<R: Runtime> HotkeySinkManager<R> {
             }
             Err(e) => return Err(e.message()),
         };
-        let code_spec = sink_spec_with_mode(raw, SinkBindMode::Code)
-            .ok()
-            .flatten();
+        let code_spec = sink_spec_with_mode(raw, SinkBindMode::Code).ok().flatten();
         let mut state = self.inner.lock().unwrap();
         let mut found: Option<(SinkSpec, DesiredSink)> = None;
-        for candidate in [Some(&keysym_spec), code_spec.as_ref()].into_iter().flatten() {
+        for candidate in [Some(&keysym_spec), code_spec.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if let Some(desired) = state.desired.get(&candidate.key) {
                 found = Some((candidate.clone(), desired.clone()));
                 break;

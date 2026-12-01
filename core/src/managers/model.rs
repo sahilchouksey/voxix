@@ -12,6 +12,7 @@ use specta::Type;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,47 @@ fn hf_cache_for_app(ctx: &crate::runtime_context::RuntimeContext) -> Cache {
     let dir = private_hf_cache_dir(ctx);
     let _ = fs::create_dir_all(&dir);
     Cache::new(dir)
+}
+
+/// hf-hub preallocates `<etag>.sync.part` to the complete payload size and
+/// stores the committed byte offset in its final eight bytes. File length is
+/// therefore not useful as resume progress; read and validate that marker.
+fn hf_sync_partial_committed(path: &Path) -> u64 {
+    let Ok(metadata) = path.metadata() else {
+        return 0;
+    };
+    if metadata.len() < 8 {
+        return 0;
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return 0;
+    };
+    if file.seek(SeekFrom::End(-8)).is_err() {
+        return 0;
+    }
+    let mut marker = [0_u8; 8];
+    if file.read_exact(&mut marker).is_err() {
+        return 0;
+    }
+
+    u64::from_le_bytes(marker).min(metadata.len().saturating_sub(8))
+}
+
+fn hf_repo_partial_size(cache: &Cache, repo_id: &str) -> u64 {
+    let repo = Repo::new(repo_id.to_string(), RepoType::Model);
+    let blobs = cache.path().join(repo.folder_name()).join("blobs");
+    let Ok(entries) = fs::read_dir(blobs) else {
+        return 0;
+    };
+
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".sync.part"))
+        .map(|path| hf_sync_partial_committed(&path))
+        .max()
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -645,8 +687,9 @@ impl ModelManager {
         // Check which models are already downloaded
         manager.update_download_status()?;
 
-        // Auto-select a model if none is currently selected
-        manager.auto_select_model_if_needed()?;
+        // Keep only an explicit, usable selection. Never silently choose a
+        // fallback merely because onboarding happened in an older launch.
+        manager.reconcile_selected_model_if_needed()?;
 
         Ok(manager)
     }
@@ -747,7 +790,7 @@ impl ModelManager {
         }
 
         self.update_download_status()?;
-        self.auto_select_model_if_needed()?;
+        self.reconcile_selected_model_if_needed()?;
         if added > 0 {
             info!("Model rescan discovered {} new model(s)", added);
         }
@@ -884,7 +927,13 @@ impl ModelManager {
                         || hf_cached_path(repo_id, revision, &model.filename).is_some()
                         || local_path.exists();
                 model.is_downloading = false;
-                model.partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
+                let local_partial_size = partial_path.metadata().map(|m| m.len()).unwrap_or(0);
+                let private_partial_size =
+                    hf_repo_partial_size(&hf_cache_for_app(&self.ctx), repo_id);
+                let shared_partial_size = hf_repo_partial_size(&Cache::from_env(), repo_id);
+                model.partial_size = local_partial_size
+                    .max(private_partial_size)
+                    .max(shared_partial_size);
                 // Alternate-quant entries exist only because their file was
                 // discovered on disk — the catalog offers just the default
                 // quant, so they are never presented for download. When the
@@ -1028,57 +1077,63 @@ impl ModelManager {
         Self::delete_hf_cache_pointer(&pointer)
     }
 
-    fn auto_select_model_if_needed(&self) -> Result<()> {
+    fn reconcile_selected_model_if_needed(&self) -> Result<()> {
         let mut settings = self.ctx.settings();
 
-        // Clear stale selection: selected model is set but doesn't exist
-        // in available_models (e.g. deleted custom model file)
-        if !settings.selected_model.is_empty() {
-            let models = self.available_models.lock().unwrap();
-            let exists = models.contains_key(&settings.selected_model);
-            drop(models);
+        let selected_is_ready = if settings.selected_model.trim().is_empty() {
+            false
+        } else {
+            self.available_models
+                .lock()
+                .unwrap()
+                .get(&settings.selected_model)
+                .is_some_and(|model| model.is_downloaded)
+        };
 
-            if !exists {
-                info!(
-                    "Selected model '{}' not found in available models, clearing selection",
-                    settings.selected_model
-                );
-                settings.selected_model = String::new();
-                self.ctx.write_settings(&settings.clone());
-            }
-        }
-
-        // If onboarding is still pending, do not auto-select just because a
-        // compatible model exists on disk or in the shared HF cache. The
-        // onboarding model step should present that choice explicitly.
-        if !settings.onboarding_completed {
-            debug!("Skipping model auto-selection until onboarding is complete");
+        if selected_is_ready {
             return Ok(());
         }
 
-        // If no model is selected, pick the first downloaded one using the same
-        // ranked order the UI receives.
-        if settings.selected_model.is_empty() {
-            if let Some(available_model) = self
-                .get_available_models()
-                .into_iter()
-                .find(|model| model.is_downloaded)
-            {
-                info!(
-                    "Auto-selecting model: {} ({})",
-                    available_model.id, available_model.name
-                );
+        if !settings.selected_model.is_empty() {
+            info!(
+                "Selected model '{}' is missing or not downloaded; clearing selection",
+                settings.selected_model
+            );
+        }
 
-                // Update settings with the selected model
-                let mut updated_settings = settings;
-                updated_settings.selected_model = available_model.id.clone();
-                self.ctx.write_settings(&updated_settings);
-
-                info!("Successfully auto-selected model: {}", available_model.id);
-            }
+        if !settings.selected_model.is_empty() || settings.onboarding_completed {
+            settings.selected_model.clear();
+            settings.onboarding_completed = false;
+            self.ctx.write_settings(&settings);
         }
 
         Ok(())
+    }
+
+    pub(crate) fn refresh_download_status_and_reconcile_selection(&self) -> Result<()> {
+        self.update_download_status()?;
+        let result = self.reconcile_selected_model_if_needed();
+        if result.is_ok() {
+            let _ = self.ctx.emit(DomainEvent::named("models-updated", &()));
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn test_registry_with_context(
+        ctx: Arc<crate::runtime_context::RuntimeContext>,
+        models: HashMap<String, ModelInfo>,
+    ) -> Self {
+        let models_dir = ctx.app_data_dir().unwrap().join("models");
+        fs::create_dir_all(&models_dir).unwrap();
+        Self {
+            ctx,
+            models_dir,
+            available_models: Mutex::new(models),
+            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            extracting_models: Arc::new(Mutex::new(HashSet::new())),
+            is_rescanning: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Discover custom Whisper-family models in the models directory: legacy
@@ -2204,8 +2259,88 @@ impl ModelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_context::RuntimeContext;
     use std::io::Write;
     use tempfile::TempDir;
+
+    fn readiness_test_model(id: &str, downloaded: bool) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            filename: format!("{id}.gguf"),
+            source: ModelSource::Local,
+            size_mb: 1,
+            is_downloaded: downloaded,
+            is_downloading: false,
+            partial_size: 0,
+            is_directory: false,
+            engine_type: EngineType::TranscribeCpp,
+            accuracy_score: 0.0,
+            speed_score: 0.0,
+            supports_translation: false,
+            is_recommended: false,
+            supported_languages: vec!["en".to_string()],
+            supports_language_selection: false,
+            is_custom: true,
+            supports_streaming: false,
+            supports_language_detection: false,
+            quant_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stale_selection_is_cleared_without_selecting_a_fallback() {
+        for selected in ["missing", "not-downloaded"] {
+            let temp = TempDir::new().unwrap();
+            let ctx = Arc::new(RuntimeContext::file(temp.path().to_path_buf(), None));
+            let mut settings = ctx.settings();
+            settings.selected_model = selected.to_string();
+            settings.onboarding_completed = true;
+            ctx.write_settings(&settings);
+
+            let models = HashMap::from([
+                (
+                    "installed-fallback".to_string(),
+                    readiness_test_model("installed-fallback", true),
+                ),
+                (
+                    "not-downloaded".to_string(),
+                    readiness_test_model("not-downloaded", false),
+                ),
+            ]);
+            let manager = ModelManager::test_registry_with_context(ctx.clone(), models);
+
+            manager.reconcile_selected_model_if_needed().unwrap();
+
+            let reconciled = ctx.settings();
+            assert!(reconciled.selected_model.is_empty());
+            assert!(!reconciled.onboarding_completed);
+        }
+    }
+
+    #[test]
+    fn valid_explicit_selection_is_preserved() {
+        let temp = TempDir::new().unwrap();
+        let ctx = Arc::new(RuntimeContext::file(temp.path().to_path_buf(), None));
+        let mut settings = ctx.settings();
+        settings.selected_model = "selected".to_string();
+        settings.onboarding_completed = true;
+        ctx.write_settings(&settings);
+        let manager = ModelManager::test_registry_with_context(
+            ctx.clone(),
+            HashMap::from([(
+                "selected".to_string(),
+                readiness_test_model("selected", true),
+            )]),
+        );
+
+        manager.reconcile_selected_model_if_needed().unwrap();
+
+        let reconciled = ctx.settings();
+        assert_eq!(reconciled.selected_model, "selected");
+        assert!(reconciled.onboarding_completed);
+    }
 
     #[test]
     fn test_effective_language_accepts_chinese_script_intent_for_zh_capability() {

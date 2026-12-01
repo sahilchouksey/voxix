@@ -199,7 +199,9 @@ impl Default for KeyboardImplementation {
 
 impl Default for PasteMethod {
     fn default() -> Self {
-        // Default to CtrlV for macOS and Windows, Direct for Linux
+        // Direct types the text via the native tools (wtype/dotool/ydotool/
+        // xdotool) or enigo — no clipboard round-trip and no chord to lose.
+        // Keep Ctrl+V on macOS/Windows, where it is the native clipboard chord.
         #[cfg(target_os = "linux")]
         return PasteMethod::Direct;
         #[cfg(not(target_os = "linux"))]
@@ -496,7 +498,7 @@ fn default_model() -> String {
     "".to_string()
 }
 
-const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 fn default_settings_schema_version() -> u32 {
     CURRENT_SETTINGS_SCHEMA_VERSION
@@ -971,7 +973,7 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
     settings
 }
 
-pub fn get_settings(app: &AppHandle) -> AppSettings {
+pub fn get_settings<R: tauri::Runtime>(app: &AppHandle<R>) -> AppSettings {
     let store = app
         .store(crate::portable::store_path(SETTINGS_STORE_PATH))
         .expect("Failed to initialize store");
@@ -1171,6 +1173,15 @@ pub(crate) fn apply_settings_migrations(
         updated = true;
     }
 
+    if stored_schema_version < 2 {
+        // Migrations add missing keys and stamp the version; they never
+        // rewrite an explicit saved choice. (An earlier draft of this
+        // unreleased migration rewrote Linux ctrl_v to shift_insert; that
+        // overrode the user's own setting and was removed before release.)
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+
     // One-time overlay migration (only while the new key is absent): the retired
     // overlay_position `none` meant "hide the overlay" → OverlayStyle::None; any
     // other position had it visible → Live. The position enum no longer has a
@@ -1205,7 +1216,7 @@ pub(crate) fn apply_settings_migrations(
     updated
 }
 
-pub fn write_settings(app: &AppHandle, settings: AppSettings) {
+pub fn write_settings<R: tauri::Runtime>(app: &AppHandle<R>, settings: AppSettings) {
     let store = app
         .store(crate::portable::store_path(SETTINGS_STORE_PATH))
         .expect("Failed to initialize store");
@@ -1213,13 +1224,13 @@ pub fn write_settings(app: &AppHandle, settings: AppSettings) {
     store.set("settings", serde_json::to_value(&settings).unwrap());
 }
 
-pub fn get_bindings(app: &AppHandle) -> HashMap<String, ShortcutBinding> {
+pub fn get_bindings<R: tauri::Runtime>(app: &AppHandle<R>) -> HashMap<String, ShortcutBinding> {
     let settings = get_settings(app);
 
     settings.bindings
 }
 
-pub fn get_stored_binding(app: &AppHandle, id: &str) -> ShortcutBinding {
+pub fn get_stored_binding<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) -> ShortcutBinding {
     let bindings = get_bindings(app);
 
     let binding = bindings.get(id).unwrap().clone();
@@ -1380,9 +1391,57 @@ mod tests {
         );
         assert_eq!(settings.history_limit, 100);
 
+        // The fixture stores the old released default `ctrl_v`; the v2 stamp
+        // must keep it — saved paste methods are never rewritten.
+        assert_eq!(settings.paste_method, PasteMethod::CtrlV);
+
         // A migrated (current-format) store must not be rewritten again.
         let rewritten = serde_json::to_value(&settings).unwrap();
         assert!(!apply_settings_migrations(&mut settings, &rewritten));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fresh_install_defaults_to_direct() {
+        assert_eq!(get_default_settings().paste_method, PasteMethod::Direct);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_saved_ctrl_v_survives_v2_migration() {
+        let mut settings = get_default_settings();
+        settings.paste_method = PasteMethod::CtrlV;
+        let raw = serde_json::json!({
+            "settings_schema_version": 1,
+            "paste_method": "ctrl_v",
+            "onboarding_completed": false,
+            "whats_new_last_seen_version": "",
+            "overlay_style": "live",
+            "history_limit": 100
+        });
+
+        assert!(apply_settings_migrations(&mut settings, &raw));
+        // The migration stamps the schema version but must not touch the
+        // saved paste method: it is the user's explicit choice.
+        assert_eq!(settings.paste_method, PasteMethod::CtrlV);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_current_schema_keeps_ctrl_v() {
+        let mut settings = get_default_settings();
+        settings.paste_method = PasteMethod::CtrlV;
+        let raw = serde_json::json!({
+            "settings_schema_version": CURRENT_SETTINGS_SCHEMA_VERSION,
+            "paste_method": "ctrl_v",
+            "onboarding_completed": false,
+            "whats_new_last_seen_version": "",
+            "overlay_style": "live",
+            "history_limit": 100
+        });
+
+        assert!(!apply_settings_migrations(&mut settings, &raw));
+        assert_eq!(settings.paste_method, PasteMethod::CtrlV);
     }
 
     #[test]

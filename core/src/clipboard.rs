@@ -285,7 +285,10 @@ fn paste_via_clipboard(
     match classify_paste_outcome(false, &chord_result) {
         PasteOutcome::Failed(e) => return Err(e),
         PasteOutcome::Unverified => {
-            info!("Paste chord sent via {:?}; delivery not verified", paste_method);
+            info!(
+                "Paste chord sent via {:?}; delivery not verified",
+                paste_method
+            );
             warn_unverified_paste_once();
         }
         PasteOutcome::Delivered => {}
@@ -323,6 +326,66 @@ fn send_paste_chord(app_handle: &AppHandle, paste_method: &PasteMethod) -> Resul
     Ok(())
 }
 
+/// Whether `/dev/uinput` exists AND is writable by this process. Distinguishes
+/// "dotool installed but the daemon/udev setup lacks uinput perms" from
+/// "usable" — it gates the permission-hint suffix of the GNOME/KDE
+/// chord-tool WARN (grant the `input` group / udev rule, then re-login).
+/// Mirrors `check_dotool_ready`'s probe shape (an `OpenOptions` write open;
+/// no fd is kept).
+#[cfg(target_os = "linux")]
+fn uinput_writable() -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok()
+}
+
+/// Pure assembly of the KDE/GNOME Wayland chord-tool WARN text (§6.2
+/// fixtures). Given the desktop flavor, whether a chord tool is present, and
+/// whether `/dev/uinput` is writable, returns the exact user-facing line.
+/// The honest honesty posture stays: the enigo fallback keeps its X11
+/// backend on KDE/GNOME, so only native Wayland targets are unreachable.
+#[cfg(target_os = "linux")]
+fn chord_tool_warn_text(desktop: ChordWarnDesktop, tool_present: bool, uinput_ok: bool) -> String {
+    let hint = if tool_present {
+        // A tool was found but its injection still failed (e.g. dotool ran
+        // and could not open /dev/uinput): the message explains delivery,
+        // not installation.
+        "A paste-chord tool is installed but the chord did not reach the target.".to_string()
+    } else {
+        "No paste-chord tool on this desktop; native Wayland targets can't \
+         receive the paste chord without uinput."
+            .to_string()
+    };
+    let mut text = match desktop {
+        ChordWarnDesktop::Gnome => format!(
+            "{hint} Install dotool (uinput rule + `input` group) or enable ydotoold \
+             (systemd unit + `input` group), then switch Paste method to Direct for \
+             typing; XWayland targets still work via the fallback."
+        ),
+        ChordWarnDesktop::Kde => format!(
+            "{hint} For Direct typing on KDE use kwtype (KWin fake-input); for paste \
+             chords install dotool (uinput rule + `input` group) or ydotool \
+             (ydotoold daemon); XWayland targets still work via the fallback."
+        ),
+    };
+    if !uinput_ok {
+        text.push_str(
+            " If a uinput tool is installed but fails: grant the `input` group \
+             (or a /dev/uinput udev rule), then re-login.",
+        );
+    }
+    text
+}
+
+/// Desktop flavor for [`chord_tool_warn_text`].
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChordWarnDesktop {
+    Gnome,
+    Kde,
+}
+
 /// Attempts to send a key combination using Linux-native tools.
 /// Returns `Ok(true)` if a native tool handled it, `Ok(false)` to fall back to enigo.
 #[cfg(target_os = "linux")]
@@ -351,13 +414,14 @@ fn try_send_key_combo_linux(paste_method: &PasteMethod) -> Result<bool, String> 
             // The enigo fallback keeps its X11 backend on KDE/GNOME (Wayland
             // backend is dead there), so XWayland targets can still paste —
             // only native Wayland apps are unreachable without dotool/ydotool.
+            let desktop = if is_kde_wayland() {
+                ChordWarnDesktop::Kde
+            } else {
+                ChordWarnDesktop::Gnome
+            };
             log::warn!(
-                "No paste-chord tool (dotool/ydotool) on KDE/GNOME Wayland; native Wayland targets cannot receive the paste chord (XWayland targets still can via enigo). Install dotool (daemon + input group) or ydotool (ydotoold daemon), or switch Paste method to Direct{}",
-                if is_kde_wayland() {
-                    " with typing tool kwtype"
-                } else {
-                    ""
-                }
+                "{}",
+                chord_tool_warn_text(desktop, false, uinput_writable())
             );
         }
     } else {
@@ -1368,5 +1432,93 @@ mod tests {
         let a = ydotool_uses_symbolic_key_syntax();
         let b = ydotool_uses_symbolic_key_syntax();
         assert_eq!(a, b);
+    }
+
+    // ==================================================================
+    // §6.2 paste-messaging fixtures (pure assembly, no env mutation)
+    // ==================================================================
+
+    /// GNOME fixture (§6.2 wording): dotool/ydotoold guidance + Direct
+    /// advice + XWayland note. No permission suffix when uinput works.
+    #[test]
+    fn gnome_warn_text_fixture() {
+        let text = chord_tool_warn_text(ChordWarnDesktop::Gnome, false, true);
+        assert!(
+            text.contains("No paste-chord tool"),
+            "must state the absence: {text}"
+        );
+        assert!(
+            text.contains("dotool")
+                && text.contains("uinput rule")
+                && text.contains("`input` group"),
+            "must carry dotool setup guidance: {text}"
+        );
+        assert!(
+            text.contains("ydotoold") && text.contains("systemd unit"),
+            "must carry ydotoold setup guidance: {text}"
+        );
+        assert!(
+            text.contains("Paste method to Direct"),
+            "must advise the Direct switch: {text}"
+        );
+        assert!(
+            text.contains("XWayland targets still work"),
+            "must keep the XWayland honesty note: {text}"
+        );
+        assert!(
+            !text.contains("re-login"),
+            "no permission hint when uinput is writable: {text}"
+        );
+    }
+
+    /// KDE fixture: kwtype for Direct typing + dotool/ydotool for chords.
+    #[test]
+    fn kde_warn_text_fixture() {
+        let text = chord_tool_warn_text(ChordWarnDesktop::Kde, false, true);
+        assert!(
+            text.contains("kwtype"),
+            "KDE must mention kwtype for Direct typing: {text}"
+        );
+        assert!(
+            text.contains("KWin fake-input"),
+            "kwtype guidance names the protocol: {text}"
+        );
+        assert!(
+            text.contains("dotool") && text.contains("ydotool"),
+            "KDE chords use dotool/ydotool: {text}"
+        );
+        assert!(
+            text.contains("XWayland targets still work"),
+            "KDE keeps the XWayland note: {text}"
+        );
+        assert!(!text.contains("re-login"));
+    }
+
+    /// When /dev/uinput is not writable the permission hint is appended
+    /// (`input` group / udev rule / re-login).
+    #[test]
+    fn uinput_denied_appends_permission_hint() {
+        for desktop in [ChordWarnDesktop::Gnome, ChordWarnDesktop::Kde] {
+            let text = chord_tool_warn_text(desktop, false, false);
+            assert!(
+                text.contains("`input` group") && text.contains("re-login"),
+                "uinput-denied must carry the permission hint ({desktop:?}): {text}"
+            );
+        }
+    }
+
+    /// Tool-present but chord-not-delivered variant explains delivery, not
+    /// installation.
+    #[test]
+    fn tool_present_variant_explains_delivery() {
+        let text = chord_tool_warn_text(ChordWarnDesktop::Gnome, true, true);
+        assert!(
+            text.contains("installed but the chord did not reach"),
+            "tool-present variant must say delivery failed: {text}"
+        );
+        assert!(
+            !text.contains("No paste-chord tool"),
+            "must not claim the tool is missing: {text}"
+        );
     }
 }

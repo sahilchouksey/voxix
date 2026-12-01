@@ -38,7 +38,9 @@ use std::thread::{self, JoinHandle};
 use tauri::{AppHandle, Emitter, Manager};
 use voxix_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
 
-use crate::settings::{self, get_settings, ShortcutBinding};
+#[cfg(not(target_os = "linux"))]
+use crate::settings::get_settings;
+use crate::settings::{self, ShortcutBinding};
 
 use super::handler::handle_shortcut_event;
 
@@ -131,16 +133,22 @@ impl VoxixKeysState {
         ready_tx: mpsc::SyncSender<Result<(), String>>,
     ) {
         info!("voxix-keys manager thread started");
+        #[cfg(target_os = "linux")]
+        info!(
+            "voxix-keys using passive observation on Linux (no EVIOCGRAB; compositor key sink handles suppression)"
+        );
 
         // Create the HotkeyManager in this thread.
-        // NOTE: non-blocking mode on Linux only. new_with_blocking() grabs
-        // every keyboard exclusively via EVIOCGRAB (including remapper
-        // virtual outputs like keyd that feed the compositor) and re-injects
-        // through uinput — when any hop in that chain stalls, the whole
-        // system keyboard goes dead while the app runs. Passive observation
-        // can never break input; the only trade-off is a pressed hotkey also
-        // reaches the focused app. macOS/Windows keep blocking mode: there it
-        // is a safe CGEventTap/SendInput-level swallow with no device grabs.
+        //
+        // Linux is passive-only. EVIOCGRAB on Linux can freeze the entire
+        // keyboard (especially with keyd, where Voxix would become the sole
+        // path for every keystroke). On Wayland the compositor/desktop key
+        // sink (see linux_hotkey_sink) consumes the hotkey so it does not
+        // leak into the focused app.
+        //
+        // macOS and Windows keep their native suppression: an event tap and a
+        // low-level keyboard hook respectively. That is not EVIOCGRAB and must
+        // not be confused with the removed Linux blocking mode.
         #[cfg(target_os = "linux")]
         let manager = match HotkeyManager::new() {
             Ok(m) => m,
@@ -242,19 +250,19 @@ impl VoxixKeysState {
             .parse()
             .map_err(|e| format!("Failed to parse hotkey '{}': {}", hotkey_string, e))?;
 
-        // Pure modifiers are served by the rdev backend on Linux, and a
-        // key-less hotkey left behind in the manager after a binding change
-        // would keep matching every press of that modifier (the
-        // stale-Super bug). On macOS and Windows the native listener
-        // supports modifier-only chords directly, so register them like any
-        // other hotkey.
+        // Modifier-only hotkeys are registered here on Linux: the manager matches
+        // them exactly (fires when exactly those modifiers go held, releases when
+        // the match breaks), and the evdev listener sees every real keyboard —
+        // including keyd's virtual device — regardless of Wayland/X11 focus. A
+        // key-less hotkey left behind by a binding change is removed by id in
+        // `do_unregister`/`do_register`'s self-heal, so it cannot keep matching
+        // every press of that modifier (the old stale-Super bug).
         #[cfg(target_os = "linux")]
         if hotkey.key.is_none() {
-            warn!(
-                "Not registering modifier-only hotkey '{}' for '{}': it is handled by the rdev backend",
+            info!(
+                "Registered modifier-only hotkey '{}' for '{}' (no key: fires while exactly these modifiers are held)",
                 hotkey_string, binding_id
             );
-            return Ok(());
         }
 
         // Self-heal: if a previous registration still sits under this binding
@@ -514,6 +522,13 @@ pub fn validate_shortcut(raw: &str) -> Result<(), String> {
 pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
     let state = VoxixKeysState::new(app.clone())?;
 
+    // Manage the state BEFORE the registration loop: the checked path routes
+    // registrations through `app.try_state::<VoxixKeysState>()` (the sink
+    // manager's registrar dispatches via the public unchecked primitives), so
+    // the state must already be resolvable when the first binding registers.
+    app.manage(state);
+    info!("voxix-keys shortcuts initialized");
+
     let default_bindings = settings::get_default_settings().bindings;
     let user_settings = settings::load_or_create_app_settings(app);
 
@@ -533,7 +548,10 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
             .cloned()
             .unwrap_or(default_binding);
 
-        if let Err(e) = state.register(&binding) {
+        // Checked path: on sink-managed platforms the Hyprland sink is
+        // verified per binding; a failure is reported but does not abort the
+        // bulk init (matching this backend's existing per-binding policy).
+        if let Err(e) = super::register_shortcut_checked(app, &binding) {
             error!(
                 "Failed to register voxix-keys shortcut {} during init: {}",
                 id, e
@@ -541,8 +559,6 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
         }
     }
 
-    app.manage(state);
-    info!("voxix-keys shortcuts initialized");
     Ok(())
 }
 

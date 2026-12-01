@@ -10,12 +10,13 @@
 //! setting and can be changed at runtime.
 
 mod handler;
+pub mod linux_hotkey_sink;
 #[cfg(target_os = "linux")]
 pub mod rdev_backend;
 pub mod tauri_impl;
 pub mod voxix_keys;
 
-use log::{debug, error, warn};
+use log::{error, warn};
 use serde::Serialize;
 use specta::Type;
 #[cfg(target_os = "linux")]
@@ -30,6 +31,17 @@ fn rdev() -> &'static rdev_backend::RdevBackend {
     RDEV_BACKEND.get_or_init(rdev_backend::RdevBackend::new)
 }
 
+/// The managed [`linux_hotkey_sink::HotkeySinkManager`], when one exists and
+/// the sink policy applies to this session. `None` on unaffected platforms
+/// (macOS, Windows, X11, other Wayland compositors) and before lib.rs setup
+/// manages the state, so every caller keeps its pre-sink behavior there.
+#[cfg(target_os = "linux")]
+fn sink_manager(app: &AppHandle) -> Option<std::sync::Arc<linux_hotkey_sink::HotkeySinkManager>> {
+    use tauri::Manager as _;
+    let manager = app.try_state::<std::sync::Arc<linux_hotkey_sink::HotkeySinkManager>>()?;
+    manager.applies().then(|| manager.inner().clone())
+}
+
 /// Check if a binding string is modifier-only (e.g. "alt+shift").
 pub(crate) fn is_modifier_only(raw: &str) -> bool {
     let modifiers = [
@@ -40,6 +52,21 @@ pub(crate) fn is_modifier_only(raw: &str) -> bool {
     !parts.is_empty() && parts.iter().all(|p| modifiers.contains(&p.as_str()))
 }
 
+/// Resolve the backend for the current session.
+///
+/// Linux X11 uses the native Tauri/global-shortcut backend for regular
+/// bindings; evdev is only needed on Wayland, where X11 grabs do not exist.
+/// Modifier-only bindings are diverted to rdev before this match on Linux.
+fn effective_keyboard_implementation(settings: &settings::AppSettings) -> KeyboardImplementation {
+    #[cfg(target_os = "linux")]
+    {
+        if !crate::utils::is_wayland() {
+            return KeyboardImplementation::Tauri;
+        }
+    }
+    settings.keyboard_implementation
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::settings::APPLE_INTELLIGENCE_DEFAULT_MODEL_ID;
 use crate::settings::{
@@ -47,6 +74,7 @@ use crate::settings::{
     OverlayStyle, PasteMethod, ShortcutBinding, SoundTheme, Theme, TypingTool,
     APPLE_INTELLIGENCE_PROVIDER_ID,
 };
+use crate::shortcut::linux_hotkey_sink::ChangeOutcome;
 use crate::tray;
 
 // Note: Commands are accessed via shortcut::voxix_keys:: in lib.rs
@@ -65,8 +93,13 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
         }
     }
 
-    // Check which implementation to use
-    let result = match user_settings.keyboard_implementation {
+    // Check which implementation to use for this session. A failed bulk init
+    // must not skip the sink/rdev startup below: the manager still needs its
+    // event monitor (config reload self-healing) and modifier-only hotkeys
+    // still need the rdev listener, even when every printable registration
+    // failed closed.
+    let effective = effective_keyboard_implementation(&user_settings);
+    let result = match effective {
         KeyboardImplementation::Tauri => tauri_impl::init_shortcuts(app),
         KeyboardImplementation::VoxixKeys => match voxix_keys::init_shortcuts(app) {
             Ok(()) => Ok(()),
@@ -87,13 +120,20 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
         },
     };
 
-    // On Linux, register modifier-only bindings with the rdev backend
+    // On Linux, register modifier-only bindings through the same checked
+    // routing as everything else: the voxix-keys manager serves them when it
+    // is running (rdev stays the fallback), and the manager bookkeeping
+    // stays consistent. For modifier-only bindings the sink ensure is a
+    // noop (no printable key, no hyprctl traffic). `register_checked` →
+    // `do_register` is idempotent per binding id (self-heal drop +
+    // re-register), so re-routing a previously rdev-registered binding is
+    // safe and removes the duplicate "registered as modifier" log pair.
     #[cfg(target_os = "linux")]
     {
         for (id, binding) in &user_settings.bindings {
             if is_modifier_only(&binding.current_binding) {
-                if let Err(e) = rdev().register(binding) {
-                    warn!("Failed to register rdev modifier binding '{}': {}", id, e);
+                if let Err(e) = register_shortcut_checked(app, binding) {
+                    warn!("Failed to register modifier binding '{}': {}", id, e);
                 }
             }
         }
@@ -109,7 +149,8 @@ pub fn register_cancel_shortcut(app: &AppHandle) {
     crate::secure_input::register_cancel_fallback(app);
 
     let settings = get_settings(app);
-    match settings.keyboard_implementation {
+    let effective = effective_keyboard_implementation(&settings);
+    match effective {
         KeyboardImplementation::Tauri => tauri_impl::register_cancel_shortcut(app),
         KeyboardImplementation::VoxixKeys => voxix_keys::register_cancel_shortcut(app),
     }
@@ -120,7 +161,8 @@ pub fn unregister_cancel_shortcut(app: &AppHandle) {
     crate::secure_input::unregister_cancel_fallback(app);
 
     let settings = get_settings(app);
-    match settings.keyboard_implementation {
+    let effective = effective_keyboard_implementation(&settings);
+    match effective {
         KeyboardImplementation::Tauri => tauri_impl::unregister_cancel_shortcut(app),
         KeyboardImplementation::VoxixKeys => voxix_keys::unregister_cancel_shortcut(app),
     }
@@ -128,29 +170,98 @@ pub fn unregister_cancel_shortcut(app: &AppHandle) {
 
 /// Register a shortcut using the appropriate implementation
 pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
-    // On Linux, modifier-only bindings go through the rdev backend
+    register_shortcut_unchecked(app, &binding)
+}
+
+/// Checked registration on sink-managed platforms: the manager verifies the
+/// consuming sink first (fail closed on any conflict or verification failure
+/// — the shortcut stays disabled rather than the key leaking into inputs),
+/// then registers the listener and tracks it for reconcile/shutdown.
+///
+/// When no sink manager applies (unaffected platforms, or before setup
+/// manages the state) this is exactly [`register_shortcut_unchecked`].
+pub fn register_shortcut_checked(app: &AppHandle, binding: &ShortcutBinding) -> Result<(), String> {
+    if let Some(manager) = sink_manager(app) {
+        return manager.register_checked(binding).map_err(|e| e.message());
+    }
+    register_shortcut_unchecked(app, binding)
+}
+
+/// Checked unregistration: the sink-aware mirror of
+/// [`register_shortcut_checked`]; releases the binding's sink reference
+/// after the listener is stopped (unbinding an owned, now-unreferenced sink).
+pub fn unregister_shortcut_checked(
+    app: &AppHandle,
+    binding: &ShortcutBinding,
+) -> Result<(), String> {
+    if let Some(manager) = sink_manager(app) {
+        return manager.unregister_checked(binding);
+    }
+    unregister_shortcut_unchecked(app, binding)
+}
+
+/// Register a shortcut from a borrowed binding using the appropriate
+/// implementation.
+///
+/// "Unchecked" means the Hyprland/Wayland key-sink safety ensure is NOT
+/// performed: the `linux_hotkey_sink` manager's checked path runs
+/// `ensure_for_binding` (classify/adopt/apply/verify the consuming sink)
+/// first and then calls this primitive, so the manager never cycles back
+/// through the checked API. The bulk initializers keep calling it directly
+/// until the checked routing lands.
+pub(crate) fn register_shortcut_unchecked(
+    app: &AppHandle,
+    binding: &ShortcutBinding,
+) -> Result<(), String> {
+    // On Linux, modifier-only bindings are served by the voxix-keys manager
+    // when it is running: its evdev listener sees every real keyboard under
+    // native Wayland focus, where the rdev fallback (X11 XRecord via XWayland)
+    // is blind. rdev stays as the fallback for sessions without a voxix-keys
+    // state (X11 + Tauri implementation) or a dead manager thread.
     #[cfg(target_os = "linux")]
     if is_modifier_only(&binding.current_binding) {
-        return rdev().register(&binding);
+        if let Some(state) = app.try_state::<voxix_keys::VoxixKeysState>() {
+            if let Err(e) = state.register(binding) {
+                warn!(
+                    "voxix-keys registration of '{}' failed, falling back to rdev: {}",
+                    binding.current_binding, e
+                );
+                return rdev().register(binding);
+            }
+            return Ok(());
+        }
+        return rdev().register(binding);
     }
 
     let settings = get_settings(app);
-    match settings.keyboard_implementation {
-        KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
-        KeyboardImplementation::VoxixKeys => voxix_keys::register_shortcut(app, binding),
+    let effective = effective_keyboard_implementation(&settings);
+    match effective {
+        KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding.clone()),
+        KeyboardImplementation::VoxixKeys => voxix_keys::register_shortcut(app, binding.clone()),
     }
 }
 
 /// Unregister a shortcut using the appropriate implementation
 pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    unregister_shortcut_unchecked(app, &binding)
+}
+
+/// Unregister a shortcut from a borrowed binding using the appropriate
+/// implementation (see [`register_shortcut_unchecked`] for what "unchecked"
+/// means).
+pub(crate) fn unregister_shortcut_unchecked(
+    app: &AppHandle,
+    binding: &ShortcutBinding,
+) -> Result<(), String> {
     let settings = get_settings(app);
+    let effective = effective_keyboard_implementation(&settings);
     let modifier_only = is_modifier_only(&binding.current_binding);
 
     // On Linux, modifier-only bindings live in the rdev backend; always clear
     // them there.
     #[cfg(target_os = "linux")]
     if modifier_only {
-        rdev().unregister(&binding).map_err(|e| {
+        rdev().unregister(binding).map_err(|e| {
             format!(
                 "Failed to unregister rdev shortcut '{}': {}",
                 binding.current_binding, e
@@ -165,15 +276,17 @@ pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<
     // Tauri plugin never holds modifier-only shortcuts (registration diverts
     // them to rdev), so only the VoxixKeys backend needs the cleanup pass.
     if modifier_only {
-        return match settings.keyboard_implementation {
-            KeyboardImplementation::VoxixKeys => voxix_keys::unregister_shortcut(app, binding),
+        return match effective {
+            KeyboardImplementation::VoxixKeys => {
+                voxix_keys::unregister_shortcut(app, binding.clone())
+            }
             KeyboardImplementation::Tauri => Ok(()),
         };
     }
 
-    match settings.keyboard_implementation {
-        KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
-        KeyboardImplementation::VoxixKeys => voxix_keys::unregister_shortcut(app, binding),
+    match effective {
+        KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding.clone()),
+        KeyboardImplementation::VoxixKeys => voxix_keys::unregister_shortcut(app, binding.clone()),
     }
 }
 
@@ -245,6 +358,99 @@ pub fn change_binding(
         }
     }
 
+    // Transactional change through the sink manager on sink-managed
+    // platforms: ensure/verify the NEW sink while the old listener stays
+    // active, swap listeners, swap the manager mapping, and release the old
+    // sink — all fail-closed. On unaffected platforms (no manager) the
+    // legacy unregister→validate→register flow runs unchanged.
+    if let Some(manager) = sink_manager(&app) {
+        let mut updated = binding_to_modify.clone();
+        updated.current_binding = binding.clone();
+
+        // Sink feasibility of the new binding is validated inside the
+        // transaction (conflict/verification errors fail closed).
+        if !binding.trim().is_empty() {
+            if let Err(e) = validate_shortcut_for_implementation(
+                &app,
+                &binding,
+                effective_keyboard_implementation(&settings),
+            ) {
+                warn!("change_binding validation error: {}", e);
+                return Err(e);
+            }
+
+            return match manager.change_binding_transaction(&binding_to_modify, &updated) {
+                Ok(ChangeOutcome::Complete) => {
+                    log::info!(
+                        "shortcut binding '{}' changed to '{}'",
+                        id,
+                        updated.current_binding
+                    );
+                    // A sink-less -> sink-less change (modifier-only →
+                    // modifier-only, or key-only → key-only) is metadata-only
+                    // inside the transaction: the listener under the OLD
+                    // binding keeps running and the new one is never started.
+                    // Swap the listener here so the new binding is actually
+                    // live.
+                    if needs_listener_swap(
+                        &binding_to_modify.current_binding,
+                        &updated.current_binding,
+                    ) {
+                        if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
+                            warn!(
+                                "change_binding: could not stop the previous listener for '{}': {}",
+                                id, e
+                            );
+                        }
+                        if let Err(e) = register_shortcut_checked(&app, &updated) {
+                            error!(
+                                "change_binding: could not register the new listener for '{}': {}",
+                                id, e
+                            );
+                            restore_registration(&app, &binding_to_modify);
+                            return Ok(BindingResponse {
+                                success: false,
+                                binding: None,
+                                error: Some(format!("Failed to register shortcut: {}", e)),
+                            });
+                        }
+                    }
+                    settings.bindings.insert(id, updated.clone());
+                    settings::write_settings(&app, settings);
+                    crate::secure_input::reconcile_fallback(&app);
+                    Ok(BindingResponse {
+                        success: true,
+                        binding: Some(updated),
+                        error: None,
+                    })
+                }
+                Ok(ChangeOutcome::Degraded) => {
+                    // The listener switched but persistence failed; one
+                    // targeted reconcile has been scheduled by the manager.
+                    warn!("change_binding for '{}' completed degraded", id);
+                    Ok(BindingResponse {
+                        success: false,
+                        binding: None,
+                        error: Some(
+                            "The shortcut was changed but could not be saved; \
+                                     it will be restored on the next start."
+                                .to_string(),
+                        ),
+                    })
+                }
+                Err(e) => {
+                    let error_msg = e.message();
+                    error!("change_binding transaction error: {}", error_msg);
+                    Ok(BindingResponse {
+                        success: false,
+                        binding: None,
+                        error: Some(error_msg),
+                    })
+                }
+            };
+        }
+    }
+
     // Unregister the existing binding
     if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
         let error_msg = format!("Failed to unregister shortcut: {}", e);
@@ -252,8 +458,11 @@ pub fn change_binding(
     }
 
     // Validate the new shortcut for the current keyboard implementation
-    if let Err(e) = validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)
-    {
+    if let Err(e) = validate_shortcut_for_implementation(
+        &app,
+        &binding,
+        effective_keyboard_implementation(&settings),
+    ) {
         warn!("change_binding validation error: {}", e);
         restore_registration(&app, &binding_to_modify);
         return Err(e);
@@ -306,6 +515,23 @@ fn restore_registration(app: &AppHandle, binding: &ShortcutBinding) {
     }
 }
 
+/// True when neither binding requires a Hyprland key sink but the raw
+/// strings differ, so the transaction's "same effective key" fast path left
+/// the old listener registered and never started the new one. The manager
+/// already handles sink-backed keys; this covers exactly the no-sink pair.
+fn needs_listener_swap(old_raw: &str, new_raw: &str) -> bool {
+    if old_raw == new_raw {
+        return false;
+    }
+    let old_no_sink = linux_hotkey_sink::sink_spec(old_raw)
+        .map(|s| s.is_none())
+        .unwrap_or(false);
+    let new_no_sink = linux_hotkey_sink::sink_spec(new_raw)
+        .map(|s| s.is_none())
+        .unwrap_or(false);
+    old_no_sink && new_no_sink
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, String> {
@@ -316,8 +542,10 @@ pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, Stri
 /// Unregister every binding while the user is recording a new shortcut in
 /// the UI, so no existing shortcut can fire — or swallow the keystrokes —
 /// mid-capture. The "cancel" binding is untouched: it is managed dynamically
-/// by the recording lifecycle.
+/// by the recording lifecycle. On sink-managed platforms the manager keeps
+/// sink ownership intact so resume can re-verify in place.
 pub fn suspend_all_shortcuts(app: &AppHandle) {
+    let manager = sink_manager(app);
     for (id, binding) in settings::get_bindings(app) {
         if id == "cancel" {
             continue;
@@ -327,8 +555,15 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
             id,
             binding.current_binding
         );
-        if let Err(e) = unregister_shortcut(app, binding) {
-            debug!(
+        let result = match &manager {
+            Some(manager) => {
+                manager.suspend_binding(&id, &binding);
+                Ok(())
+            }
+            None => unregister_shortcut(app, binding.clone()),
+        };
+        if let Err(e) = result {
+            warn!(
                 "suspend_all_shortcuts: could not unregister '{}': {}",
                 id, e
             );
@@ -338,8 +573,11 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
 
 /// Re-register every binding from settings after shortcut recording ends.
 /// Registering an already-registered shortcut fails cleanly in both
-/// implementations, so this is idempotent and safe on every exit path.
+/// implementations, so this is idempotent and safe on every exit path. On
+/// sink-managed platforms each binding goes through the checked path, so a
+/// shortcut never comes back active without a verified sink.
 pub fn resume_all_shortcuts(app: &AppHandle) {
+    let manager = sink_manager(app);
     let settings = get_settings(app);
     for (id, binding) in &settings.bindings {
         if id == "cancel" {
@@ -353,8 +591,12 @@ pub fn resume_all_shortcuts(app: &AppHandle) {
             id,
             binding.current_binding
         );
-        if let Err(e) = register_shortcut(app, binding.clone()) {
-            debug!("resume_all_shortcuts: could not register '{}': {}", id, e);
+        let result = match &manager {
+            Some(manager) => manager.resume_binding(binding).map_err(|e| e.message()),
+            None => register_shortcut(app, binding.clone()),
+        };
+        if let Err(e) = result {
+            warn!("resume_all_shortcuts: could not register '{}': {}", id, e);
         }
     }
 }
@@ -363,16 +605,37 @@ pub fn resume_all_shortcuts(app: &AppHandle) {
 // Validation Helpers
 // ============================================================================
 
-/// Validate a shortcut for a specific implementation
+/// Validate a shortcut for a specific implementation.
+///
+/// On Linux, modifier-only shortcuts are handled by the voxix-keys manager
+/// when it is running, and by the rdev fallback otherwise. The fallback
+/// supports single modifiers only: a chord without a running voxix-keys
+/// state would be silently dead, so reject it visibly.
 fn validate_shortcut_for_implementation(
+    app: &AppHandle,
     raw: &str,
     implementation: KeyboardImplementation,
 ) -> Result<(), String> {
-    // On Linux, modifier-only shortcuts are handled by the rdev backend
     #[cfg(target_os = "linux")]
     if is_modifier_only(raw) {
+        if app.try_state::<voxix_keys::VoxixKeysState>().is_some() {
+            return Ok(());
+        }
+        let tokens: Vec<&str> = raw
+            .split('+')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if tokens.len() > 1 {
+            return Err(format!(
+                "'{}' needs the voxix-keys keyboard backend; switch the keyboard \
+                 implementation (or restart the app) to use multi-modifier shortcuts",
+                raw
+            ));
+        }
         return Ok(());
     }
+    let _ = app;
 
     match implementation {
         KeyboardImplementation::Tauri => tauri_impl::validate_shortcut(raw),
@@ -833,9 +1096,9 @@ pub fn change_post_process_enabled_setting(app: AppHandle, enabled: bool) -> Res
         .cloned()
     {
         if enabled {
-            let _ = register_shortcut(&app, binding);
+            let _ = register_shortcut_checked(&app, &binding);
         } else {
-            let _ = unregister_shortcut(&app, binding);
+            let _ = unregister_shortcut_checked(&app, &binding);
         }
     }
 
@@ -1096,4 +1359,42 @@ pub fn change_transcribe_gpu_device(app: AppHandle, device: i32) -> Result<(), S
     s.transcribe_gpu_device = device;
     save_accelerator_and_reload_next_use(&app, s);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_modifier_only_chord_true() {
+        assert!(is_modifier_only("ctrl+super"));
+        assert!(is_modifier_only("alt+shift"));
+    }
+
+    #[test]
+    fn is_modifier_only_key_false() {
+        assert!(!is_modifier_only("super+/"));
+        assert!(!is_modifier_only("escape"));
+    }
+
+    #[test]
+    fn needs_listener_swap_cases() {
+        // Modifier-only -> modifier-only: transaction is metadata-only, the
+        // listener swap must happen in change_binding.
+        assert!(needs_listener_swap("alt", "ctrl+super"));
+        // Key-only -> key-only (both non-printable, no sink): same path.
+        assert!(needs_listener_swap("f9", "f10"));
+        // New binding needs a sink: the transaction itself swapped listeners.
+        assert!(!needs_listener_swap("ctrl+super", "super+/"));
+        // Identical strings: nothing to do.
+        assert!(!needs_listener_swap("alt", "alt"));
+        // New binding is modifier-only but old needs a sink: transaction
+        // handled the swap (old sink released, old listener unregistered).
+        assert!(!needs_listener_swap("super+/", "ctrl+shift+space"));
+
+        // `space` is a named non-text key: not printable, so sink_spec is
+        // Ok(None) for both sides and the raw strings differ — the swap is
+        // required even though the modifier set is identical.
+        assert!(needs_listener_swap("alt+space", "option+space"));
+    }
 }

@@ -19,7 +19,10 @@ use crate::error::{Error, Result};
 use crate::platform::state::{BlockingHotkeys, ListenerState};
 use crate::types::{Key, KeyEvent, Modifiers};
 
-use super::keycode::{flags_have_alpha_shift, flags_have_fn, keycode_to_key, keycode_to_modifier};
+use super::keycode::{
+    flags_have_alpha_shift, flags_have_fn, keycode_to_key, keycode_to_modifier,
+    map_function_row_keycode,
+};
 use super::permissions::check_accessibility;
 
 /// The tap thread's run loop, handed back to the public listener so Drop can
@@ -220,7 +223,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     CGEventField::KeyboardEventKeycode,
                 ) as u16;
 
-                let key = keycode_to_key(keycode);
+                let key = map_function_row_keycode(keycode, flags_have_fn(flags));
 
                 // Skip keycodes we can't map (e.g. special function keys like
                 // Mission Control's 0xA0, or the Globe key's configured action).
@@ -246,7 +249,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     CGEventField::KeyboardEventKeycode,
                 ) as u16;
 
-                let key = keycode_to_key(keycode);
+                let key = map_function_row_keycode(keycode, flags_have_fn(flags));
 
                 // Skip unmapped keycodes (same as KeyDown)
                 if key.is_none() {

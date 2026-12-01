@@ -11,6 +11,11 @@ mod commands;
 mod helpers;
 mod input;
 mod llm_client;
+/// macOS permission-surface detection (Accessibility vs Input Monitoring vs
+/// event posting). Compile-gated; the `macos_permission_status_command`
+/// registration line is owed to C-integration.
+#[cfg(target_os = "macos")]
+pub mod macos_permissions;
 mod managers;
 mod overlay;
 mod paste_tx;

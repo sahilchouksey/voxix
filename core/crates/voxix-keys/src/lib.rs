@@ -147,3 +147,12 @@ pub use types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, Key, KeyEvent, Modif
 
 #[cfg(target_os = "macos")]
 pub use platform::macos::{check_accessibility, open_accessibility_settings};
+
+/// Linux: the evdev keycode for a stable-position [`Key`] (reverse of
+/// [`platform::linux::keycode::key_code_to_key`]). Exposed for the
+/// Hyprland sink's `code:N` bind derivation; `None` for keys without a
+/// stable physical position (media/jis/mouse/named navigation keys).
+#[cfg(target_os = "linux")]
+pub fn platform_key_to_key_code(key: Key) -> Option<u32> {
+    platform::linux::keycode::key_to_key_code(key)
+}

@@ -36,7 +36,9 @@ pub enum MacosGrant {
 impl MacosGrant {
     /// Map an `IOHIDCheckAccess` return value (`kIOHIDAccessTypeGranted` = 0,
     /// `kIOHIDAccessTypeDenied` = 1, `kIOHIDAccessTypeUnknown` = 2; any other
-    /// value degrades honestly to not-determined).
+    /// value degrades honestly to not-determined). macOS-only: only the FFI
+    /// status read produces `IOHIDCheckAccess` values.
+    #[cfg(target_os = "macos")]
     fn from_iohid(value: u32) -> Self {
         match value {
             0 => MacosGrant::Granted,
@@ -204,6 +206,9 @@ pub fn macos_permission_status() -> MacosPermissionStatus {
 /// Pure degradation classifier, shared by the status read and the startup
 /// diagnostics (`warn!` once when the tap would silently deliver only
 /// `flagsChanged`). Also drives `degraded_mode` in the status payload.
+/// macOS-only callers (the command twin on other platforms reports
+/// not-applicable with no degradation text).
+#[cfg(target_os = "macos")]
 pub(crate) fn degraded_mode_text(
     accessibility: MacosGrant,
     input_monitoring: MacosGrant,
@@ -246,12 +251,35 @@ pub fn log_startup_permissions() {
 }
 
 /// The `#[tauri::command]` wrapper (registered in lib.rs with the other
-/// permission commands; the registration line is owed to C-integration).
+/// permission commands).
 #[cfg(target_os = "macos")]
 #[tauri::command]
 #[specta::specta]
 pub fn macos_permission_status_command() -> MacosPermissionStatus {
     macos_permission_status()
+}
+
+/// Non-macOS twin of [`macos_permission_status_command`]. `collect_commands!`
+/// expands to `tauri::generate_handler![ident, …]` + `specta`'s
+/// `collect_functions![ident, …]` — bare idents, no per-item `#[cfg]` — and
+/// `Builder::commands` *overwrites* on repeated calls, so a cfg-gated
+/// registration line is impossible without two builders. The codebase has no
+/// precedent for a platform-split command list (checked: every
+/// `#[cfg(target_os = "macos")]` registration is a whole plugin line, not a
+/// command ident), so the platform split lives in the function bodies under
+/// one ident: on macOS this resolves to the real FFI read; elsewhere it
+/// honestly reports not-applicable (the frontend only surfaces the macOS
+/// panel on macOS).
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+#[specta::specta]
+pub fn macos_permission_status_command() -> MacosPermissionStatus {
+    MacosPermissionStatus {
+        accessibility: MacosGrant::NotDetermined,
+        input_monitoring: MacosGrant::NotDetermined,
+        event_posting: MacosGrant::NotDetermined,
+        degraded_mode: None,
+    }
 }
 
 // ============================================================================

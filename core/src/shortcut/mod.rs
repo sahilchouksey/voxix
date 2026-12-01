@@ -12,8 +12,17 @@
 mod compositor_sink;
 mod handler;
 pub mod linux_hotkey_sink;
+/// GlobalShortcuts portal backend (Batch C; the gate branch that drives it
+/// lands with C-integration).
+#[cfg(target_os = "linux")]
+pub mod portal_backend;
 #[cfg(target_os = "linux")]
 pub mod rdev_backend;
+/// macOS 15.0–15.1 option/shift-only chord guard (warn-only). Compile-gated
+/// pieces inside; the pure classification is unit-tested everywhere.
+#[cfg(target_os = "macos")]
+pub(crate) mod sequoia_chord;
+mod sway_hotkey_sink;
 pub mod tauri_impl;
 pub mod voxix_keys;
 
@@ -199,12 +208,20 @@ fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Optio
         // unsupported session: let the unchecked path register (same as
         // today) rather than block on our own initialization order.
         SinkSupport::HyprlandSink => return None,
-        // Batches B/C land here: log the coming mechanism, behave as
-        // Blocked-with-hint until then.
+        // Batch B landed: sway is managed whenever a usable control plane
+        // exists (SWAYSOCK set). Reaching this branch means the manager is
+        // absent — i.e. `$SWAYSOCK` is not set (or not Wayland), so there
+        // is no sway IPC to drive; block with the config-line hint (fail
+        // closed) exactly like the other no-sink compositors.
         SinkSupport::SwaySink => {
-            info!("sway IPC sink lands in a later batch; blocking printable binding until then");
+            info!(
+                "sway sink is managed but SWAYSOCK is unavailable in this session; \
+                 blocking printable binding with the config-line hint"
+            );
             blocked_no_sink_message("sway", &binding.current_binding)
         }
+        // Batch C lands here: log the coming mechanism, behave as
+        // Blocked-with-hint until then.
         SinkSupport::Portal => {
             info!("GlobalShortcuts portal lands in a later batch; blocking printable binding until then");
             blocked_no_sink_message(&compositor, &binding.current_binding)

@@ -761,6 +761,11 @@ mod tests {
         fn push_event(&self, event: Result<Option<DriverEvent>, ()>) {
             self.inner.lock().unwrap().events.push(event);
         }
+
+        /// Wipe the compositor-side bound state (the reload simulation).
+        fn reset_bound(&self) {
+            self.inner.lock().unwrap().bound.clear();
+        }
     }
 
     impl SwayControl for FakeSwayControl {
@@ -944,5 +949,242 @@ mod tests {
         assert_eq!(v["major"], 1);
         assert_eq!(v["minor"], 10);
         assert_eq!(v["human_readable"], "1.10.1");
+    }
+
+    // ==================================================================
+    // Manager integration (Batch B commit 3): the sink state machine
+    // driven by the sway driver.
+    // ==================================================================
+
+    type TestManager =
+        crate::shortcut::linux_hotkey_sink::HotkeySinkManager<tauri::test::MockRuntime>;
+
+    use crate::settings::ShortcutBinding;
+    use crate::shortcut::linux_hotkey_sink::{ReconcileReason, SafetyEmitter, ShortcutRegistrar};
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    // Reuse the file-local fake registrar/emitter shapes from the Hyprland
+    // tests by defining minimal local fakes (the Hyprland fakes are private
+    // to that module's test scope).
+    struct RecordingRegistrar {
+        inner: StdMutex<Vec<(String, String)>>,
+    }
+
+    impl RecordingRegistrar {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: StdMutex::new(Vec::new()),
+            })
+        }
+        fn registered(&self) -> Vec<(String, String)> {
+            self.inner.lock().unwrap().clone()
+        }
+    }
+
+    impl ShortcutRegistrar<tauri::test::MockRuntime> for RecordingRegistrar {
+        fn register(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            binding: &ShortcutBinding,
+        ) -> Result<(), String> {
+            self.inner
+                .lock()
+                .unwrap()
+                .retain(|(id, _)| id != &binding.id);
+            self.inner
+                .lock()
+                .unwrap()
+                .push((binding.id.clone(), binding.current_binding.clone()));
+            Ok(())
+        }
+
+        fn unregister(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            binding: &ShortcutBinding,
+        ) -> Result<(), String> {
+            self.inner
+                .lock()
+                .unwrap()
+                .retain(|(id, raw)| !(id == &binding.id && raw == &binding.current_binding));
+            Ok(())
+        }
+    }
+
+    struct RecordingEmitter {
+        events: StdMutex<Vec<crate::shortcut::linux_hotkey_sink::HotkeySafetyChanged>>,
+    }
+
+    impl RecordingEmitter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: StdMutex::new(Vec::new()),
+            })
+        }
+        fn events(&self) -> Vec<crate::shortcut::linux_hotkey_sink::HotkeySafetyChanged> {
+            self.events.lock().unwrap().clone()
+        }
+        fn clear_events(&self) {
+            self.events.lock().unwrap().clear();
+        }
+    }
+
+    impl SafetyEmitter<tauri::test::MockRuntime> for RecordingEmitter {
+        fn emit(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            payload: &crate::shortcut::linux_hotkey_sink::HotkeySafetyChanged,
+        ) {
+            self.events.lock().unwrap().push(payload.clone());
+        }
+    }
+
+    fn sway_binding(id: &str, raw: &str) -> ShortcutBinding {
+        ShortcutBinding {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            default_binding: raw.to_string(),
+            current_binding: raw.to_string(),
+        }
+    }
+
+    fn sway_manager(
+        control: Arc<FakeSwayControl>,
+    ) -> (
+        Arc<TestManager>,
+        Arc<RecordingRegistrar>,
+        Arc<RecordingEmitter>,
+    ) {
+        // The store plugin is required: reconcile rebuilds bindings through
+        // `crate::settings::get_settings` (same harness as the Hyprland
+        // tests).
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app with store plugin");
+        let driver: Arc<dyn CompositorSinkDriver> = Arc::new(SwayDriver::new(control.clone()));
+        let registrar = RecordingRegistrar::new();
+        let emitter = RecordingEmitter::new();
+        let manager = TestManager::with_sway_driver(
+            app.handle().clone(),
+            driver,
+            registrar.clone(),
+            emitter.clone(),
+            vec![Duration::from_millis(1)],
+            false,
+        );
+        (manager, registrar, emitter)
+    }
+
+    #[test]
+    fn sway_manager_register_unregister_roundtrip() {
+        let control = FakeSwayControl::new();
+        let (manager, registrar, _) = sway_manager(control.clone());
+
+        manager
+            .register_checked(&sway_binding("transcribe", "super+/"))
+            .expect("sway registration applies the bind and registers the listener");
+        assert_eq!(
+            control.run_calls().as_slice(),
+            &["bindcode --no-warn Mod4+61 exec /bin/true".to_string()]
+        );
+        assert!(
+            registrar
+                .registered()
+                .iter()
+                .any(|(id, raw)| id == "transcribe" && raw == "super+/"),
+            "listener registered after the bind applied"
+        );
+        assert_eq!(
+            manager
+                .tracked_ownership("super+/")
+                .expect("sink tracked after registration"),
+            "owned",
+            "sway ownership is always owned"
+        );
+
+        manager
+            .unregister_checked(&sway_binding("transcribe", "super+/"))
+            .expect("unregister");
+        assert_eq!(
+            control.run_calls().last().expect("unbind ran").as_str(),
+            "unbindcode Mod4+61"
+        );
+        assert!(registrar.registered().is_empty());
+        assert_eq!(
+            manager.tracked_ownership("super+/"),
+            None,
+            "the sink tracking is gone after unregister"
+        );
+    }
+
+    #[test]
+    fn sway_manager_reload_reconcile_reapplies_and_emits_healthy() {
+        let control = FakeSwayControl::new();
+        let (manager, registrar, emitter) = sway_manager(control.clone());
+        manager
+            .register_checked(&sway_binding("transcribe", "super+/"))
+            .expect("initial");
+        assert_eq!(control.run_calls().len(), 1);
+
+        // Simulate swaymsg reload: runtime binds vanish (documented),
+        // then the workspace::reload event reconciles.
+        control.reset_bound();
+        emitter.clear_events();
+        manager.reconcile_active_shortcuts(ReconcileReason::ConfigReloaded);
+
+        assert_eq!(
+            control.run_calls().len(),
+            2,
+            "reload reconcile re-applied the bind"
+        );
+        assert!(
+            registrar
+                .registered()
+                .iter()
+                .any(|(id, _)| id == "transcribe"),
+            "listener re-registered"
+        );
+        let events = emitter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].status,
+            crate::shortcut::linux_hotkey_sink::HotkeySafetyStatus::Healthy
+        );
+    }
+
+    #[test]
+    fn sway_manager_bind_rejection_blocks_and_owner_clears() {
+        let control = FakeSwayControl::new();
+        let (manager, registrar, emitter) = sway_manager(control.clone());
+        control.fail_bindcode("Invalid keycode '61'");
+        control.fail_bindsym("Unknown key 'slash'");
+
+        let err = manager
+            .register_checked(&sway_binding("transcribe", "super+/"))
+            .expect_err("both forms failing blocks the binding");
+        assert_eq!(
+            err.message(),
+            "Could not apply the sway key sink for SUPER+slash (SUPER+slash): bindcode \
+             rejected (Invalid keycode '61'); bindsym rejected (Unknown key 'slash')"
+        );
+        assert!(
+            registrar.registered().is_empty(),
+            "a blocked binding never registers its listener"
+        );
+        assert_eq!(
+            manager.tracked_ownership("super+/"),
+            None,
+            "a blocked binding tracks no sink"
+        );
+        // Recovery: with the fake's failures consumed, the same binding
+        // registers cleanly (bounded failure, no poisoned state).
+        manager
+            .register_checked(&sway_binding("transcribe", "super+/"))
+            .expect("retry after the bounded failure succeeds");
+        assert_eq!(manager.tracked_ownership("super+/"), Some("owned"));
+        let _ = &emitter; // no banner events on the command-error path
     }
 }

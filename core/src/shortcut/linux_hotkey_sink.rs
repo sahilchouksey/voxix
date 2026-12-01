@@ -1413,6 +1413,7 @@ use tauri::{Emitter as _, Runtime};
 use crate::settings::ShortcutBinding;
 
 use super::compositor_sink::{CompositorSinkDriver, DriverEvent, EnsureReceiptKind};
+use super::sway_hotkey_sink::{sway_bind_arg, SwayBindForm, SwayDriver, SwayctlControl};
 
 /// Failure of a hyprctl operation, classified for the safety codes.
 #[derive(Debug)]
@@ -1839,12 +1840,15 @@ impl<R: Runtime> SafetyEmitter<R> for AppEmitter {
 /// testable on any host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlatformProbe {
-    /// Decide from the environment: Hyprland + Wayland only.
+    /// Decide from the environment: Hyprland + Wayland (HyprlandDriver) or
+    /// sway + Wayland (SwayDriver, `$SWAYSOCK` set).
     Auto,
     /// Behave as Hyprland + Wayland.
     HyprlandWayland,
-    /// Behave as an unaffected platform (X11, Sway, niri, GNOME, KDE,
-    /// macOS, Windows): the sink policy never engages.
+    /// Behave as sway + Wayland.
+    SwayWayland,
+    /// Behave as an unaffected platform (X11, niri, GNOME, KDE, macOS,
+    /// Windows): the sink policy never engages.
     Unaffected,
 }
 
@@ -1931,13 +1935,21 @@ pub struct HotkeySinkManager<R: Runtime = tauri::Wry> {
 }
 
 impl<R: Runtime> HotkeySinkManager<R> {
-    /// Production constructor: real hyprctl, the unchecked backend
+    /// Production constructor: real compositor control (Hyprland hyprctl or
+    /// sway i3-IPC by the detected session), the unchecked backend
     /// primitives, and Tauri event emission. Starts the event monitor on a
-    /// detected Hyprland + Wayland session. Wry-only: the unchecked backend
-    /// primitives dispatch into the Wry-bound backends.
+    /// detected Hyprland/sway + Wayland session. Wry-only: the unchecked
+    /// backend primitives dispatch into the Wry-bound backends.
     pub fn new(app: AppHandle<tauri::Wry>) -> Arc<HotkeySinkManager<tauri::Wry>> {
-        let control: Arc<dyn HyprlandControl> = Arc::new(HyprctlControl::default());
-        let driver: Arc<dyn CompositorSinkDriver> = Arc::new(HyprlandDriver::new(control));
+        let driver: Arc<dyn CompositorSinkDriver> = if wayland_session()
+            && detect_compositor() == "sway"
+            && std::env::var_os("SWAYSOCK").is_some()
+        {
+            Arc::new(SwayDriver::new(Arc::new(SwayctlControl::default())))
+        } else {
+            let control: Arc<dyn HyprlandControl> = Arc::new(HyprctlControl::default());
+            Arc::new(HyprlandDriver::new(control))
+        };
         let registrar: Arc<dyn ShortcutRegistrar<tauri::Wry>> = Arc::new(BackendRegistrar);
         let emitter: Arc<dyn SafetyEmitter<tauri::Wry>> = Arc::new(AppEmitter);
         HotkeySinkManager::<tauri::Wry>::spawn(
@@ -1978,6 +1990,28 @@ impl<R: Runtime> HotkeySinkManager<R> {
             registrar,
             emitter,
             platform,
+            backoff,
+            start_monitor,
+        )
+    }
+
+    /// Test constructor with an injected sway driver (the sway end-to-end
+    /// tests drive the manager's state machine over the sway control fake).
+    #[cfg(test)]
+    pub(crate) fn with_sway_driver(
+        app: AppHandle<R>,
+        driver: Arc<dyn CompositorSinkDriver>,
+        registrar: Arc<dyn ShortcutRegistrar<R>>,
+        emitter: Arc<dyn SafetyEmitter<R>>,
+        backoff: Vec<Duration>,
+        start_monitor: bool,
+    ) -> Arc<Self> {
+        Self::spawn(
+            app,
+            driver,
+            registrar,
+            emitter,
+            PlatformProbe::SwayWayland,
             backoff,
             start_monitor,
         )
@@ -2025,9 +2059,21 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// Wayland session; every other platform keeps its existing behavior.
     pub fn applies(&self) -> bool {
         match self.platform {
-            PlatformProbe::HyprlandWayland => true,
+            PlatformProbe::HyprlandWayland | PlatformProbe::SwayWayland => true,
             PlatformProbe::Unaffected => false,
-            PlatformProbe::Auto => wayland_session() && detect_compositor() == "hyprland",
+            PlatformProbe::Auto => {
+                let compositor = detect_compositor();
+                // Mirror the driver selection in [`HotkeySinkManager::new`]:
+                // sway needs BOTH the compositor detection and a usable
+                // `$SWAYSOCK`; a sway session without the socket has no
+                // control plane and stays unmanaged (the gate blocks with
+                // the config-line hint instead — fail closed either way).
+                if wayland_session() && compositor == "sway" {
+                    std::env::var_os("SWAYSOCK").is_some()
+                } else {
+                    wayland_session() && compositor == "hyprland"
+                }
+            }
         }
     }
 
@@ -2037,13 +2083,14 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// keep operating on it directly; only the driver-agnostic seams
     /// (`remove`, `health_check`, `next_event`) route through
     /// [`CompositorSinkDriver`].
-    fn hypr_control(&self) -> Arc<dyn HyprlandControl> {
-        // The manager is only ever constructed with a HyprlandDriver today
-        // (sway gets its own contained driver with no manager-state reuse).
-        // Reaching through the driver keeps a single source of control.
-        self.driver
-            .hyprland_control()
-            .expect("manager driver is a HyprlandDriver")
+    /// The Hyprland control seam behind this manager's driver, when the
+    /// driver is Hyprland-backed. Manager flows that are inherently
+    /// Hyprland-shaped (the version probe, classification-driven ensure/
+    /// verify, diagnostic apply/remove) keep operating on it; a sway driver
+    /// returns `None` and every Hyprland-shaped flow must route through the
+    /// driver contract instead.
+    fn hypr_control(&self) -> Option<Arc<dyn HyprlandControl>> {
+        self.driver.hyprland_control()
     }
 
     /// True while at least one sink-backed binding is tracked (gates the
@@ -2089,11 +2136,36 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// caches after the first definitive answer) and falls back to Keysym
     /// (a logged degradation, not a banner — binding stays registered as
     /// today, with the known layout caveat).
+    /// Detected compositor behind this manager's driver (`"hyprland"` or
+    /// `"sway"`).
+    fn driver_compositor(&self) -> &'static str {
+        self.driver.compositor()
+    }
+
+    /// True when the driver is Hyprland-backed and the manager's
+    /// Hyprland-shaped flows (version probe, binds query, classification)
+    /// may run. A sway driver must never touch `hyprctl`/the Hyprland
+    /// event socket.
+    fn is_hyprland(&self) -> bool {
+        self.hypr_control().is_some()
+    }
+
     fn ensure_spec(&self, raw: &str) -> Result<Option<SinkSpec>, SinkError> {
         if !self.applies() {
             return Ok(None);
         }
-        let mode = match self.hypr_control().version() {
+        // sway: the code form is layout-independent and sway's bindcode has
+        // no version window; the spec's mode drives the driver's primary
+        // form (Code) and its bounded keysym fallback.
+        if self.driver_compositor() == "sway" {
+            return sink_spec_with_mode(raw, SinkBindMode::Code);
+        }
+        let mode = match self
+            .hypr_control()
+            .as_ref()
+            .expect("hyprland driver")
+            .version()
+        {
             Ok(version) => {
                 let mode = sink_bind_mode(version);
                 debug!(
@@ -2158,7 +2230,63 @@ impl<R: Runtime> HotkeySinkManager<R> {
             });
         }
 
-        match self.hypr_control().list_binds() {
+        // sway has no bind query: the driver IS the classifier (single
+        // command apply; ownership always owned). Hyprland classifies the
+        // fresh binds query first (adopt-external / apply-owned / conflict).
+        if !self.is_hyprland() {
+            return self
+                .driver
+                .ensure(spec)
+                .map(|kind| {
+                    let created = kind == EnsureReceiptKind::AppliedOwned;
+                    let generation = state.monitor_generation;
+                    state.desired.insert(
+                        spec.key.clone(),
+                        DesiredSink {
+                            spec: spec.clone(),
+                            ownership: if created {
+                                SinkOwnership::Owned { generation }
+                            } else {
+                                SinkOwnership::External
+                            },
+                            references: vec![binding_id.to_string()],
+                        },
+                    );
+                    if record_binding {
+                        state
+                            .bindings_by_id
+                            .insert(binding_id.to_string(), spec.key.clone());
+                        state
+                            .raw_by_id
+                            .insert(binding_id.to_string(), raw.to_string());
+                        state.blocked.remove(binding_id);
+                    }
+                    recompute_initialized(state);
+                    EnsureReceipt {
+                        binding_id: binding_id.to_string(),
+                        sink_key: Some(spec.key.clone()),
+                        created,
+                        adopted: !created,
+                    }
+                })
+                .map_err(|e| {
+                    // Track the blocked binding so the shortcut stays
+                    // disabled (same bookkeeping as the Hyprland conflict).
+                    if record_binding {
+                        state
+                            .bindings_by_id
+                            .insert(binding_id.to_string(), spec.key.clone());
+                        state
+                            .raw_by_id
+                            .insert(binding_id.to_string(), raw.to_string());
+                        state.blocked.insert(binding_id.to_string());
+                    }
+                    recompute_initialized(state);
+                    SinkError::Safety(e)
+                });
+        }
+
+        match self.hypr_control().expect("hyprland branch").list_binds() {
             Err(ControlError::Unavailable(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
                 HotkeySafetyCode::HyprctlUnavailable,
                 binding_id,
@@ -2213,7 +2341,12 @@ impl<R: Runtime> HotkeySinkManager<R> {
                     })
                 }
                 BindClassification::Missing => {
-                    if let Err(e) = self.hypr_control().bind(&spec) {
+                    if let Err(e) = self
+                        .hypr_control()
+                        .as_ref()
+                        .expect("hyprland branch")
+                        .bind(&spec)
+                    {
                         return Err(SinkError::Safety(HotkeySafetyError::new(
                             HotkeySafetyCode::ApplyFailed,
                             binding_id,
@@ -2242,7 +2375,12 @@ impl<R: Runtime> HotkeySinkManager<R> {
                             );
                             let keysym_spec = sink_spec_with_mode(raw, SinkBindMode::Keysym)?
                                 .expect("printable key has a keysym spec");
-                            if let Err(apply_err) = self.hypr_control().bind(&keysym_spec) {
+                            if let Err(apply_err) = self
+                                .hypr_control()
+                                .as_ref()
+                                .expect("hyprland branch")
+                                .bind(&keysym_spec)
+                            {
                                 return Err(SinkError::Safety(HotkeySafetyError::new(
                                     HotkeySafetyCode::ApplyFailed,
                                     binding_id,
@@ -2348,7 +2486,12 @@ impl<R: Runtime> HotkeySinkManager<R> {
             if attempt > 0 {
                 std::thread::sleep(VERIFY_DELAY);
             }
-            match self.hypr_control().list_binds() {
+            match self
+                .hypr_control()
+                .as_ref()
+                .expect("hyprland branch")
+                .list_binds()
+            {
                 Ok(binds) => match classify_binds(&binds, &spec.key) {
                     BindClassification::Exact => {
                         if spec.mode == SinkBindMode::Code && !code_bind_observed(&binds, spec) {
@@ -2445,19 +2588,35 @@ impl<R: Runtime> HotkeySinkManager<R> {
             return;
         }
         if owned {
-            // Fresh exact + no-conflict verification immediately before
-            // the key-wide unbind (unbind arg matches the observed wire
-            // form; see [`unbind_arg_for`]).
-            let removed = match self.hypr_control().list_binds() {
-                Ok(binds) if classify_binds(&binds, key) == BindClassification::Exact => {
-                    let arg = unbind_arg_for(&spec, &binds);
-                    let spec_for_unbind = SinkSpec {
-                        unbind_arg: arg,
-                        ..spec
-                    };
-                    matches!(self.hypr_control().unbind(&spec_for_unbind), Ok(()))
+            // sway: removal always runs (the key IS the sink — no
+            // provenance query exists). Hyprland: fresh exact + no-conflict
+            // verification immediately before the key-wide unbind (unbind
+            // arg matches the observed wire form; see [`unbind_arg_for`]).
+            let removed = if self.is_hyprland() {
+                match self
+                    .hypr_control()
+                    .as_ref()
+                    .expect("hyprland branch")
+                    .list_binds()
+                {
+                    Ok(binds) if classify_binds(&binds, key) == BindClassification::Exact => {
+                        let arg = unbind_arg_for(&spec, &binds);
+                        let spec_for_unbind = SinkSpec {
+                            unbind_arg: arg,
+                            ..spec
+                        };
+                        matches!(
+                            self.hypr_control()
+                                .as_ref()
+                                .expect("hyprland branch")
+                                .unbind(&spec_for_unbind),
+                            Ok(())
+                        )
+                    }
+                    _ => false,
                 }
-                _ => false,
+            } else {
+                self.driver.remove(&spec).is_ok()
             };
             if removed {
                 state.desired.remove(key);
@@ -2573,7 +2732,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                         "this hotkey does not type a printable key, so there is no key sink to apply"
                             .to_string()
                     } else {
-                        "key sinks are only managed on Hyprland under Wayland".to_string()
+                        "key sinks are only managed on Hyprland and sway under Wayland".to_string()
                     },
                 })
             }
@@ -2602,7 +2761,45 @@ impl<R: Runtime> HotkeySinkManager<R> {
             });
         }
 
-        match self.hypr_control().list_binds() {
+        if !self.is_hyprland() {
+            return self
+                .driver
+                .ensure(&spec)
+                .map(|kind| {
+                    let created = kind == EnsureReceiptKind::AppliedOwned;
+                    let generation = state.monitor_generation;
+                    state.desired.insert(
+                        spec.key.clone(),
+                        DesiredSink {
+                            spec: spec.clone(),
+                            ownership: if created {
+                                SinkOwnership::Owned { generation }
+                            } else {
+                                SinkOwnership::External
+                            },
+                            references: vec!["diagnostic".to_string()],
+                        },
+                    );
+                    info!(
+                        "diagnostic sway sink {} ({}) applied (ownership tracked)",
+                        raw, spec.display
+                    );
+                    EnsureReceipt {
+                        binding_id: "diagnostic".to_string(),
+                        sink_key: Some(spec.key.clone()),
+                        created,
+                        adopted: !created,
+                    }
+                })
+                .map_err(SinkError::Safety);
+        }
+
+        match self
+            .hypr_control()
+            .as_ref()
+            .expect("hyprland branch")
+            .list_binds()
+        {
             Err(ControlError::Unavailable(msg)) => Err(SinkError::Safety(HotkeySafetyError::new(
                 HotkeySafetyCode::HyprctlUnavailable,
                 "diagnostic",
@@ -2647,7 +2844,12 @@ impl<R: Runtime> HotkeySinkManager<R> {
                     })
                 }
                 BindClassification::Missing => {
-                    if let Err(e) = self.hypr_control().bind(&spec) {
+                    if let Err(e) = self
+                        .hypr_control()
+                        .as_ref()
+                        .expect("hyprland branch")
+                        .bind(&spec)
+                    {
                         return Err(SinkError::Safety(HotkeySafetyError::new(
                             HotkeySafetyCode::ApplyFailed,
                             "diagnostic",
@@ -2765,19 +2967,38 @@ impl<R: Runtime> HotkeySinkManager<R> {
                         active_refs.join(", ")
                     )));
                 }
-                // Fresh exact + no-conflict verification immediately before
-                // the key-wide unbind (unbind arg matches the observed wire
-                // form; see [`unbind_arg_for`]).
-                let removed = match self.hypr_control().list_binds() {
-                    Ok(binds) if classify_binds(&binds, &spec.key) == BindClassification::Exact => {
-                        let arg = unbind_arg_for(&spec, &binds);
-                        let spec_for_unbind = SinkSpec {
-                            unbind_arg: arg,
-                            ..spec.clone()
-                        };
-                        matches!(self.hypr_control().unbind(&spec_for_unbind), Ok(()))
+                // sway: removal always runs (no provenance query exists;
+                // the key IS the sink). The applied form is recorded in the
+                // spec. Hyprland: fresh exact + no-conflict verification
+                // immediately before the key-wide unbind (unbind arg
+                // matches the observed wire form; see [`unbind_arg_for`]).
+                let removed = if self.is_hyprland() {
+                    match self
+                        .hypr_control()
+                        .as_ref()
+                        .expect("hyprland branch")
+                        .list_binds()
+                    {
+                        Ok(binds)
+                            if classify_binds(&binds, &spec.key) == BindClassification::Exact =>
+                        {
+                            let arg = unbind_arg_for(&spec, &binds);
+                            let spec_for_unbind = SinkSpec {
+                                unbind_arg: arg,
+                                ..spec.clone()
+                            };
+                            matches!(
+                                self.hypr_control()
+                                    .as_ref()
+                                    .expect("hyprland branch")
+                                    .unbind(&spec_for_unbind),
+                                Ok(())
+                            )
+                        }
+                        _ => false,
                     }
-                    _ => false,
+                } else {
+                    self.driver.remove(&spec).is_ok()
                 };
                 if removed {
                     state.desired.remove(&spec.key);
@@ -3113,10 +3334,18 @@ impl<R: Runtime> HotkeySinkManager<R> {
             reason,
             ReconcileReason::ConfigReloaded | ReconcileReason::Reconnect
         );
-        let binds = match pre
-            .map(Ok)
-            .unwrap_or_else(|| self.hypr_control().list_binds())
-        {
+        // sway: the driver re-ensures (idempotent re-apply is the only
+        // verification). Hyprland: one fresh binds query drives the whole
+        // pass.
+        if !self.is_hyprland() {
+            return self.reconcile_sway_locked(state, reason, full);
+        }
+        let binds = match pre.map(Ok).unwrap_or_else(|| {
+            self.hypr_control()
+                .as_ref()
+                .expect("hyprland branch")
+                .list_binds()
+        }) {
             Ok(binds) => binds,
             Err(e) => {
                 // Fail closed: the sinks cannot be verified, so no listener
@@ -3289,6 +3518,142 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// Step 2–3 per binding: classify the fresh query, adopt an exact sink
     /// (external after a reload/reconnect), or apply+verify a missing one
     /// (owned). A same-key conflict blocks the binding.
+    /// sway reconciliation: the driver re-ensures every desired sink
+    /// (re-apply is the only verification there); listeners unregister
+    /// first (fail closed), re-register only what re-ensured, and the
+    /// payload mirrors the Hyprland pass (Healthy / Blocked).
+    fn reconcile_sway_locked(
+        &self,
+        state: &mut SinkState,
+        reason: ReconcileReason,
+        full: bool,
+    ) -> Option<HotkeySafetyChanged> {
+        // Both are used by the fail-closed/unregister flow below; reason
+        // distinguishes logging only, `full` invalidates ownership (runtime
+        // binds vanish on reload — re-proven by the re-apply).
+        let _ = (reason, full);
+        let target_ids: Vec<String> = state.bindings_by_id.keys().cloned().collect();
+        if target_ids.is_empty() {
+            return None;
+        }
+        // Step 1: unregister the affected listeners (fail closed).
+        let _ = Self::unregister_active(state, self, target_ids.clone());
+
+        // Steps 2–3: re-ensure each desired sink through the driver. On a
+        // full reason (reload/reconnect) ownership is invalidated first:
+        // runtime binds vanish on reload, so surviving state is re-proven
+        // by the re-apply below.
+        let specs: Vec<SinkSpec> = state.desired.values().map(|d| d.spec.clone()).collect();
+        let receipts = self.driver.reconcile(&specs);
+        let mut verified: Vec<String> = Vec::new();
+        let mut blocked_errors: Vec<HotkeySafetyError> = Vec::new();
+        for (id, result) in target_ids.iter().zip(receipts.into_iter()) {
+            let Some(key) = state.bindings_by_id.get(id).cloned() else {
+                continue;
+            };
+            match result {
+                Ok(kind) => {
+                    let created = kind == EnsureReceiptKind::AppliedOwned;
+                    let desired = state.desired.entry(key.clone()).or_insert_with(|| {
+                        let spec = specs
+                            .iter()
+                            .find(|spec| &spec.key == &key)
+                            .cloned()
+                            .unwrap_or_else(|| SinkSpec {
+                                key: key.clone(),
+                                display: id.clone(),
+                                runtime_bind: String::new(),
+                                unbind_arg: String::new(),
+                                mode: SinkBindMode::Code,
+                            });
+                        DesiredSink {
+                            spec,
+                            ownership: SinkOwnership::External,
+                            references: Vec::new(),
+                        }
+                    });
+                    if created {
+                        desired.ownership = SinkOwnership::Owned {
+                            generation: state.monitor_generation,
+                        };
+                    } else if full {
+                        desired.ownership = SinkOwnership::External;
+                    }
+                    if !desired.references.iter().any(|r| r == id) {
+                        desired.references.push(id.to_string());
+                    }
+                    verified.push(id.clone());
+                }
+                Err(e) => {
+                    state.blocked.insert(id.clone());
+                    blocked_errors.push(e);
+                }
+            }
+        }
+
+        // Step 4: re-register only verified bindings.
+        if !state.suspended {
+            for id in &verified {
+                if state.active.contains(id) {
+                    continue;
+                }
+                let raw = state.raw_by_id.get(id).cloned().unwrap_or_default();
+                let binding = build_binding(&self.app, id, &raw);
+                match self.registrar.register(&self.app, &binding) {
+                    Ok(()) => {
+                        state.active.insert(id.clone());
+                        state.blocked.remove(id);
+                    }
+                    Err(msg) => {
+                        state.blocked.insert(id.clone());
+                        blocked_errors.push(HotkeySafetyError::new(
+                            HotkeySafetyCode::RegistrationFailed,
+                            id,
+                            &raw,
+                            format!("Listener re-registration after reconciliation failed: {msg}"),
+                            true,
+                        ));
+                    }
+                }
+            }
+            state.blocked.retain(|id| !verified.iter().any(|v| v == id));
+        }
+
+        state.monitor_generation = state.monitor_generation.wrapping_add(1);
+        recompute_initialized(state);
+        if state.suspended {
+            return None;
+        }
+        let all_active = state
+            .bindings_by_id
+            .keys()
+            .all(|id| state.active.contains(id));
+        let _ = full;
+        if all_active && state.blocked.is_empty() && blocked_errors.is_empty() {
+            Some(HotkeySafetyChanged {
+                status: HotkeySafetyStatus::Healthy,
+                affected_binding_ids: verified,
+                error: None,
+            })
+        } else {
+            let affected: Vec<String> = state
+                .bindings_by_id
+                .keys()
+                .filter(|id| !state.active.contains(*id))
+                .cloned()
+                .collect();
+            Some(HotkeySafetyChanged {
+                status: HotkeySafetyStatus::Blocked,
+                affected_binding_ids: if affected.is_empty() {
+                    target_ids
+                } else {
+                    affected
+                },
+                error: blocked_errors.into_iter().next(),
+            })
+        }
+    }
+
     fn reclassify_locked(
         &self,
         state: &mut SinkState,
@@ -3323,7 +3688,12 @@ impl<R: Runtime> HotkeySinkManager<R> {
                 Ok(())
             }
             BindClassification::Missing => {
-                if let Err(e) = self.hypr_control().bind(&spec) {
+                if let Err(e) = self
+                    .hypr_control()
+                    .as_ref()
+                    .expect("hyprland branch")
+                    .bind(&spec)
+                {
                     return Err(HotkeySafetyError::new(
                         HotkeySafetyCode::ApplyFailed,
                         id,
@@ -3393,8 +3763,24 @@ impl<R: Runtime> HotkeySinkManager<R> {
             let mut state = self.inner.lock().unwrap();
             if state.suspended || !Self::has_desired_sinks(&state) {
                 None
+            } else if !self.is_hyprland() {
+                // sway: the driver re-applies every owned spec; failed keys
+                // get the targeted reconcile (which re-ensures them again
+                // and blocks the ones that keep failing).
+                let specs: Vec<SinkSpec> = state.desired.values().map(|d| d.spec.clone()).collect();
+                let failed = self.driver.health_check(&specs);
+                if failed.is_empty() {
+                    None
+                } else {
+                    self.reconcile_sway_locked(&mut state, ReconcileReason::HealthMismatch, false)
+                }
             } else {
-                match self.hypr_control().list_binds() {
+                match self
+                    .hypr_control()
+                    .as_ref()
+                    .expect("hyprland branch")
+                    .list_binds()
+                {
                     Ok(binds) => {
                         let mismatched = state
                             .desired
@@ -3496,49 +3882,87 @@ impl<R: Runtime> HotkeySinkManager<R> {
             .map(|(key, _)| key.clone())
             .collect();
         if !owned.is_empty() {
-            match self.hypr_control().list_binds() {
-                Ok(binds) => {
-                    for key in &owned {
-                        let Some(spec) = state.desired.get(key).map(|d| d.spec.clone()) else {
-                            continue;
-                        };
-                        if classify_binds(&binds, key) != BindClassification::Exact {
-                            // Changed/non-exact state is never unbound.
+            if !self.is_hyprland() {
+                // sway: removal always runs for owned sinks (the key IS the
+                // sink); a failed removal leaves the bind in place and logs.
+                for key in &owned {
+                    let Some(spec) = state.desired.get(key).map(|d| d.spec.clone()) else {
+                        continue;
+                    };
+                    match self.driver.remove(&spec) {
+                        Ok(()) => {
+                            info!("hotkey sink shutdown: removed owned sink {}", spec.display);
+                            state.desired.remove(key);
+                        }
+                        Err(msg) => {
+                            warn!(
+                                "hotkey sink shutdown: could not unbind {}: {}; left in place",
+                                spec.display, msg
+                            );
                             if let Some(d) = state.desired.get_mut(key) {
                                 d.ownership = SinkOwnership::External;
-                            }
-                            continue;
-                        }
-                        let arg = unbind_arg_for(&spec, &binds);
-                        let spec_for_unbind = SinkSpec {
-                            unbind_arg: arg,
-                            ..spec.clone()
-                        };
-                        match self.hypr_control().unbind(&spec_for_unbind) {
-                            Ok(()) => {
-                                info!("hotkey sink shutdown: removed owned sink {}", spec.display);
-                                state.desired.remove(key);
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "hotkey sink shutdown: could not unbind {}: {}; left in place",
-                                    spec.display,
-                                    e.message()
-                                );
-                                if let Some(d) = state.desired.get_mut(key) {
-                                    d.ownership = SinkOwnership::External;
-                                }
                             }
                         }
                     }
                 }
-                Err(e) => {
-                    warn!(
+            } else {
+                match self
+                    .hypr_control()
+                    .as_ref()
+                    .expect("hyprland branch")
+                    .list_binds()
+                {
+                    Ok(binds) => {
+                        for key in &owned {
+                            let Some(spec) = state.desired.get(key).map(|d| d.spec.clone()) else {
+                                continue;
+                            };
+                            if classify_binds(&binds, key) != BindClassification::Exact {
+                                // Changed/non-exact state is never unbound.
+                                if let Some(d) = state.desired.get_mut(key) {
+                                    d.ownership = SinkOwnership::External;
+                                }
+                                continue;
+                            }
+                            let arg = unbind_arg_for(&spec, &binds);
+                            let spec_for_unbind = SinkSpec {
+                                unbind_arg: arg,
+                                ..spec.clone()
+                            };
+                            match self
+                                .hypr_control()
+                                .as_ref()
+                                .expect("hyprland branch")
+                                .unbind(&spec_for_unbind)
+                            {
+                                Ok(()) => {
+                                    info!(
+                                        "hotkey sink shutdown: removed owned sink {}",
+                                        spec.display
+                                    );
+                                    state.desired.remove(key);
+                                }
+                                Err(e) => {
+                                    warn!(
+                                    "hotkey sink shutdown: could not unbind {}: {}; left in place",
+                                    spec.display,
+                                    e.message()
+                                );
+                                    if let Some(d) = state.desired.get_mut(key) {
+                                        d.ownership = SinkOwnership::External;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
                         "hotkey sink shutdown: final bind query failed ({}); owned sinks left in place",
                         e.message()
                     );
-                    for d in state.desired.values_mut() {
-                        d.ownership = SinkOwnership::External;
+                        for d in state.desired.values_mut() {
+                            d.ownership = SinkOwnership::External;
+                        }
                     }
                 }
             }
@@ -3707,9 +4131,11 @@ fn apply(app: &AppHandle) -> Result<HotkeySinkInfo, String> {
     {
         use tauri::Manager as _;
 
-        if session_type() != "wayland" || detect_compositor() != "hyprland" {
+        if session_type() != "wayland"
+            || !matches!(detect_compositor().as_str(), "hyprland" | "sway")
+        {
             return Err(
-                "Key sinks can only be applied on Hyprland under Wayland. On other \
+                "Key sinks can only be applied on Hyprland or sway under Wayland. On other \
                  compositors, copy the config line into the compositor configuration instead."
                     .to_string(),
             );
@@ -3742,8 +4168,12 @@ fn remove(app: &AppHandle) -> Result<HotkeySinkInfo, String> {
     {
         use tauri::Manager as _;
 
-        if session_type() != "wayland" || detect_compositor() != "hyprland" {
-            return Err("Key sinks can only be removed on Hyprland under Wayland.".to_string());
+        if session_type() != "wayland"
+            || !matches!(detect_compositor().as_str(), "hyprland" | "sway")
+        {
+            return Err(
+                "Key sinks can only be removed on Hyprland or sway under Wayland.".to_string(),
+            );
         }
         let binding = crate::settings::get_stored_binding(app, "transcribe").current_binding;
         let manager = app.try_state::<Arc<HotkeySinkManager>>().ok_or_else(|| {
@@ -3808,9 +4238,59 @@ fn build_linux_sink_info(app: &AppHandle) -> HotkeySinkInfo {
             } else {
                 match info.compositor.as_str() {
                     "hyprland" => fill_hyprland_sink_info(&mut info, app, &binding),
-                    // Per-compositor config-line generators (Batch A §4.4);
-                    // sway stays banner-only until Batch B flips it to the
-                    // managed IPC sink.
+                    // sway (Batch B): managed IPC sink when $SWAYSOCK is
+                    // usable — show the runtime bind and be honest that
+                    // verification is success-reply + idempotent re-apply
+                    // (no bind query exists). Without the socket the gate
+                    // blocks with the config-line hint (same as before).
+                    "sway" if std::env::var_os("SWAYSOCK").is_some() => {
+                        let spec = match sink_spec_with_mode(&binding, SinkBindMode::Code) {
+                            Ok(Some(spec)) => spec,
+                            Ok(None) => {
+                                info.sink_kind = "sway".to_string();
+                                info.status_note =
+                                    "This hotkey does not type printable text into the focused \
+                                     app, so Voxix does not manage a key sink for it."
+                                        .to_string();
+                                return info;
+                            }
+                            Err(e) => {
+                                info.sink_kind = "sway".to_string();
+                                info.status_note = e.message();
+                                return info;
+                            }
+                        };
+                        info.sink_kind = "sway-ipc".to_string();
+                        info.config_line = Some(match spec.mode {
+                            SinkBindMode::Code => format!(
+                                "bindcode --no-warn Mod4+{} exec /bin/true (layout-independent)",
+                                spec.key.keycode
+                            ),
+                            SinkBindMode::Keysym => sway_line(
+                                &ParsedBinding::parse(&binding).expect("printable parsed"),
+                            )
+                            .expect("keysym sway line"),
+                        });
+                        info.runtime_bind = Some(
+                            sway_bind_arg(
+                                &spec,
+                                match spec.mode {
+                                    SinkBindMode::Code => SwayBindForm::Code,
+                                    SinkBindMode::Keysym => SwayBindForm::Keysym,
+                                },
+                            )
+                            .unwrap_or_else(|| spec.runtime_bind.clone()),
+                        );
+                        info.can_apply = true;
+                        info.active_known = false;
+                        info.status_note = "Voxix applies this bind over sway's IPC and \
+                            re-applies it as the health check (sway exposes no bind query, \
+                            so verification is the command's success reply). Runtime binds \
+                            vanish on `swaymsg reload`; the reload event re-applies them."
+                            .to_string();
+                    }
+                    // niri/river/labwc/wayfire (and sway without a usable
+                    // socket): config-line generators (Batch A §4.4).
                     "sway" | "niri" | "river" | "labwc" | "wayfire" => {
                         let compositor = info.compositor.clone();
                         let line = ParsedBinding::parse(&binding).as_ref().and_then(|parsed| {
@@ -3823,14 +4303,21 @@ fn build_linux_sink_info(app: &AppHandle) -> HotkeySinkInfo {
                                 _ => None,
                             }
                         });
-                        info.sink_kind = compositor;
+                        info.sink_kind = compositor.clone();
                         info.config_line = line;
                         info.active_known = false;
                         info.can_apply = false;
-                        info.status_note = "Voxix cannot manage runtime binds on this \
+                        info.status_note = if compositor == "sway" {
+                            "Voxix cannot reach sway's IPC (SWAYSOCK is not set), so the \
+                             hotkey would reach the focused app; add the bind to the sway \
+                             configuration to consume it."
+                                .to_string()
+                        } else {
+                            "Voxix cannot manage runtime binds on this \
                             compositor; add the bind to its configuration to consume the \
                             hotkey."
-                            .to_string();
+                                .to_string()
+                        };
                     }
                     _ => {
                         info.sink_kind = "wayland-other".to_string();

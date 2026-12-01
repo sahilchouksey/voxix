@@ -79,6 +79,12 @@ pub enum HotkeySafetyCode {
     ReloadRecoveryFailed,
     /// Listener registration failed after its sink was verified.
     RegistrationFailed,
+    /// Printable-key binding on a Wayland compositor with no consumption
+    /// path (GNOME/KDE before the portal backend, niri/river/labwc/
+    /// wayfire/COSMIC/gamescope/Cinnamon and unknown compositors). The
+    /// binding is Blocked and the message carries the generated config
+    /// line as the actionable hint.
+    UnsupportedSession,
 }
 
 /// Overall safety status reported on the `hotkey-safety-changed` event.
@@ -498,6 +504,122 @@ fn niri_key(hypr_key: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
+/// XKB keysym name for a parsed binding's key (the `hyprland_key` wire
+/// name), or `None` for mouse binds. Shared by the river/labwc/wayfire
+/// generators (all keysym-named).
+fn config_keysym_name(parsed: &ParsedBinding) -> Option<String> {
+    let (key, mouse) = hyprland_key(&parsed.key)?;
+    if mouse {
+        return None;
+    }
+    Some(key)
+}
+
+/// XKB-canonical capitalization of a Hyprland-style keysym name
+/// (`slash` -> `Slash`, `KP_1` stays, letters upper-cased) — riverctl and
+/// labwc match keysyms case-sensitively (riverctl(1): "Keys are specified
+/// by their XKB keysym name").
+fn xkb_canonical_keysym(hypr_key: &str) -> String {
+    // Single lowercase word names get XKB's capitalized form; already
+    // canonical names (F1, KP_1, Page_Up) pass through.
+    let canonical = match hypr_key {
+        "slash" => "Slash",
+        "minus" => "Minus",
+        "equal" => "Equal",
+        "bracketleft" => "BracketLeft",
+        "bracketright" => "BracketRight",
+        "backslash" => "Backslash",
+        "semicolon" => "Semicolon",
+        "apostrophe" => "Apostrophe",
+        "comma" => "Comma",
+        "period" => "Period",
+        "grave" => "Grave",
+        other => other,
+    };
+    let first_canonical = canonical.chars().next().map(|c| c.is_ascii_lowercase());
+    if first_canonical == Some(true) && !canonical.contains('_') && canonical.len() > 1 {
+        let mut c = canonical.chars();
+        match c.next() {
+            Some(f) => format!("{}{}", f.to_ascii_uppercase(), c.as_str()),
+            None => canonical.to_string(),
+        }
+    } else {
+        canonical.to_string()
+    }
+}
+
+/// Modifiers with river's names (`riverctl map normal Mod4+Shift Slash …`,
+/// riverctl(1) MAPPINGS: Shift/Control/Mod1/Mod3/Mod4/Mod5, `Alt`/`Super`
+/// are aliases). river has no bindcode: the hint is keysym-named and
+/// layout-dependent (the caller's note says so).
+fn river_line(parsed: &ParsedBinding) -> Option<String> {
+    let mut mods: Vec<&str> = Vec::new();
+    for m in &parsed.mods {
+        mods.push(match m.as_str() {
+            "shift" => "Shift",
+            "ctrl" => "Control",
+            "alt" => "Mod1",
+            "super" => "Mod4",
+            _ => return None,
+        });
+    }
+    let key = xkb_canonical_keysym(&config_keysym_name(parsed)?);
+    let combo = if mods.is_empty() {
+        key
+    } else {
+        format!("{}+{}", mods.join("+"), key)
+    };
+    Some(format!("riverctl map normal {combo} spawn /bin/true"))
+}
+
+/// labwc `<keybind key="W-s-slash">` line (labwc-config(5): modifiers
+/// S/C/A-or-Mod1/H-or-Mod3/W-or-Mod4/M-or-Mod5, key is an XKB keyname;
+/// labwc matches keycodes with precedence, so the bind is effectively
+/// layout-independent).
+fn labwc_line(parsed: &ParsedBinding) -> Option<String> {
+    let mut mods: Vec<&str> = Vec::new();
+    for m in &parsed.mods {
+        mods.push(match m.as_str() {
+            "shift" => "s",
+            "ctrl" => "c",
+            "alt" => "a",
+            "super" => "W",
+            _ => return None,
+        });
+    }
+    let key = config_keysym_name(parsed)?;
+    let combo = if mods.is_empty() {
+        key
+    } else {
+        format!("{}-{}", mods.join("-"), key)
+    };
+    Some(format!(
+        r#"<keybind key="{combo}"><action name="Execute" command="/bin/true"/></keybind>"#
+    ))
+}
+
+/// wayfire.ini binding entry (wayfire config: `command = …` +
+/// `binding = super+slash`, keysym-named and layout-dependent).
+fn wayfire_line(parsed: &ParsedBinding) -> Option<String> {
+    let mut mods: Vec<&str> = Vec::new();
+    for m in &parsed.mods {
+        mods.push(match m.as_str() {
+            "shift" => "shift",
+            "ctrl" => "ctrl",
+            "alt" => "alt",
+            "super" => "super",
+            _ => return None,
+        });
+    }
+    let key = config_keysym_name(parsed)?;
+    let mut combo = mods.join("+");
+    if !combo.is_empty() {
+        combo.push('+');
+    }
+    combo.push_str(&key);
+    Some(format!("[binding]\ncommand = /bin/true\nbinding = {combo}"))
+}
+
 /// Wayland session check. Local copy: `crate::utils::is_wayland` is
 /// Linux-cfg-gated and this module compiles on every target.
 fn wayland_session() -> bool {
@@ -521,7 +643,11 @@ fn session_type() -> &'static str {
     "unknown"
 }
 
-fn detect_compositor() -> String {
+/// Detected compositor name (`hyprland`, `sway`, `niri`, `gnome`, `kde`,
+/// `river`, `labwc`, `wayfire`, `cosmic`, `gamescope`, `cinnamon`,
+/// `other`, or `unknown`). Shared by the manager's platform probe, the
+/// diagnostics, and the fail-closed gate — one detection, one answer.
+pub(crate) fn detect_compositor() -> String {
     let current = format!(
         "{} {}",
         std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
@@ -540,6 +666,31 @@ fn detect_compositor() -> String {
     }
     if std::env::var("NIRI_SOCKET").is_ok() || current.contains("niri") {
         return "niri".to_string();
+    }
+    // river-classic exports no dedicated env var; the desktop name is the
+    // only signal (riverctl talks over the generic Wayland socket).
+    if current.contains("river") {
+        return "river".to_string();
+    }
+    // labwc exports LABWC_PID/LABWC_VER in the session environment
+    // (labwc(1): "Each running instance of labwc sets the environment
+    // variable LABWC_PID to its PID").
+    if std::env::var("LABWC_PID").is_ok() || current.contains("labwc") {
+        return "labwc".to_string();
+    }
+    // wayfire exports WAYFIRE_SOCKET (wayfire(1) ENVIRONMENT VARIABLES).
+    if std::env::var("WAYFIRE_SOCKET").is_ok() || current.contains("wayfire") {
+        return "wayfire".to_string();
+    }
+    if current.contains("cosmic") {
+        return "cosmic".to_string();
+    }
+    // gamescope exports GAMESCOPE_WAYLAND_DISPLAY (gamescope src/main.cpp).
+    if std::env::var("GAMESCOPE_WAYLAND_DISPLAY").is_ok() || current.contains("gamescope") {
+        return "gamescope".to_string();
+    }
+    if current.contains("cinnamon") {
+        return "cinnamon".to_string();
     }
     if desktop.contains("GNOME") {
         return "gnome".to_string();
@@ -701,6 +852,92 @@ pub(crate) fn sink_bind_mode(version: HyprlandVersion) -> SinkBindMode {
     // (0,56,0)..=(0,56,∞): regression window. Everything ≥ (0,57,0):
     // unverified shape (see the doc comment above).
     SinkBindMode::Keysym
+}
+
+/// What Voxix can promise for a printable-key binding in this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkSupport {
+    /// Hyprland sink manager owns consumption.
+    HyprlandSink,
+    /// sway IPC sink (Batch B; behaves as Blocked-with-hint until B lands).
+    SwaySink,
+    /// GlobalShortcuts portal available-or-plausible (Batch C; behaves as
+    /// Blocked-pending until C lands).
+    Portal,
+    /// No consumption path. The binding must be Blocked with the generated
+    /// config line as the actionable hint.
+    BlockedNoSink,
+}
+
+/// Pure classification: session + compositor (+ the future portal probe
+/// result). X11 sessions and unknown sessions are never gated here (native
+/// X11 grabs consume; unknown-session already yields the honest
+/// `status_note`). Non-Wayland sessions are pass-through by construction.
+pub(crate) fn classify_sink_support(session: &str, compositor: &str, wayland: bool) -> SinkSupport {
+    let _ = session; // the session type is carried by `wayland` today
+    if !wayland {
+        // X11 / unknown-session: native grabs (or the honest unknown note)
+        // — existing behavior, untouched.
+        return SinkSupport::HyprlandSink;
+    }
+    match compositor {
+        "hyprland" => SinkSupport::HyprlandSink,
+        "sway" => SinkSupport::SwaySink,
+        "gnome" | "kde" => SinkSupport::Portal,
+        // niri, river, labwc, wayfire, cosmic, gamescope, cinnamon,
+        // other, unknown, …: no sink path exists today.
+        _ => SinkSupport::BlockedNoSink,
+    }
+}
+
+/// The compositor-specific config line for a Blocked binding (the gate's
+/// `hint`), or `None` when no generator applies. `sway` uses the sway line
+/// (Batch B flips it to the managed sink); river/labwc/wayfire use their
+/// own; hyprland never gets a hint (the sink manager handles it).
+pub(crate) fn blocked_hint_line(compositor: &str, raw: &str) -> Option<String> {
+    let parsed = ParsedBinding::parse(raw)?;
+    match compositor {
+        "sway" => sway_line(&parsed),
+        "niri" => niri_line(&parsed),
+        "river" => river_line(&parsed),
+        "labwc" => labwc_line(&parsed),
+        "wayfire" => wayfire_line(&parsed),
+        _ => None,
+    }
+}
+
+/// The release-visible Blocked message for a printable binding on a
+/// compositor with no consumption path (the plan's §4.3 message texts).
+pub(crate) fn blocked_no_sink_message(compositor: &str, raw: &str) -> String {
+    let hint = blocked_hint_line(compositor, raw);
+    let generic = |compositor_note: &str| {
+        format!(
+            "Voxix can't consume '{raw}' on this Wayland compositor{}. The key would reach \
+             the focused app. Either pick a modifier-only shortcut, or add this bind to \
+             the compositor config to consume it{}",
+            compositor_note,
+            hint.as_ref()
+                .map(|h| format!(": `{h}`"))
+                .unwrap_or_else(|| ".".to_string())
+        )
+    };
+    match compositor {
+        "gnome" => format!(
+            "Voxix can't consume '{raw}' on GNOME Wayland yet — the key would reach the \
+             focused app. Portal registration support is coming; until then pick a \
+             modifier-only shortcut (e.g. `alt`), or add the GNOME custom shortcut manually."
+        ),
+        "kde" => format!(
+            "Voxix can't consume '{raw}' on KDE Wayland yet — the key would reach the \
+             focused app. KGlobalAccel/portal registration support is coming; until then \
+             pick a modifier-only shortcut (e.g. `alt`), or add a KDE custom shortcut \
+             manually (XWayland targets still work through the fallback)."
+        ),
+        "gamescope" => generic(
+            " (Steam owns its Super+X chords, so a consuming bind may not be possible there)",
+        ),
+        _ => generic(""),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -1245,6 +1482,44 @@ const RECONNECT_BACKOFF: &[Duration] = &[
 /// event type `HotkeySafetyChanged`, so manual emissions must use the same
 /// exact string.
 const SAFETY_EVENT: &str = "hotkey-safety-changed";
+
+/// Emit a Blocked `hotkey-safety-changed` for a binding the gate refused
+/// (the manager is absent on these compositors, so there is no manager
+/// emitter; this helper lives beside [`SAFETY_EVENT`] so the wire name has
+/// exactly one owner).
+#[cfg(target_os = "linux")]
+pub(crate) fn emit_gate_blocked<R: Runtime>(
+    app: &AppHandle<R>,
+    binding_id: &str,
+    raw: &str,
+    compositor: &str,
+    message: String,
+    hint: Option<String>,
+) {
+    let error = HotkeySafetyError {
+        code: HotkeySafetyCode::UnsupportedSession,
+        binding_id: binding_id.to_string(),
+        binding: raw.to_string(),
+        compositor: compositor.to_string(),
+        conflicting_action: None,
+        message,
+        retryable: false,
+    };
+    debug!(
+        "hotkey gate: blocking '{raw}' on {compositor} (unsupported session){}",
+        hint.as_ref()
+            .map(|h| format!("; hint: {h}"))
+            .unwrap_or_default()
+    );
+    let _ = app.emit(
+        SAFETY_EVENT,
+        HotkeySafetyChanged {
+            status: HotkeySafetyStatus::Blocked,
+            affected_binding_ids: vec![binding_id.to_string()],
+            error: Some(error),
+        },
+    );
+}
 
 impl Default for HyprctlControl {
     fn default() -> Self {
@@ -3406,13 +3681,16 @@ fn build_linux_sink_info(app: &AppHandle) -> HotkeySinkInfo {
                     // Per-compositor config-line generators (Batch A §4.4);
                     // sway stays banner-only until Batch B flips it to the
                     // managed IPC sink.
-                    "sway" | "niri" => {
+                    "sway" | "niri" | "river" | "labwc" | "wayfire" => {
                         let compositor = info.compositor.clone();
                         let line = ParsedBinding::parse(&binding).as_ref().and_then(|parsed| {
-                            if compositor == "sway" {
-                                sway_line(parsed)
-                            } else {
-                                niri_line(parsed)
+                            match compositor.as_str() {
+                                "sway" => sway_line(parsed),
+                                "niri" => niri_line(parsed),
+                                "river" => river_line(parsed),
+                                "labwc" => labwc_line(parsed),
+                                "wayfire" => wayfire_line(parsed),
+                                _ => None,
                             }
                         });
                         info.sink_kind = compositor;
@@ -3463,7 +3741,12 @@ fn fill_hyprland_sink_info(info: &mut HotkeySinkInfo, app: &AppHandle, binding: 
             return;
         }
     };
-    info.config_line = Some(format!("bind = {}", spec.runtime_bind));
+    info.config_line = Some(match spec.mode {
+        SinkBindMode::Code => {
+            format!("bind = {} (layout-independent)", spec.runtime_bind)
+        }
+        SinkBindMode::Keysym => format!("bind = {}", spec.runtime_bind),
+    });
     info.runtime_bind = Some(spec.runtime_bind.clone());
     info.can_apply = hyprctl_available();
 
@@ -4836,4 +5119,138 @@ mod tests {
     // Batch A: fail-closed gate + config-line generators
     // ==================================================================
 
+    #[test]
+    fn classify_sink_support_table() {
+        use SinkSupport::*;
+        // Wayland matrix (§4.3).
+        assert_eq!(
+            classify_sink_support("wayland", "hyprland", true),
+            HyprlandSink
+        );
+        assert_eq!(classify_sink_support("wayland", "sway", true), SwaySink);
+        assert_eq!(classify_sink_support("wayland", "gnome", true), Portal);
+        assert_eq!(classify_sink_support("wayland", "kde", true), Portal);
+        for compositor in [
+            "niri",
+            "river",
+            "labwc",
+            "wayfire",
+            "cosmic",
+            "gamescope",
+            "cinnamon",
+            "other",
+            "unknown",
+        ] {
+            assert_eq!(
+                classify_sink_support("wayland", compositor, true),
+                BlockedNoSink,
+                "{compositor} must block"
+            );
+        }
+        // X11 / unknown-session pass through untouched (native grabs).
+        assert_eq!(classify_sink_support("x11", "gnome", false), HyprlandSink);
+        assert_eq!(
+            classify_sink_support("unknown", "whatever", false),
+            HyprlandSink
+        );
+    }
+
+    #[test]
+    fn gate_blocks_printable_on_banner_compositors() {
+        // The gate emit helper: a Blocked `hotkey-safety-changed` with the
+        // UnsupportedSession code and the detected compositor name.
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        emit_gate_blocked(
+            &handle,
+            "transcribe",
+            "super+/",
+            "river",
+            "Voxix can't consume 'super+/' on this Wayland compositor.".to_string(),
+            Some("riverctl map normal Mod4 Slash spawn /bin/true".to_string()),
+        );
+        // The mock runtime has no event listeners; the emission must simply
+        // not panic and the error shape must be right (assert via the pure
+        // message helpers below for the exact text).
+
+        // Message fixtures (§4.3 texts).
+        let gnome = blocked_no_sink_message("gnome", "super+/");
+        assert!(gnome.contains("GNOME Wayland"), "{gnome}");
+        assert!(gnome.contains("Portal registration support is coming"));
+        let kde = blocked_no_sink_message("kde", "super+/");
+        assert!(kde.contains("KDE Wayland"));
+        assert!(kde.contains("KGlobalAccel"));
+        assert!(kde.contains("XWayland targets still work"));
+        let river = blocked_no_sink_message("river", "super+/");
+        assert!(river.contains("modifier-only shortcut"));
+        assert!(river.contains("riverctl map normal Mod4+Slash spawn /bin/true"));
+        let gamescope = blocked_no_sink_message("gamescope", "super+1");
+        assert!(gamescope.contains("Steam owns its Super+X chords"));
+
+        // Printable-only: modifier-only bindings never produce messages.
+        assert!(blocked_hint_line("sway", "ctrl+super").is_none());
+    }
+
+    #[test]
+    fn river_labwc_wayfire_lines() {
+        // river: XKB keysym names, riverctl modifier names, layout-dependent.
+        let parsed = ParsedBinding::parse("super+/").expect("parse");
+        assert_eq!(
+            river_line(&parsed).as_deref(),
+            Some("riverctl map normal Mod4+Slash spawn /bin/true")
+        );
+        let chord = ParsedBinding::parse("ctrl+shift+,").expect("parse");
+        assert_eq!(
+            river_line(&chord).as_deref(),
+            Some("riverctl map normal Control+Shift+Comma spawn /bin/true")
+        );
+
+        // labwc: Openbox-style `W-s-slash`, XML action element (raw `/`
+        // token; `hyprland_key` maps punctuation chars, matching the
+        // sway/niri generators' raw-token convention).
+        let parsed = ParsedBinding::parse("super+shift+/").expect("parse");
+        assert_eq!(
+            labwc_line(&parsed).as_deref(),
+            Some(
+                r#"<keybind key="W-s-slash"><action name="Execute" command="/bin/true"/></keybind>"#
+            )
+        );
+
+        // wayfire: ini binding entry.
+        let parsed = ParsedBinding::parse("super+/").expect("parse");
+        assert_eq!(
+            wayfire_line(&parsed).as_deref(),
+            Some("[binding]\ncommand = /bin/true\nbinding = super+slash")
+        );
+
+        // Mouse binds are None in every generator (`ParsedBinding::parse`
+        // itself returns None for modifiers-only strings — they never reach
+        // the generators; the printable classifier excludes them earlier).
+        let mouse = ParsedBinding::parse("super+mouseleft").expect("parse");
+        assert!(river_line(&mouse).is_none());
+        assert!(labwc_line(&mouse).is_none());
+        assert!(wayfire_line(&mouse).is_none());
+
+        // Gate hint routing picks the right generator per compositor.
+        assert_eq!(
+            blocked_hint_line("river", "super+/").as_deref(),
+            Some("riverctl map normal Mod4+Slash spawn /bin/true")
+        );
+        assert_eq!(
+            blocked_hint_line("sway", "super+/").as_deref(),
+            Some("bindsym Mod4+slash exec /bin/true")
+        );
+        assert!(blocked_hint_line("gamescope", "super+/").is_none());
+    }
+
+    #[test]
+    fn detect_compositor_names_new_compositors() {
+        // Pure-name checks for the generators' routing rely on these exact
+        // compositor strings; assert the mapping is intact via the hint.
+        // (Full env-matrix detection is covered by mod.rs env tests; here
+        // we pin the string identity used by classify_sink_support.)
+        assert!(blocked_hint_line("labwc", "super+/").is_some());
+        assert!(blocked_hint_line("wayfire", "super+/").is_some());
+        assert!(blocked_hint_line("niri", "super+/").is_some());
+    }
 }

@@ -21,6 +21,30 @@ async resetBinding(id: string) : Promise<Result<BindingResponse, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async getHotkeySinkInfo() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_hotkey_sink_info") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async applyHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("apply_hotkey_sink") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async removeHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_hotkey_sink") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changePttSetting(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_ptt_setting", { enabled }) };
@@ -398,6 +422,22 @@ async stopVoxixKeysRecording() : Promise<Result<null, string>> {
 async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
 },
+/**
+ * Frontend content-size handshake: the overlay reports the measured
+ * (logical CSS) size of the rendered error card, which becomes the
+ * authoritative overlay surface size — superseding the fallback estimate
+ * from [`fallback_error_height`]. Stale reports (the error was already
+ * replaced or hidden) and out-of-bounds dimensions are rejected so a
+ * delayed measurement cannot resize a fresh compact recording.
+ */
+async reportOverlayContentSize(width: number, height: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("report_overlay_content_size", { width, height }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getAppSettings() : Promise<Result<AppSettings, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_app_settings") };
@@ -755,10 +795,12 @@ async updateRecordingRetentionPeriod(period: string) : Promise<Result<null, stri
 
 export const events = __makeEvents__<{
 historyUpdatePayload: HistoryUpdatePayload,
+hotkeySafetyChanged: HotkeySafetyChanged,
 streamPhaseEvent: StreamPhaseEvent,
 streamTextEvent: StreamTextEvent
 }>({
 historyUpdatePayload: "history-update-payload",
+hotkeySafetyChanged: "hotkey-safety-changed",
 streamPhaseEvent: "stream-phase-event",
 streamTextEvent: "stream-text-event"
 })
@@ -821,6 +863,109 @@ export type EngineType =
 "TranscribeCpp" | "Parakeet" | "Moonshine" | "MoonshineStreaming" | "SenseVoice" | "GigaAM" | "Canary" | "Cohere"
 export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; client_label: string | null; client_icon: string | null }
 export type HistoryUpdatePayload = { action: "added"; entry: HistoryEntry } | { action: "updated"; entry: HistoryEntry } | { action: "deleted"; id: number } | { action: "toggled"; id: number }
+/**
+ * Payload of the `hotkey-safety-changed` event (the spec's
+ * `HotkeySafetyEvent`). The type is named `HotkeySafetyChanged` because
+ * tauri-specta derives the wire event name by kebab-casing the type
+ * identifier, and the wire name is fixed at `hotkey-safety-changed`.
+ */
+export type HotkeySafetyChanged = { status: HotkeySafetyStatus; 
+/**
+ * Binding IDs whose listener state changed (disabled or re-enabled).
+ */
+affected_binding_ids: string[]; error: HotkeySafetyError | null }
+/**
+ * Machine-readable reason a shortcut safety check failed.
+ */
+export type HotkeySafetyCode = 
+/**
+ * A same-key Hyprland bind exists that is not the exact sink. The user
+ * must remove/change it or pick another Voxix shortcut.
+ */
+"conflict" | 
+/**
+ * `hyprctl` could not be executed at all.
+ */
+"hyprctl_unavailable" | 
+/**
+ * `hyprctl binds -j` failed or returned unparseable data.
+ */
+"query_failed" | 
+/**
+ * Applying or removing a runtime bind failed.
+ */
+"apply_failed" | 
+/**
+ * A bind was applied but the follow-up query did not observe the exact
+ * consuming bind.
+ */
+"verification_failed" | 
+/**
+ * Reload-recovery reconciliation failed.
+ */
+"reload_recovery_failed" | 
+/**
+ * Listener registration failed after its sink was verified.
+ */
+"registration_failed" | 
+/**
+ * Printable-key binding on a Wayland compositor with no consumption
+ * path (GNOME/KDE before the portal backend, niri/river/labwc/
+ * wayfire/COSMIC/gamescope/Cinnamon and unknown compositors). The
+ * binding is Blocked and the message carries the generated config
+ * line as the actionable hint.
+ */
+"unsupported_session"
+/**
+ * Typed, actionable safety error for a single binding.
+ */
+export type HotkeySafetyError = { code: HotkeySafetyCode; binding_id: string; 
+/**
+ * The raw binding string the error applies to (e.g. `super+/`).
+ */
+binding: string; 
+/**
+ * Detected compositor (`hyprland` for all safety errors).
+ */
+compositor: string; 
+/**
+ * Sanitized `dispatcher arg` of the conflicting bind, present only for
+ * [`HotkeySafetyCode::Conflict`].
+ */
+conflicting_action: string | null; 
+/**
+ * Actionable, release-visible message. Localized in the frontend later.
+ */
+message: string; 
+/**
+ * Whether retrying without user action can succeed.
+ */
+retryable: boolean }
+/**
+ * Overall safety status reported on the `hotkey-safety-changed` event.
+ */
+export type HotkeySafetyStatus = 
+/**
+ * All desired sinks are verified and their listeners are active.
+ */
+"healthy" | 
+/**
+ * The Hyprland event connection was lost; affected listeners are
+ * disabled while Voxix reconnects.
+ */
+"recovering" | 
+/**
+ * One or more desired shortcuts cannot be made safe (conflict or failed
+ * verification). Affected listeners stay disabled.
+ */
+"blocked"
+export type HotkeySinkInfo = { 
+/**
+ * Whether the developer-facing sink diagnostics should be rendered.
+ * The sink implementation itself remains available in release builds;
+ * only the raw setup/inspection UI is debug-only.
+ */
+debug_ui: boolean; supported: boolean; platform: string; session_type: string; compositor: string; distro_id: string; distro_like: string; keyd_running: boolean; binding: string; modifier_only: boolean; sink_kind: string; config_line: string | null; runtime_bind: string | null; can_apply: boolean; sink_active: boolean; active_known: boolean; status_note: string }
 export type KeyboardImplementation = "tauri" | "voxix_keys"
 export type LLMPrompt = { id: string; name: string; prompt: string }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"

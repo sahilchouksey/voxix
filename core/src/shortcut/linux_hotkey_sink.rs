@@ -120,7 +120,7 @@ pub struct HotkeySafetyError {
 }
 
 impl HotkeySafetyError {
-    fn new(
+    pub(crate) fn new(
         code: HotkeySafetyCode,
         binding_id: &str,
         binding: &str,
@@ -140,7 +140,7 @@ impl HotkeySafetyError {
 
     /// Override the detected compositor name (drivers other than the
     /// Hyprland default).
-    fn with_compositor(mut self, compositor: &str) -> Self {
+    pub(crate) fn with_compositor(mut self, compositor: &str) -> Self {
         self.compositor = compositor.to_string();
         self
     }
@@ -1474,7 +1474,7 @@ struct EventConnection {
 struct EventConnection;
 
 /// Health-check interval: the event read timeout doubles as the 60 s ticker.
-const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Bounded post-apply verification: re-query until the exact consuming bind is
 /// observed, never unbounded.
 const VERIFY_ATTEMPTS: usize = 10;

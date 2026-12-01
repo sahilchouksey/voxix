@@ -1130,3 +1130,138 @@ run in the live session; no settings writes; no git history operations.
 `useHotkeySafety.test.ts` (8/8) exercises the union via classify
 behavior; a dedicated unsupported_session fixture there is owed-sim
 surface only if the harness asserts it.
+
+## Cross-platform Batch B agent log (2026-12-02)
+
+Batch B landed as 3 commits on `dev` (planned series per §7 step 3):
+`bfc4913` refactor(sink): extract CompositorSinkDriver trait, Hyprland
+behavior unchanged · `4da424a` feat(sink): sway i3-IPC sink driver with
+bindcode primary and keysym retry · `939fcd5` feat(shortcut): select sway
+sink driver and flip sway gate branch to managed.
+
+**What changed:**
+1. `core/src/shortcut/compositor_sink.rs` (NEW): `CompositorSinkDriver`
+   trait (compositor/ensure/remove/health_check/next_event/reconcile +
+   `hyprland_control()` default-None seam), `EnsureReceiptKind`,
+   `DriverEvent::ConfigReloaded`. `HyprlandDriver` (in linux_hotkey_sink.rs)
+   wraps the existing `HyprlandControl`; classification-driven
+   ensure/reconcile stay manager-side over the seam (behavior-identical).
+2. `core/src/shortcut/linux_hotkey_sink.rs`: manager stores
+   `driver: Arc<dyn CompositorSinkDriver>`; `monitor_loop` matches
+   `DriverEvent` and preserves the RC9 time-based health interval
+   (`last_health` + `Ok(Some)/Ok(None)/Err` arms); `PlatformProbe::
+   SwayWayland`; driver selection in `new()` (sway+Wayland+SWAYSOCK →
+   SwayDriver else HyprlandDriver) mirrored in `applies()`; sway arms in
+   ensure/diagnostic/remove/reconcile/check_health/shutdown route through
+   the driver contract (Hyprland flows untouched behind `is_hyprland()`);
+   `build_linux_sink_info` sway branch flips to managed (`sway-ipc`,
+   runtime_bind shown, honest no-query status_note; no-SWAYSOCK keeps the
+   config-line hint); diagnostic apply/remove accept sway sessions;
+   `HEALTH_CHECK_INTERVAL` widened to pub(crate).
+3. `core/src/shortcut/sway_hotkey_sink.rs` (NEW): `SwayControl` trait,
+   `SwayctlControl` (raw i3-IPC over `$SWAYSOCK`), `SwayDriver`, pure
+   `sway_bind_arg`/`sway_unbind_arg` (+8 xkb convention, Mod1/Mod4 names),
+   11 unit tests (fixtures, reply parsing incl. per-command success flags,
+   ensure/retry/bounded-block, manager register/unregister roundtrip,
+   reload reconcile + Healthy, rejection-block + recovery).
+4. `core/src/shortcut/mod.rs`: module wiring + gate `SwaySink` branch flips
+   to managed (it now only fires when the manager is absent, i.e. SWAYSOCK
+   unusable → Blocked-with-hint as before).
+
+**Plan deltas — sway-version-driven decisions (all primary-source + harness
+verified BEFORE the driver commit, §7 step 3d):**
+- **GET_VERSION = 7, not 4** as the plan drafted (4 is GET_TREE). sway
+  `include/ipc.h` (1.10.1) + sway-ipc(7) agree; corrected in code.
+- **`SUBSCRIBE ["reload","exit"]` is invalid** — sway's subscribe handler
+  accepts only workspace/output/barconfig_update/bar_state_update/mode/
+  shutdown/window/binding/tick/input (`ipc-server.c:745-777`). Live proof:
+  `swaymsg -m -t subscribe '["reload","exit"]'` → `{"success": false}`
+  rc=2. The driver subscribes `["workspace","shutdown"]`: reload arrives as
+  a WORKSPACE event `change:"reload"` (sway `commands/reload.c:34`
+  `ipc_event_workspace(NULL, NULL, "reload")`); exit arrives as SHUTDOWN
+  `change:"exit"` (`main.c:41`). Both proven live (workspace::reload
+  delivered on `swaymsg reload`).
+- **`unbindcode` semantics**: success-reply on a bound key, and a SECOND
+  unbindcode fails with "Could not find binding `Mod4+61` for the given
+  flags" — the negative control proves removal is real. Effectiveness also
+  proven via BINDING-event before/after re-inject (bindcode 9 wtype-0.4
+  probe). `unbindsym` same. Removal is NOT restricted to config reload
+  (confirms harness Finding #1).
+- **`--no-warn` applies and is idempotent** on 1.10.1 (re-apply over an
+  existing bind → `success:true`, no swaynag): the health-check re-apply
+  model is the only verification option (no get_binds), so `--no-warn` is
+  part of every applied bind argument.
+- **Bindcode accepted verbatim**: `bindcode --no-warn Mod4+61 exec
+  /bin/true` → `success:true`; `bindsym --no-warn Mod4+slash …` too.
+- Ownership divergence (plan §5.2, documented in the module doc): sway has
+  no AdoptedExternal — always Owned, remove always allowed, `--no-warn`
+  overwrite documented (no provenance query exists to distinguish a
+  pre-existing identical bind).
+
+**Verbatim gate counts (final tree):** `cargo test -p voxix` = **330 lib**
+(+13/11/16/5 and 1/… integration — full set 1/13/11/16/5, 0 failed; delta
+vs pre-Batch-B working tree = +3: 1 `hyprland_behavior_unchanged` replay +
+2 manager-level sway tests beyond the 8 sway unit tests counted in the 8
+earlier; precise per-file: linux_hotkey_sink 30 tests, sway_hotkey_sink 11
+tests); `voxix-keys` = **83 + 6 doc, 0 failed**; `cargo check -p voxix` =
+**18 lib warnings (0 new)**; `cargo build` success; `rustfmt --check
+--edition 2021` clean on all 4 touched files; `bun run lint` 0,
+`bunx tsc --noEmit` 0 (B touches no UI). Hyprland containment: all 29
+pre-existing sink tests pass with ZERO assertion edits (construction flows
+through `with_deps`, which wraps FakeControl in HyprlandDriver internally).
+
+**Live harness verification (§7 step 3d, BEFORE the driver-selection
+commit; headless sway 1.10.1 in docker, run of `_TESTENV`-based probe +
+substrate smoke):**
+- `GET_VERSION` (type 7) parses: `{"human_readable":"1.10.1","variant":
+  "sway","major":1,"minor":10,"patch":1,…}`.
+- `bindcode --no-warn Mod4+61 exec /bin/true` → `[{"success": true}]`;
+  `bindsym --no-warn Mod4+slash exec /bin/true` → `[{"success": true}]`;
+  idempotent re-apply → `[{"success": true}]`.
+- `SUBSCRIBE ["reload","exit"]` → `{"success": false}` (invalid names —
+  plan §5.2 corrected); `SUBSCRIBE ["workspace","shutdown"]` +
+  `swaymsg reload` → `{"change": "reload", "old": null, "current": null}`
+  delivered.
+- `unbindcode Mod4+61` → `[{"success": true}]`; second `unbindcode` →
+  `[{"success": false, "error": "Could not find binding \`Mod4+61\` for the
+  given flags"}]` (removal real); `unbindsym Mod4+slash` → success.
+- Effectiveness: BINDING event fired with `bindcode 9 nop` bound, zero new
+  events after `unbindcode 9` on re-inject.
+Probe script: /tmp/opencode/sway_ipc_probe.sh (transient, not committed);
+substrate smoke via `tests/env/sway_headless.sh` (all 5 assertions ok).
+If `unbindcode`/`--no-warn` had misbehaved on 1.10.1 the driver would have
+degraded gracefully (skip removal + log) — not needed; evidence recorded.
+
+**Unit-tested vs owed-simulation (§8 Batch-B rows = OWED to the harness/
+sim agent, not run by this implementer):**
+1. sway sink E2E (row "B: sway sink E2E"): app with printable binding
+   against headless sway — registration → `bindcode` applied (marker
+   proves exec /bin/true consumed); uinput `SUPER+slash` → foot gets
+   nothing + marker fires; `swaymsg reload` → ≤60 s reload-event/health
+   path re-applies (marker fires again). The harness pieces exist
+   (`sway_bind_verify.sh`, `sway_leak_probe.sh`); the app-level E2E case
+   is the follow-up executor's work (uinput marker into the headless
+   session + voxix app with SWAYSOCK exported).
+2. Owed unit-adjacent: 0.57.x binds-JSON shape unaffected here (sway has
+   no binds query), but the §8 layout-independence row (fr layout bindcode
+   consumption) remains the harness's proof for the same code path shape.
+Unit-tested here: sway arg fixtures (code+keysym+mods+alt+bare),
+reply parsing (multi-command partial failure, parse_error, flag-less),
+ensure success/retry/bounded-block, reload+disconnect events, health
+re-apply reporting, applied-form unbind, manager register/unregister/
+reconcile/block-recover.
+
+**Out-of-scope / encountered:** pre-existing uncommitted Batch-C work by
+another session in `core/src/shortcut/tauri_impl.rs`,
+`core/src/shortcut/voxix_keys.rs`, and untracked
+`core/src/shortcut/portal_backend.rs` / `sequoia_chord.rs` — left
+untouched and excluded from all three commits. `lib.sh`'s protected-pid
+list (1887656/1887731) needed no update for the runs; the voxix processes
+were NOT running at the time of the final harness re-run (environment
+restart between sessions) — no voxix process was started, stopped, or
+signaled. No hyprctl commands in the live session; no settings writes; no
+git history operations; no EVIOCGRAB/uinput anywhere (harness-only input
+injection inside disposable docker containers). One harness-side hiccup:
+`tests/env/lib.sh` sets `set -euo pipefail`, so bare failing command
+substitutions abort probe scripts — worked around in the probe only
+(guards), no harness file edits needed.

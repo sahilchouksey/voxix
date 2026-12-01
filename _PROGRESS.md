@@ -1470,3 +1470,76 @@ CI mac compile gate observation.
   index-level content only. `git commit --amend` (61330ff) and the final
   `83ad813` both verified committed content byte-for-byte against the
   intended ashpd-only manifest.
+
+## Session log — 2026-12-01/02 night (orchestrator): hotkey/paste/cross-platform effort
+
+**User-reported bugs that started this work:**
+1. `super+/` and `ctrl+super` hotkeys saved in UI but dead when pressed.
+2. Auto-paste silently failing on Linux (logs claimed success, nothing landed).
+3. The hotkey's `/` key leaking into focused inputs (a ~150-slash row pasted into a terminal chat).
+4. Paste working in web inputs but not terminals (user saved `ctrl_v`/`shift_insert` chord paths).
+
+**Root causes found (all verified in source + logs):**
+- rdev Linux backend = X11 XRecord via XWayland → blind under native Wayland focus.
+- `binding_to_modifier` rejected multi-modifier chords; errors swallowed at `debug!`.
+- `change_binding_transaction` treated sink-less→sink-less as "same key" → listener never swapped (RC3).
+- `resume_all_shortcuts` re-read stale disk settings during binding changes (RC4).
+- voxix-keys refused modifier-only hotkeys on Linux (RC5).
+- Sink health check starved: only ran on 60s socket-silence, so any event traffic
+  starved it → vanished suppression bind = sustained silent `/` leak (RC9).
+- Linux paste default changed to ShiftInsert + v2 migration rewrote saved `ctrl_v`
+  (uncommitted regression); wtype chord exit-0 reported as success with DEBUG-only log.
+- Clipboard restore failures swallowed via `let _ =` → orphan `xclip` holders.
+
+**Fixes shipped (this session, all committed):**
+- `d93b4da` paste: Linux default → Direct; migration never rewrites saved choices;
+  PasteOutcome{Delivered,Unverified,Failed} honest reporting; restore errors logged.
+- `b5e5c8e` UI: paste-method fallback aligned with Direct default.
+- `329350d` hotkey: modifier-only → evdev backend; corrective listener swap; time-based
+  sink health check (RC9 leak closed); mismatch diagnostics (keyd visibility).
+- Batch A `14052a2..28df98c`: keycode sinks (layout-independent) + Hyprland version
+  probe (0.56.x keysym fallback) + fail-closed gate for compositors without a sink
+  path + river/labwc/wayfire config-line generators + `unsupported_session` banner.
+- Batch B `bfc4913..939fcd5`: CompositorSinkDriver trait (Hyprland byte-stable, all
+  pre-existing tests green unmodified) + sway i3-IPC sink (live-verified semantics:
+  GET_VERSION=7, workspace/shutdown events, unbindcode, no get_binds → re-apply health).
+- Batch C-lite `83ad813..356d49b`: GlobalShortcuts portal backend (ashpd 0.13.13 to
+  avoid zbus-6 fork; consent state machine, pending-vs-denied honesty) + paste
+  messaging (uinput_writable probe, GNOME/KDE guidance) + macOS permissions
+  (Accessibility vs Input Monitoring FFI, F5 dual-code, Sequoia guard).
+- C-integration: IN FLIGHT at this log entry (gate Portal branch wiring, codes, UI).
+
+**Research produced (committed with this entry):**
+- `_RESEARCH_hotkey_compat_matrix.md` — full platform compatibility matrix (~175 sources):
+  every Wayland compositor/X11/VM/macOS row; non-US-layout trigger-vs-sink bug
+  (keysym binds break on AZERTY/QWERTZ — fixed by Batch A's keycode sinks);
+  competitor practices (SuperWhisper/Handy/VoiceInk/Wispr/Willow).
+- `_TESTENV_harness.md` + `tests/env/` — headless simulation harness (docker substrate:
+  sway 1.10.1 / KWin 6.3.6 / Xvfb / GNOME mutter 48). 31/31 assertions. Proved:
+  sway unbindcode exists; no get_binds; i3 has no runtime bind; KWin/GNOME lack
+  virtual-keyboard (wtype fails exactly as predicted); wtype 0.4 keycode-9 quirk.
+- `_RESEARCH_hex_paste_comparison.md` — hex (anomalyco/hex) paste deep-dive: hex uses
+  clipboard+chord always (vs our Direct default), RemoteDesktop portal for KDE/GNOME
+  (our roadmap), wtype keymap padding #444 (our chord args are the pre-fix pattern),
+  modifier-release wait, transcript-preserving failure, external-change restore guard.
+
+**User decisions on record:**
+- Fail-closed banners everywhere (leaky hotkeys become visibly Blocked).
+- GNOME portal included; shipping bar = gates green + simulation harness evidence.
+- Adopt hex paste practices for Linux/macOS/Windows, UI changes if required,
+  git history must reflect hex lineage (attribution "hex" only — never "anomalyco").
+- Not asked questions while AFK: orchestrator has full autonomy overnight
+  (2026-12-02 ~02:00), decisions documented here.
+
+**Environment facts (durable):**
+- Dev launch: `LD_LIBRARY_PATH=$PWD/core/transcribe-libs ./core/target/debug/voxix --debug`
+  from repo root (debug binary RUNPATH targets the installed .deb layout, not the tree).
+- Webview loads Vite dev server `localhost:1420` in --debug (tauri devUrl); if Vite
+  dies, the window shows a WebKit connection error while the daemon stays healthy —
+  restart Vite first, then the GUI.
+- Shortcuts are FRONTEND-initialized (`VoxixApp.tsx:303` → initialize_shortcuts after
+  focus/onboarding); a fresh GUI shows no shortcut-init logs until interacted with.
+- App log `~/.local/share/dev.xix3r.voxix/logs/voxix.log` is a ~1200-line ring; rdev
+  key-spam rotates it in ~5 min. serve log: voxix-serve.log (different format/timestamps).
+- keyd was deployed earlier (leftalt=leftcontrol) but not running as of this entry.
+- Live pids at this entry: GUI 254879, daemon 196993, Vite 254034.

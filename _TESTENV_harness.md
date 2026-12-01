@@ -36,7 +36,7 @@ The tasking brief listed `sway`, `swaymsg`, `kwin_wayland`, `Xvfb`, `xvfb-run` a
 | gnome-shell | — | **installed 48.7** with `--headless`, `--virtual-monitor`, `--no-x11`, `--wayland-display` | native headless GNOME/mutter substrate |
 | cage / weston / labwc / niri / wayfire / mutter(bare) | — | MISSING | SKIP rows below |
 
-**Hard-rules compliance:** nothing was apt-installed on the host; compositors live inside a disposable docker image (`tests/env/Dockerfile` → `voxix-testenv:latest`). `/dev/uinput` is world-writable on this host but is NEVER used: uinput events are kernel-global and would leak into the user's real Hyprland session. All synthetic input is confined to per-case headless sessions (own `$XDG_RUNTIME_DIR`, own dbus session, own WAYLAND_DISPLAY socket; docker containers are network/namespace isolated). Protected pids 1887656/1887731 are guarded in `tests/env/lib.sh` and were verified alive after every run.
+**Hard-rules compliance:** nothing was apt-installed on the host; compositors live inside a disposable docker image (`tests/env/Dockerfile` → `voxix-testenv:latest`). `/dev/uinput` is world-writable on this host but is NEVER used: uinput events are kernel-global and would leak into the user's real Hyprland session. All synthetic input is confined to per-case headless sessions (own `$XDG_RUNTIME_DIR`, own dbus session, own WAYLAND_DISPLAY socket; docker containers are network/namespace isolated). Protected pids 577509/577610 are guarded in `tests/env/lib.sh` and were verified alive after every run.
 
 ## 2. Per-environment constraint tables
 
@@ -127,7 +127,7 @@ tests/env/
 ├── Dockerfile            # substrate image (sway+kwin+Xvfb+probes) — docker ONLY, no host installs
 ├── build_image.sh        # builds voxix-testenv:latest, prints pinned versions
 ├── lib.sh                # pid registry, cleanup traps, private runtime dir + private dbus,
-│                         # protected-pid guard (1887656/1887731), docker helpers, TAP-ish fns
+│                         # protected-pid guard (577509/577610), docker helpers, TAP-ish fns
 ├── sway_headless.sh      # substrate lib + smoke (run directly)
 ├── kwin_nested.sh        # substrate lib + smoke (run directly)
 ├── xvfb_x11.sh           # substrate lib + smoke (run directly)
@@ -238,10 +238,10 @@ Post-run hygiene proof (host):
 ```
 $ pgrep -a sway | grep -v swaync ; pgrep -a kwin_wayland ; pgrep -a Xvfb ; pgrep -a wev
 (empty)
-$ ps -p 1887656,1887731 -o pid,comm
+$ ps -p 577509,577610 -o pid,comm
     PID COMMAND
-1887656 voxix
-1887731 voxix
+577509 voxix
+577610 voxix
 $ docker ps -a --format '{{.Names}}' | grep voxix-testenv | wc -l
 0
 ```

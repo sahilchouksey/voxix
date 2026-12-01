@@ -171,6 +171,20 @@ gdkx11 = "0.18"
 transcribe-cpp = { version = "0.1.3", default-features = false, features = [
   "dynamic-backends",
 ] }
+# GlobalShortcuts portal (GNOME 48+/KDE Wayland suppression layer). Pinned to
+# the 0.13 line deliberately: 0.14+ requires zbus 6 while this tree vendors
+# zbus 5.13.2 via [patch.crates-io] — 0.13's `zbus = "^5.13"` resolves to the
+# vendored fork, keeping exactly one D-Bus stack (§6.5 zbus-alignment risk).
+# The GlobalShortcuts API surface (GlobalShortcuts::new/version/create_session/
+# bind_shortcuts/list_shortcuts/receive_activated/receive_deactivated,
+# NewShortcut::new/preferred_trigger, Session::close) is identical between
+# 0.13.13 and 0.14.3 (verified against both docs.rs trees, 2026-12-01).
+# `tokio` matches the existing tokio stack; `global_shortcuts` is a free
+# feature and pulls NO gtk4/glib deps (verified from ashpd's feature graph).
+ashpd = { version = "0.13", default-features = false, features = [
+  "tokio",
+  "global_shortcuts",
+] }
 
 # TEMPORARY: tao pinned past 0.35.3 for the Wayland client-side-decorations fix
 # (tao #1218, fixes tauri #11856 — dead titlebar buttons after visible(false) →

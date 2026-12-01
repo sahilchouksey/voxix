@@ -17,7 +17,13 @@ export interface HotkeySafetyErrorView {
     | "verification_failed"
     | "reload_recovery_failed"
     | "registration_failed"
-    | "unsupported_session";
+    | "unsupported_session"
+    // GlobalShortcuts portal consent states (Batch C): the message text
+    // carries the specifics; the banner only needs retryable to render
+    // the auto-retry hint.
+    | "portal_pending"
+    | "portal_unavailable"
+    | "portal_failed";
   binding_id: string;
   /** Raw binding string the error applies to (e.g. `super+/`). */
   binding: string;

@@ -1,10 +1,12 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { platform } from "@tauri-apps/plugin-os";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useModelStore } from "@/stores/modelStore";
-import { commands } from "@/bindings";
+import { commands, type PasteMethod } from "@/bindings";
 import { Group, Row, Screen, Segmented, Toggle, Slider, Btn } from "./ui";
 import { HotKeyView } from "./HotKeyView";
+import { HotkeySinkSection } from "./HotkeySinkSection";
 import { isModifierOnly } from "./hotkeyTokens";
 import { ModelSection } from "./ModelSection";
 import {
@@ -27,6 +29,7 @@ export const SettingsTab = () => (
     </Group>
     <LanguageSection />
     <HotkeySection />
+    <HotkeySinkSection />
     <MicSection />
     <SoundSection />
     <GeneralSection />
@@ -255,8 +258,16 @@ const GeneralSection = () => {
   const { t } = useTranslation();
   const settings = useSettingsStore((s) => s.settings);
   const updateSetting = useSettingsStore((s) => s.updateSetting);
-  const pasteMethod = settings?.paste_method ?? "ctrl_v";
+  const pasteMethod = settings?.paste_method ?? "direct";
   const useClipboard = pasteMethod !== "direct";
+  const isLinux = platform() === "linux";
+  const clipboardChord: PasteMethod = [
+    "ctrl_v",
+    "ctrl_shift_v",
+    "shift_insert",
+  ].includes(pasteMethod)
+    ? (pasteMethod as PasteMethod)
+    : "shift_insert";
   const mute = settings?.mute_while_recording ?? false;
 
   return (
@@ -278,11 +289,34 @@ const GeneralSection = () => {
           <Toggle
             on={useClipboard}
             onChange={(v) =>
-              updateSetting("paste_method", v ? "ctrl_v" : "direct")
+              updateSetting(
+                "paste_method",
+                v ? (isLinux ? "shift_insert" : "ctrl_v") : "direct",
+              )
             }
           />
         }
       />
+      {useClipboard && isLinux && (
+        <Row
+          icon={<ClipboardIcon size={16} />}
+          title="Paste shortcut"
+          caption="Shift+Insert works in terminals and most apps. Use Ctrl+V only for apps that require it."
+          control={
+            <select
+              className="voxix-select"
+              value={clipboardChord}
+              onChange={(e) =>
+                updateSetting("paste_method", e.target.value as PasteMethod)
+              }
+            >
+              <option value="shift_insert">{t("Shift+Insert")}</option>
+              <option value="ctrl_v">{t("Ctrl+V")}</option>
+              <option value="ctrl_shift_v">{t("Ctrl+Shift+V")}</option>
+            </select>
+          }
+        />
+      )}
       <Row
         icon={<CopyIcon size={16} />}
         title="Copy to clipboard"

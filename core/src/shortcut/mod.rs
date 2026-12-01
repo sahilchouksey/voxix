@@ -187,7 +187,8 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
 /// without a consumption path (manager absent): classify the session and,
 /// when nothing can consume the key, emit the Blocked banner and return the
 /// command error. Returns `Some(error_message)` when blocked, `None` when
-/// the binding may proceed.
+/// the binding may proceed. On GNOME/KDE Wayland the `Portal` branch
+/// ([`portal_gate`]) drives the GlobalShortcuts consent flow instead.
 #[cfg(target_os = "linux")]
 fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Option<String> {
     use linux_hotkey_sink::{
@@ -203,6 +204,12 @@ fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Optio
     let wayland = crate::utils::is_wayland();
     let compositor = detect_compositor();
     let support = classify_sink_support("auto", &compositor, wayland);
+    // The Portal branch carries its own consent flow (probe + bounded
+    // poll) and does its own event emission; it returns the command error
+    // directly.
+    if support == SinkSupport::Portal {
+        return portal_gate(app, binding, &compositor);
+    }
     let message = match support {
         // Hyprland with no manager state is a pre-setup race, not an
         // unsupported session: let the unchecked path register (same as
@@ -220,13 +227,8 @@ fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Optio
             );
             blocked_no_sink_message("sway", &binding.current_binding)
         }
-        // Batch C lands here: log the coming mechanism, behave as
-        // Blocked-with-hint until then.
-        SinkSupport::Portal => {
-            info!("GlobalShortcuts portal lands in a later batch; blocking printable binding until then");
-            blocked_no_sink_message(&compositor, &binding.current_binding)
-        }
-        SinkSupport::BlockedNoSink => {
+        // (Portal is handled above: `portal_gate` owns its emission.)
+        SinkSupport::Portal | SinkSupport::BlockedNoSink => {
             blocked_no_sink_message(&compositor, &binding.current_binding)
         }
     };
@@ -240,6 +242,211 @@ fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Optio
         hint,
     );
     Some(message)
+}
+
+/// The gate's `SinkSupport::Portal` branch (GNOME 48+ / KDE Wayland,
+/// Batch C): probe the GlobalShortcuts portal and drive consent to a
+/// terminal-for-now state synchronously, then keep polling in the
+/// background on the state machine's bounded budget (15 s × 10 min) so a
+/// later grant flips the banner to Healthy without user action.
+///
+/// First contact is bounded at [`PORTAL_FIRST_CONTACT_TIMEOUT`] rather
+/// than awaited to completion: ashpd 0.13's `Proxy::request` joins the
+/// response stream before returning, so `bind_shortcuts().await` only
+/// completes when the consent dialog is **answered** (or errors on
+/// interface absence). Registration must not freeze on an open dialog,
+/// so the handshake runs on one spawned task that owns the portal
+/// session for its whole consent lifecycle; Unavailable resolves within
+/// the timeout (interface absence errors immediately), Pending returns
+/// to the caller while the task keeps polling and emits transitions.
+///
+/// Double-fire guard (§2.3): Activated/Deactivated are log-only in
+/// `spawn_liveness_logger`; nothing here dispatches portal triggers.
+///
+/// Returns `None` on Granted (register normally), `Some(message)` for the
+/// Blocked states (Pending/Unavailable) — the same contract as
+/// [`gate_unsupported_session`].
+#[cfg(target_os = "linux")]
+fn portal_gate(app: &AppHandle, binding: &ShortcutBinding, compositor: &str) -> Option<String> {
+    use crate::shortcut::portal_backend::{
+        portal_failed_message, portal_pending_message, portal_unavailable_message, PortalBackend,
+        PortalConsent, PortalShortcut, CONSENT_POLL_BUDGET, CONSENT_POLL_INTERVAL,
+    };
+    use linux_hotkey_sink::{emit_gate_error, emit_gate_healthy, HotkeySafetyCode};
+    use std::time::{Duration, Instant};
+
+    /// How long the synchronous first contact may wait for a definitive
+    /// Unavailable (interface absent ⇒ the probe errors immediately).
+    /// A dialog-holding bind simply outlives it and stays Pending.
+    const PORTAL_FIRST_CONTACT_TIMEOUT: Duration = Duration::from_secs(3);
+
+    let binding_id = binding.id.clone();
+    let raw = binding.current_binding.clone();
+
+    // Drop any finished poller's record first: this call is now the
+    // binding's live registration attempt. The managed state is the
+    // anchor (lib.rs manages it beside the Hyprland sink manager); when
+    // it is absent (tests, pre-setup) the gate still works — the set is
+    // best-effort bookkeeping only.
+    if let Some(state) = app.try_state::<crate::shortcut::portal_backend::PortalGateState>() {
+        state.pending.lock().unwrap().remove(&binding_id);
+    }
+
+    // Clones for the spawned consent task (it keeps emitting after the
+    // gate returned Pending).
+    let task_binding_id = binding_id.clone();
+    let task_raw = raw.clone();
+    let shortcuts = vec![PortalShortcut {
+        binding_id: binding_id.clone(),
+        raw: raw.clone(),
+    }];
+    let compositor_owned = compositor.to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<PortalConsent>();
+    let app_handle = app.clone();
+
+    // Async bridge: the gate is sync (command path), the backend is async
+    // (ashpd). The codebase's other sync→async bridges are
+    // `tauri::async_runtime::block_on` (actions.rs:71) — unusable here
+    // because the await ends only when the consent dialog is answered —
+    // so the whole consent lifecycle runs on this task and reports
+    // transitions through the channel while the gate returns Pending.
+    // StreamDeath → `rebind_all` recovery; budget exhausted settles
+    // Blocked with the same pending text (retryable).
+    tauri::async_runtime::spawn(async move {
+        // Phase 1 — probe + create session + bind. Any error lands
+        // Unavailable (the state machine's BindErr edge).
+        let mut backend = match PortalBackend::connect().await {
+            Ok(backend) => backend,
+            Err(err) => {
+                warn!("portal: probe failed on {compositor_owned} Wayland: {err}");
+                let _ = tx.send(PortalConsent::Unavailable);
+                return;
+            }
+        };
+        if let Err(err) = backend.create_session_and_bind(&shortcuts).await {
+            warn!("portal: session/bind failed on {compositor_owned} Wayland: {err}");
+            let _ = tx.send(PortalConsent::Unavailable);
+            return;
+        }
+        let _ = backend.spawn_liveness_logger().await;
+        backend.watch_session_death().await;
+
+        // Phase 2 — first consent evidence. `poll_consent` carries its own
+        // grace delay and reads the permission store: non-empty ⇒ Granted
+        // (pre-granted store, or the GNOME ≥49 response), empty ⇒ Pending
+        // (dialog open / dismissed — pending vs denied is not
+        // distinguishable through the portal API).
+        let state = backend.poll_consent().await;
+        if tx.send(state).is_err() {
+            return; // binding gone (unregistered / replaced)
+        }
+        if state == PortalConsent::Granted {
+            return;
+        }
+
+        // Phase 3 — bounded re-poll (15 s × 10 min, §6.1). Grant upgrades
+        // Pending → Granted (Healthy); a dead session retries through
+        // `rebind_all` (the StreamDeath edge, `Granted` is sticky across
+        // it); recovery failure is ProbeUnavailable ⇒ the binding settles
+        // Blocked-retryable (`PortalFailed`).
+        let deadline = Instant::now() + CONSENT_POLL_BUDGET;
+        loop {
+            tokio::time::sleep(CONSENT_POLL_INTERVAL).await;
+            if backend.take_session_death() {
+                if let Err(err) = backend.rebind_all().await {
+                    warn!("portal: recovery rebind failed on {compositor_owned}: {err}");
+                    emit_gate_error(
+                        &app_handle,
+                        HotkeySafetyCode::PortalFailed,
+                        &task_binding_id,
+                        &task_raw,
+                        &compositor_owned,
+                        portal_failed_message(&task_raw, &err.to_string()),
+                        true,
+                    );
+                    return;
+                }
+                info!("portal: session recovered (rebound) on {compositor_owned}");
+                continue;
+            }
+            let polled = backend.poll_consent().await;
+            if polled == PortalConsent::Granted {
+                info!(
+                    "portal: '{task_raw}' granted on {compositor_owned} Wayland (delayed consent)"
+                );
+                emit_gate_healthy(&app_handle, &task_binding_id);
+                return;
+            }
+            if Instant::now() >= deadline {
+                // Budget exhausted: the Pending banner stays as-is
+                // (retryable, same text — the user must approve). No new
+                // emission needed; the poll task just stops.
+                info!(
+                    "portal: consent poll budget ({}s) exhausted for '{task_raw}'; \
+                     the binding stays Blocked-retryable until approval",
+                    CONSENT_POLL_BUDGET.as_secs()
+                );
+                return;
+            }
+        }
+    });
+
+    // First contact: Unavailable resolves fast (connect errors
+    // immediately); a dialog-holding bind times out into Pending while
+    // the task keeps polling.
+    let consent = match rx.recv_timeout(PORTAL_FIRST_CONTACT_TIMEOUT) {
+        Ok(report) => report,
+        Err(_) => PortalConsent::Pending,
+    };
+
+    match consent {
+        PortalConsent::Granted => {
+            info!("portal: '{raw}' granted on {compositor} Wayland (pre-granted store)");
+            emit_gate_healthy(app, &binding_id);
+            // Granted ⇒ the binding proceeds to normal registration; the
+            // gate lets it through.
+            return None;
+        }
+        PortalConsent::Unavailable => {
+            let message = portal_unavailable_message(&raw, compositor);
+            emit_gate_error(
+                app,
+                HotkeySafetyCode::PortalUnavailable,
+                &binding_id,
+                &raw,
+                compositor,
+                message.clone(),
+                false,
+            );
+            Some(message)
+        }
+        PortalConsent::Pending => {
+            let message = portal_pending_message(&raw, compositor);
+            emit_gate_error(
+                app,
+                HotkeySafetyCode::PortalPending,
+                &binding_id,
+                &raw,
+                compositor,
+                message.clone(),
+                true,
+            );
+            // Bounded re-poll continues on the spawned task; remember the
+            // binding so later gate calls can distinguish an in-flight
+            // poll from a finished one.
+            if let Some(state) = app.try_state::<crate::shortcut::portal_backend::PortalGateState>()
+            {
+                state.pending.lock().unwrap().insert(binding_id);
+            }
+            info!(
+                "portal: '{raw}' awaiting consent on {compositor} Wayland; \
+                 re-polling every {}s for up to {}s",
+                CONSENT_POLL_INTERVAL.as_secs(),
+                CONSENT_POLL_BUDGET.as_secs()
+            );
+            Some(message)
+        }
+    }
 }
 
 /// Checked registration on sink-managed platforms: the manager verifies the
@@ -1555,5 +1762,78 @@ mod tests {
             Some(v) => std::env::set_var("DESKTOP_SESSION", v),
             None => std::env::remove_var("DESKTOP_SESSION"),
         }
+    }
+
+    // ==================================================================
+    // Batch C: portal gate integration (pure pieces only — the async
+    // consent flow itself needs a live portal, owed to the §8 harness)
+    // ==================================================================
+
+    /// The gate's Pending path uses the state machine's pending message
+    /// (retryable, names System Settings + the bounded budget) and
+    /// records the binding in the managed pending set.
+    #[test]
+    fn portal_gate_pending_message_and_state_bookkeeping() {
+        use crate::shortcut::portal_backend::{portal_pending_message, PortalGateState};
+
+        // The message the Pending arm emits (fixture = the state
+        // machine's own text, already unit-tested there; this pins the
+        // gate's composition).
+        let message = portal_pending_message("super+/", "gnome");
+        assert!(message.contains("waiting for approval"), "{message}");
+        assert!(message.contains("10 minutes"), "{message}");
+
+        // The bookkeeping set starts empty and round-trips an id.
+        let state = PortalGateState::default();
+        assert!(state.pending.lock().unwrap().is_empty());
+        state.pending.lock().unwrap().insert("transcribe".into());
+        assert!(state.pending.lock().unwrap().contains("transcribe"));
+        state.pending.lock().unwrap().remove("transcribe");
+        assert!(state.pending.lock().unwrap().is_empty());
+    }
+
+    /// The Unavailable arm emits `portal_unavailable_message` (the §4.3
+    /// class text naming the interface and version floor), not the
+    /// Batch-A `blocked_no_sink_message` ("support is coming" is gone).
+    #[test]
+    fn portal_gate_unavailable_message_fixture() {
+        use crate::shortcut::portal_backend::portal_unavailable_message;
+
+        let message = portal_unavailable_message("super+/", "gnome");
+        assert!(message.contains("GlobalShortcuts"), "{message}");
+        assert!(message.contains("GNOME 48"), "{message}");
+        assert!(message.contains("would reach the focused app"));
+        assert!(
+            !message.contains("support is coming"),
+            "Batch-C unavailable text must not carry the Batch-A coming-soon wording: {message}"
+        );
+    }
+
+    /// The consent task's StreamDeath → rebind → ProbeUnavailable path
+    /// lands PortalFailed semantics: retryable runtime failure after a
+    /// grant existed (the state machine's edges; the emission text is
+    /// the failed-message fixture).
+    #[test]
+    fn portal_failed_path_semantics() {
+        use crate::shortcut::portal_backend::{
+            next_state, portal_failed_message, ConsentEvent, PortalConsent,
+        };
+
+        // Granted survives a stream death (the grant persists), but a
+        // probe after a failed recovery is terminal-unavailable.
+        let state = next_state(PortalConsent::Granted, ConsentEvent::StreamDeath);
+        assert_eq!(state, PortalConsent::Granted);
+        let state = next_state(state, ConsentEvent::ProbeUnavailable);
+        assert_eq!(state, PortalConsent::Unavailable);
+
+        // Pending + StreamDeath stays retryable-pending (rebind + poll).
+        assert_eq!(
+            next_state(PortalConsent::Pending, ConsentEvent::StreamDeath),
+            PortalConsent::Pending
+        );
+
+        let message = portal_failed_message("super+/", "recovery failed");
+        assert!(message.contains("re-save"), "{message}");
+        assert!(message.contains("would reach the focused app"), "{message}");
     }
 }

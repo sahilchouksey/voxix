@@ -20,10 +20,12 @@
 //!    with a bounded rebind.
 //!
 //! Integration (gate branch, `HotkeySafetyCode::PortalPending/…` variants,
-//! consent timers) lands with the C-integration batch, so the module's API
-//! is unreachable from the crate root until then — same checkpoint posture
-//! as linux_hotkey_sink's `#![allow(dead_code)]`; this module only provides
-//! the machinery.
+//! consent timers) is wired by the C-integration batch: the gate's
+//! `SinkSupport::Portal` branch (`shortcut::mod::portal_gate`) spawns the
+//! consent task over `PortalBackend::connect()`, and the async backend's
+//! session-bind entry is `pub(crate)` for that task. The `#![allow(dead_
+//! code)]` stays until every helper has a live caller (some exist only for
+//! the harness paths), matching linux_hotkey_sink's checkpoint posture.
 #![allow(dead_code)]
 
 use ashpd::desktop::global_shortcuts::{
@@ -32,6 +34,7 @@ use ashpd::desktop::global_shortcuts::{
 use ashpd::desktop::{CreateSessionOptions, Session};
 use futures_util::StreamExt;
 use log::{debug, info, warn};
+use std::sync::Mutex;
 
 /// App identity for the portal. `dev.xix3r.voxix` from tauri.conf.json —
 /// GNOME keys shortcuts by app-id, so this must stay identical to the
@@ -229,6 +232,24 @@ pub(crate) struct PortalBackend {
     portal: GlobalShortcuts,
     session: Option<Session<GlobalShortcuts>>,
     shortcuts: Vec<PortalShortcut>,
+    /// Armed by [`PortalBackend::watch_session_death`]: one `true` arrives
+    /// when the portal service's bus name is lost (StreamDeath evidence).
+    /// Wrapped in a Mutex so the struct stays `Send + Sync` (the gate's
+    /// consent task holds it across awaits).
+    session_death: Option<Mutex<std::sync::mpsc::Receiver<bool>>>,
+}
+
+/// Managed app state anchoring the gate's portal bookkeeping (Batch C
+/// integration): which bindings currently have a consent poll in flight.
+/// The gate records a binding when its Portal branch reports Pending and
+/// clears the record when the binding is re-registered, so repeated
+/// registrations (resume, re-save) don't read a finished poller as live.
+/// Retrieved via `app.state::<PortalGateState>()`; lib.rs manages it
+/// beside the Hyprland sink manager.
+#[derive(Default)]
+pub(crate) struct PortalGateState {
+    /// Binding ids with a live consent poll (the gate's Pending set).
+    pub(crate) pending: Mutex<std::collections::HashSet<String>>,
 }
 
 impl PortalBackend {
@@ -247,6 +268,7 @@ impl PortalBackend {
             portal,
             session: None,
             shortcuts: Vec::new(),
+            session_death: None,
         })
     }
 
@@ -270,8 +292,10 @@ impl PortalBackend {
         Ok(PortalConsent::Pending)
     }
 
-    /// Session creation + bind over an existing backend (recovery path).
-    async fn create_session_and_bind(
+    /// Session creation + bind over an existing backend (recovery + gate
+    /// path; C-integration's spawned consent task owns the session and
+    /// polls it — `probe_and_bind` cannot, it drops its backend).
+    pub(crate) async fn create_session_and_bind(
         &mut self,
         shortcuts: &[PortalShortcut],
     ) -> Result<(), PortalError> {
@@ -283,6 +307,10 @@ impl PortalBackend {
                 debug!("portal: closing stale session failed (tolerated): {e}");
             }
         }
+        // A new session invalidates the previous death watcher (PR #172
+        // recovery): drop it so the gate doesn't read stale death
+        // evidence from the closed session.
+        self.session_death = None;
         let session = self
             .portal
             .create_session(CreateSessionOptions::default())
@@ -353,13 +381,81 @@ impl PortalBackend {
     }
 
     /// Portal-restart recovery: close (error-tolerant) → create_session →
-    /// rebind (PR #172 pattern). Stream termination on the Activated/
-    /// Deactivated signals is the death evidence (zbus delivers
-    /// `receive_closed` on the session the same way; both funnel into the
-    /// caller's `StreamDeath` event → this call).
+    /// rebind (PR #172 pattern). Death evidence arrives through
+    /// `watch_session_death`'s portal-name watcher (the gate maps it to
+    /// `ConsentEvent::StreamDeath` → this call).
     pub async fn rebind_all(&mut self) -> Result<(), PortalError> {
         let shortcuts = self.shortcuts.clone();
         self.create_session_and_bind(&shortcuts).await
+    }
+
+    /// Arm the death evidence the gate's consent task reacts to: a
+    /// session ends either by the portal closing its bus name (portal
+    /// restart — the §6.1 StreamDeath trigger) or an explicit Closed.
+    ///
+    /// ashpd 0.13's `Session::receive_closed` returns a stream that
+    /// borrows the session (no `+ use<>` in this release — `receive_
+    /// activated`/`receive_deactivated` do carry it, which is why the
+    /// liveness logger spawns fine), so it cannot outlive `&self` on a
+    /// spawned task. Deviation-from-plan note (the plan told implementers
+    /// to verify and cite which mechanism is used): we watch the portal
+    /// *service* presence instead — `zbus::fdo::DBusProxy::
+    /// receive_name_owner_changed` filtered to
+    /// `org.freedesktop.portal.Desktop` on our own connection. That is
+    /// exactly the PR #172 "Activated-stream termination" death evidence
+    /// the plan describes, delivered by the bus itself; a signal loss
+    /// queues one `true`. Best-effort by design (liveness evidence).
+    pub async fn watch_session_death(&mut self) {
+        if self.session_death.is_some() {
+            return; // already armed
+        }
+        let Ok(connection) = ashpd::zbus::Connection::session().await else {
+            // No session bus at all (unit tests, headless CI): never
+            // armed, `take_session_death` stays false — harmless.
+            return;
+        };
+        let Ok(dbus) = ashpd::zbus::fdo::DBusProxy::new(&connection).await else {
+            return;
+        };
+        let Ok(owner_changed) = dbus
+            .receive_name_owner_changed_with_args(&[(0, "org.freedesktop.portal.Desktop")])
+            .await
+        else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        self.session_death = Some(Mutex::new(rx));
+        tauri::async_runtime::spawn(async move {
+            let mut owner_changed = owner_changed;
+            // One item = the portal name changed owner. NameAcquired on a
+            // fresh start also fires with a non-empty new owner (portal
+            // restart recovery case), so only a *loss* (empty new owner)
+            // counts as death.
+            while let Some(signal) = owner_changed.next().await {
+                // `Optional<UniqueName>` derefs to `Option<UniqueName>`;
+                // an empty new owner = the name was released.
+                let lost = signal
+                    .args()
+                    .ok()
+                    .is_some_and(|args| args.new_owner().as_ref().is_none());
+                if lost {
+                    let _ = tx.send(true);
+                    break;
+                }
+            }
+            // Stream end (bus connection lost) is also StreamDeath.
+            let _ = tx.send(true);
+        });
+    }
+
+    /// Non-blocking read of the armed death evidence. `true` exactly when
+    /// the portal service's bus name was lost since the last check (the
+    /// gate maps it onto `ConsentEvent::StreamDeath` → `rebind_all`).
+    pub fn take_session_death(&mut self) -> bool {
+        match self.session_death.as_ref() {
+            Some(rx) => rx.lock().unwrap().try_recv().unwrap_or(false),
+            None => false,
+        }
     }
 
     /// Subscribe to the portal's Activated stream. **Log-only**: these

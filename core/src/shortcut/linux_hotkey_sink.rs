@@ -85,6 +85,16 @@ pub enum HotkeySafetyCode {
     /// binding is Blocked and the message carries the generated config
     /// line as the actionable hint.
     UnsupportedSession,
+    /// The GlobalShortcuts portal session exists but consent is not
+    /// granted yet (dialog open, dismissed, or not answered). Retryable:
+    /// the gate re-polls on a bounded timer (15 s × 10 min).
+    PortalPending,
+    /// The GlobalShortcuts portal interface is absent (xdp-wlr/cosmic,
+    /// GNOME <48, portal not running). Not retryable on this session.
+    PortalUnavailable,
+    /// A granted portal registration failed at runtime (portal restart
+    /// with failed recovery). Retryable: re-saving the binding re-probes.
+    PortalFailed,
 }
 
 /// Overall safety status reported on the `hotkey-safety-changed` event.
@@ -1527,6 +1537,54 @@ pub(crate) fn emit_gate_blocked<R: Runtime>(
             status: HotkeySafetyStatus::Blocked,
             affected_binding_ids: vec![binding_id.to_string()],
             error: Some(error),
+        },
+    );
+}
+
+/// Emit an arbitrary-code gate event (Pending/Unavailable/Failed portal
+/// states) — the code-shaped sibling of [`emit_gate_blocked`]. `retryable`
+/// drives the banner's auto-retry hint on the frontend.
+#[cfg(target_os = "linux")]
+pub(crate) fn emit_gate_error<R: Runtime>(
+    app: &AppHandle<R>,
+    code: HotkeySafetyCode,
+    binding_id: &str,
+    raw: &str,
+    compositor: &str,
+    message: String,
+    retryable: bool,
+) {
+    let error = HotkeySafetyError {
+        code,
+        binding_id: binding_id.to_string(),
+        binding: raw.to_string(),
+        compositor: compositor.to_string(),
+        conflicting_action: None,
+        message,
+        retryable,
+    };
+    let _ = app.emit(
+        SAFETY_EVENT,
+        HotkeySafetyChanged {
+            status: HotkeySafetyStatus::Blocked,
+            affected_binding_ids: vec![binding_id.to_string()],
+            error: Some(error),
+        },
+    );
+}
+
+/// Emit the gate's Healthy event for a binding whose consumption path just
+/// became verified (the portal grant). Same wire shape as the manager's
+/// Healthy payloads: no error, the affected id is the previously-blocked
+/// binding so the banner clears exactly that notice.
+#[cfg(target_os = "linux")]
+pub(crate) fn emit_gate_healthy<R: Runtime>(app: &AppHandle<R>, binding_id: &str) {
+    let _ = app.emit(
+        SAFETY_EVENT,
+        HotkeySafetyChanged {
+            status: HotkeySafetyStatus::Healthy,
+            affected_binding_ids: vec![binding_id.to_string()],
+            error: None,
         },
     );
 }
@@ -5769,6 +5827,24 @@ mod tests {
         assert_eq!(
             classify_sink_support("unknown", "whatever", false),
             HyprlandSink
+        );
+    }
+
+    /// The Batch-C portal codes serialize to the snake_case wire names the
+    /// frontend union (useHotkeySafety.ts) and the Specta regen carry.
+    #[test]
+    fn portal_codes_serde_wire_names() {
+        assert_eq!(
+            serde_json::to_string(&HotkeySafetyCode::PortalPending).unwrap(),
+            "\"portal_pending\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HotkeySafetyCode::PortalUnavailable).unwrap(),
+            "\"portal_unavailable\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HotkeySafetyCode::PortalFailed).unwrap(),
+            "\"portal_failed\""
         );
     }
 

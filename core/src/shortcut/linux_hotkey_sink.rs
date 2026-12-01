@@ -739,13 +739,19 @@ fn hyprland_binds() -> Result<Vec<HyprBind>, String> {
 }
 
 /// Same-key identity of a bind, tolerant of both wire forms. Equal
-/// modmask + mouse, and:
+/// modmask + mouse, and the same **physical key**:
 /// - code-form keys (`keycode != 0`) match a bind with the same keycode
-///   (a code bind may report `key: ""` — 0.51.1 does — so the key string
-///   is not compared there);
-/// - keysym-form keys (`keycode == 0`) match an exact keysym-name bind.
-/// Cross-representation same-key binds are resolved at classification
-/// time (see `classify_binds`).
+///   (a code bind may report `key: ""` — 0.51.1 does — or a tolerant
+///   non-empty `key` that resolves to the same position), OR a keysym-named
+///   bind whose US level-1 name resolves to the same position;
+/// - keysym-form keys (`keycode == 0`) match an exact keysym-name bind, OR
+///   a code bind whose keycode resolves to the key's position.
+///
+/// Cross-form matches are deliberately conservative (more conflicts =
+/// fail-safe; a miss would let a same-key foreign bind double-fire). On
+/// AZERTY the user's dead `bind SUPER, slash` (level-2 keysym) does not
+/// resolve to the slash position and correctly does not collide
+/// (omarchy #8603); on US layouts it does (Voxix never shadows a user bind).
 fn bind_matches(bind: &HyprBind, key: &SinkKey) -> bool {
     if bind.modmask != key.modmask || bind.mouse != key.mouse {
         return false;
@@ -755,7 +761,10 @@ fn bind_matches(bind: &HyprBind, key: &SinkKey) -> bool {
         // is not compared (0.51.1 reports `key: ""` for code binds; a
         // tolerant 0.57.x non-empty `key` is accepted when it resolves to
         // the same position or is the same name).
-        bind.keycode == key.keycode && bind.key.is_empty()
+        bind.keycode == key.keycode
+            && (bind.key.is_empty()
+                || bind.key == key.key
+                || keysym_resolves_to_keycode(&bind.key, key.keycode))
     } else {
         // Keysym-form identity: same wire form on both sides.
         bind.keycode == 0 && bind.key == key.key
@@ -877,10 +886,14 @@ fn classify_binds(binds: &[HyprBind], key: &SinkKey) -> BindClassification {
         .iter()
         .filter(|b| {
             bind_matches(b, key)
-                // The session binds by code; a keysym-named bind for the
-                // SAME physical key (US level-1 convention) is the same
-                // key family — exact sinks adopt, foreign actions conflict
-                // (conservative: matching more is fail-safe).
+                // Cross-representation same-key bind: the user's manual
+                // keysym bind on the same physical key as our code bind
+                // (or vice versa). Conservative: matching MORE conflicts
+                // is fail-safe; a miss would let a same-key foreign bind
+                // double-fire alongside our sink. On AZERTY the user's
+                // dead `bind SUPER, slash` (level-2 keysym) does not
+                // resolve to the slash position and correctly does not
+                // collide (omarchy #8603); on US layouts it does.
                 || (key.keycode != 0 && !b.mouse && keysym_resolves_to_keycode(&b.key, key.keycode))
                 || (b.keycode != 0
                     && key.keycode == 0
@@ -4564,6 +4577,13 @@ mod tests {
             arg: "/bin/true".to_string(),
         };
         assert!(bind_matches(&code_bind_051, &code_key));
+        // Tolerant shape: a 0.57.x-style non-empty `key` (resolvable same
+        // keysym) still matches the code identity.
+        let code_bind_tolerant = HyprBind {
+            key: "slash".to_string(),
+            ..code_bind_051.clone()
+        };
+        assert!(bind_matches(&code_bind_tolerant, &code_key));
         // A DIFFERENT keycode does not match even with equal modmask.
         let other_code = HyprBind {
             keycode: 60,
@@ -4588,6 +4608,83 @@ mod tests {
         };
         assert!(!bind_matches(&other_position, &keysym_key));
 
+        // Cross-representation same-key resolution (US level-1; the
+        // function takes the XKB code, evdev = xkb - 8).
+        assert!(keysym_resolves_to_keycode("slash", 61)); // evdev 53
+        assert!(keysym_resolves_to_keycode("1", 10)); // evdev 2 (omarchy anchor)
+        assert!(keysym_resolves_to_keycode("a", 38)); // evdev 30
+        assert!(keysym_resolves_to_keycode("F13", 191)); // evdev 183+8=191
+                                                         // AZERTY-style level-2 keysym (the user's dead bind): the level-2
+                                                         // name does not resolve to the same physical position -> no match.
+        assert!(!keysym_resolves_to_keycode("question", 61));
+        // Unknown names / mouse / empty never resolve.
+        assert!(!keysym_resolves_to_keycode("", 61));
+        assert!(!keysym_resolves_to_keycode("mouse:272", 61));
+        assert!(!keysym_resolves_to_keycode("slash", 0));
+    }
+
+    #[test]
+    fn classify_catches_cross_representation_conflicts() {
+        // Our identity is code-form; a foreign KEYSYM bind on the same
+        // physical key (US layout) is a conflict.
+        let code_key = sink_spec_with_mode("super+/", SinkBindMode::Code)
+            .expect("ok")
+            .expect("spec")
+            .key;
+        let foreign_keysym = HyprBind {
+            modmask: 64,
+            key: "slash".to_string(),
+            keycode: 0,
+            mouse: false,
+            non_consuming: false,
+            dispatcher: "spawn".to_string(),
+            arg: "/usr/bin/other-app".to_string(),
+        };
+        assert_eq!(
+            classify_binds(&[foreign_keysym.clone()], &code_key),
+            BindClassification::Conflict(vec![foreign_keysym.clone()])
+        );
+        // The same keysym bind as the exact SINK shape is Exact (a
+        // pre-existing keysym sink for the same physical key satisfies a
+        // code identity — it consumes and is /bin/true).
+        let keysym_sink = HyprBind {
+            dispatcher: "exec".to_string(),
+            arg: "/bin/true".to_string(),
+            ..foreign_keysym
+        };
+        assert_eq!(
+            classify_binds(&[keysym_sink], &code_key),
+            BindClassification::Exact
+        );
+        // Mirror case: our identity is keysym-form, a foreign code bind on
+        // the same physical key conflicts.
+        let keysym_key = sink_spec_with_mode("super+/", SinkBindMode::Keysym)
+            .expect("ok")
+            .expect("spec")
+            .key;
+        let foreign_code = HyprBind {
+            modmask: 64,
+            key: String::new(),
+            keycode: 61,
+            mouse: false,
+            non_consuming: false,
+            dispatcher: "spawn".to_string(),
+            arg: "/usr/bin/other-app".to_string(),
+        };
+        assert!(matches!(
+            classify_binds(&[foreign_code.clone()], &keysym_key),
+            BindClassification::Conflict(_)
+        ));
+        // A different-keycode bind never matches.
+        let other_key_code = HyprBind {
+            keycode: 60,
+            key: String::new(),
+            ..foreign_code
+        };
+        assert_eq!(
+            classify_binds(&[other_key_code], &keysym_key),
+            BindClassification::Missing
+        );
     }
 
     #[test]
@@ -4619,15 +4716,22 @@ mod tests {
             &["SUPER, code:61, exec, /bin/true".to_string()]
         );
 
-        // (conflict) A foreign same-form bind fails ensure closed with an
-        // actionable message (the cross-form same-key case lands with the
-        // dedicated conflict detection).
+        // (conflict) A foreign KEYSYM bind on the same physical key (US
+        // layout convention) fails ensure closed with an actionable message.
         let h3 = Harness::hyprland_no_monitor();
-        h3.control.set_binds(vec![conflict_bind("super+/")]);
+        h3.control.set_binds(vec![HyprBind {
+            modmask: 64,
+            key: "slash".to_string(),
+            keycode: 0,
+            mouse: false,
+            non_consuming: false,
+            dispatcher: "spawn".to_string(),
+            arg: "/usr/bin/other-app".to_string(),
+        }]);
         let err = h3
             .manager
             .ensure_for_binding("transcribe", "super+/")
-            .expect_err("same-form same-key conflict must fail closed");
+            .expect_err("cross-form same-key conflict must fail closed");
         let safety = err.safety().expect("safety");
         assert_eq!(safety.code, HotkeySafetyCode::Conflict);
         assert_eq!(

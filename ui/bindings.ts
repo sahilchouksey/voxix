@@ -500,6 +500,22 @@ async setSettingValue(key: string, value: string) : Promise<Result<null, string>
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Non-macOS twin of [`macos_permission_status_command`]. `collect_commands!`
+ * expands to `tauri::generate_handler![ident, …]` + `specta`'s
+ * `collect_functions![ident, …]` — bare idents, no per-item `#[cfg]` — and
+ * `Builder::commands` *overwrites* on repeated calls, so a cfg-gated
+ * registration line is impossible without two builders. The codebase has no
+ * precedent for a platform-split command list (checked: every
+ * `#[cfg(target_os = "macos")]` registration is a whole plugin line, not a
+ * command ident), so the platform split lives in the function bodies under
+ * one ident: on macOS this resolves to the real FFI read; elsewhere it
+ * honestly reports not-applicable (the frontend only surfaces the macOS
+ * panel on macOS).
+ */
+async macosPermissionStatusCommand() : Promise<MacosPermissionStatus> {
+    return await TAURI_INVOKE("macos_permission_status_command");
+},
 async getAvailableModels() : Promise<Result<ModelInfo[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_available_models") };
@@ -915,7 +931,23 @@ export type HotkeySafetyCode =
  * binding is Blocked and the message carries the generated config
  * line as the actionable hint.
  */
-"unsupported_session"
+"unsupported_session" | 
+/**
+ * The GlobalShortcuts portal session exists but consent is not
+ * granted yet (dialog open, dismissed, or not answered). Retryable:
+ * the gate re-polls on a bounded timer (15 s × 10 min).
+ */
+"portal_pending" | 
+/**
+ * The GlobalShortcuts portal interface is absent (xdp-wlr/cosmic,
+ * GNOME <48, portal not running). Not retryable on this session.
+ */
+"portal_unavailable" | 
+/**
+ * A granted portal registration failed at runtime (portal restart
+ * with failed recovery). Retryable: re-saving the binding re-probes.
+ */
+"portal_failed"
 /**
  * Typed, actionable safety error for a single binding.
  */
@@ -969,6 +1001,38 @@ debug_ui: boolean; supported: boolean; platform: string; session_type: string; c
 export type KeyboardImplementation = "tauri" | "voxix_keys"
 export type LLMPrompt = { id: string; name: string; prompt: string }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
+/**
+ * Grant state of one macOS permission surface (TCC-style trichotomy; the
+ * `IOHIDCheckAccess` trichotomy maps 1:1: Granted/Denied/Unknown).
+ */
+export type MacosGrant = "granted" | "denied" | "not_determined"
+/**
+ * Distinct permission surfaces for the input pipeline, reported together so
+ * the UI can explain a silently dead shortcut (tap created, keys never
+ * delivered) instead of guessing.
+ */
+export type MacosPermissionStatus = { 
+/**
+ * `AXIsProcessTrustedWithOptions` — event-tap creation.
+ */
+accessibility: MacosGrant; 
+/**
+ * `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` — KeyDown/KeyUp
+ * delivery to the tap.
+ */
+input_monitoring: MacosGrant; 
+/**
+ * `IOHIDCheckAccess(kIOHIDRequestTypePostEvent)` — enigo paste
+ * (`CGEventPost`).
+ */
+event_posting: MacosGrant; 
+/**
+ * When set, one surface is missing and the string explains the exact
+ * silent failure the user would otherwise never see (e.g. "the
+ * keyboard tap will deliver only modifier events — enable Input
+ * Monitoring"). `None` when everything needed is granted.
+ */
+degraded_mode: string | null }
 export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean; 
 /**
  * Downloadable quantizations for catalog models (empty for custom /

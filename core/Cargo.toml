@@ -213,6 +213,16 @@ zbus = { path = "crates/zbus" }
 
 [dev-dependencies]
 tempfile = "3"
+# tauri's `test` feature is empty and only compiles in `tauri::test` (mock
+# runtime), used by the linux_hotkey_sink unit tests to construct an
+# AppHandle. Declared here so release builds never see it.
+tauri = { version = "2.11.5", features = [
+  "protocol-asset",
+  "macos-private-api",
+  "tray-icon",
+  'image-png',
+  "test",
+] }
 # Isolated paste-path experiments (examples/legacy_paste.rs) reuse the exact
 # arboard + enigo stack the app pastes with.
 arboard = "3.6"

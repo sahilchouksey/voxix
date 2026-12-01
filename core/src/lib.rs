@@ -12,11 +12,15 @@ mod helpers;
 mod input;
 mod llm_client;
 /// macOS permission-surface detection (Accessibility vs Input Monitoring vs
-/// event posting). Compile-gated; the `macos_permission_status_command`
-/// registration line is owed to C-integration.
-#[cfg(target_os = "macos")]
+/// event posting). The module compiles on every platform (FFI bodies are
+/// `#[cfg(target_os = "macos")]`-gated inside; other platforms get the
+/// honest not-applicable command twin), so the `macos_permission_status_
+/// command` ident can be registered in `collect_commands!` unconditionally
+/// — that macro takes bare idents and `Builder::commands` overwrites, so a
+/// cfg-gated registration line is impossible.
 pub mod macos_permissions;
 mod managers;
+mod model_readiness;
 mod overlay;
 mod paste_tx;
 pub mod portable;
@@ -100,7 +104,7 @@ fn build_console_filter() -> env_filter::Filter {
     builder.build()
 }
 
-fn show_main_window(app: &AppHandle) {
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(main_window) = app.get_webview_window("main") {
         if let Err(e) = main_window.unminimize() {
             log::error!("Failed to unminimize webview window: {}", e);
@@ -151,6 +155,16 @@ fn should_force_show_permissions_window(app: &AppHandle) -> bool {
     }
 
     false
+}
+
+fn should_force_show_model_onboarding(app: &AppHandle) -> bool {
+    match model_readiness::validate_selected_model_ready(app) {
+        Ok(_) => false,
+        Err(reason) => {
+            log::info!("Model onboarding is required; forcing main window visible: {reason}");
+            true
+        }
+    }
 }
 
 /// Initialize the history manager, recovering from a corrupt history.db.
@@ -417,6 +431,24 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // The frontend is responsible for calling the `initialize_shortcuts` command
     // after permissions are confirmed (on macOS) or after onboarding completes.
     // This matches the pattern used for Enigo initialization.
+
+    // Own the Hyprland key-sink lifecycle: the manager must exist before
+    // `initialize_shortcuts` runs so the checked registration paths can route
+    // through it. It self-gates to Hyprland + Wayland sessions (inert
+    // elsewhere) and starts its event monitor only where the policy applies.
+    app_handle.manage(
+        shortcut::linux_hotkey_sink::HotkeySinkManager::<tauri::Wry>::new(app_handle.clone()),
+    );
+
+    // GlobalShortcuts portal consent state (GNOME 48+ / KDE Wayland, Batch
+    // C): one managed cell the gate's Portal branch uses as bookkeeping for
+    // in-flight consent polls (which bindings are Pending). Each printable
+    // registration spawns its own consent task owning its `PortalBackend`;
+    // this is the shared anchor beside the Hyprland sink manager so the
+    // bookkeeping survives across registration calls and is inspectable
+    // from any `AppHandle`.
+    #[cfg(target_os = "linux")]
+    app_handle.manage(shortcut::portal_backend::PortalGateState::default());
 
     // Set up signal handlers for toggling transcription. On Linux, SIGUSR1 is
     // deliberately not handled — it belongs to WebKitGTK's garbage collector
@@ -835,6 +867,9 @@ pub fn run(cli_args: CliArgs) {
         .commands(collect_commands![
             shortcut::change_binding,
             shortcut::reset_binding,
+            shortcut::linux_hotkey_sink::get_hotkey_sink_info,
+            shortcut::linux_hotkey_sink::apply_hotkey_sink,
+            shortcut::linux_hotkey_sink::remove_hotkey_sink,
             shortcut::change_ptt_setting,
             shortcut::change_audio_feedback_setting,
             shortcut::change_audio_feedback_volume_setting,
@@ -882,12 +917,14 @@ pub fn run(cli_args: CliArgs) {
             shortcut::voxix_keys::start_voxix_keys_recording,
             shortcut::voxix_keys::stop_voxix_keys_recording,
             commands::cancel_operation,
+            overlay::report_overlay_content_size,
             commands::get_app_settings,
             commands::get_default_settings,
             commands::set_log_level,
             commands::initialize_enigo,
             commands::initialize_shortcuts,
             commands::set_setting_value,
+            macos_permissions::macos_permission_status_command,
             commands::models::get_available_models,
             commands::models::download_model,
             commands::models::delete_model,
@@ -924,6 +961,7 @@ pub fn run(cli_args: CliArgs) {
             managers::history::HistoryUpdatePayload,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,
+            shortcut::linux_hotkey_sink::HotkeySafetyChanged,
         ]);
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds
@@ -1141,6 +1179,15 @@ pub fn run(cli_args: CliArgs) {
             // the Carbon fallback. See secure_input.rs and issue #1578.
             secure_input::init(&app_handle);
 
+            // Startup permission diagnostics (macOS): warn once when the
+            // tap would silently deliver only FlagsChanged (Accessibility
+            // granted, Input Monitoring missing — VoiceInk #735 class) or
+            // when paste injection is missing Accessibility. Same
+            // status surface as the `macos_permission_status_command`
+            // read; no prompt is ever shown.
+            #[cfg(target_os = "macos")]
+            crate::macos_permissions::log_startup_permissions();
+
             // Populate the overlay-enabled cache from initial settings so the
             // audio path (overlay::emit_levels, called ~24 Hz during recording)
             // can do a single atomic load instead of reading the Tauri store.
@@ -1167,7 +1214,8 @@ pub fn run(cli_args: CliArgs) {
             // CLI --start-hidden flag overrides the setting.
             // But if permission onboarding is required, always show the window.
             let should_hide = settings.start_hidden || cli_args.start_hidden;
-            let should_force_show = should_force_show_permissions_window(&app_handle);
+            let should_force_show = should_force_show_model_onboarding(&app_handle)
+                || should_force_show_permissions_window(&app_handle);
 
             // If start_hidden but tray is disabled, we must show the window
             // anyway. Without a tray icon, the dock is the only way back in.
@@ -1219,6 +1267,14 @@ pub fn run(cli_args: CliArgs) {
             tauri::RunEvent::Exit => {
                 if let Some(tm) = app.try_state::<Arc<TranscriptionManager>>() {
                     let _ = tm.unload_model();
+                }
+                // Stop the hotkey-sink monitor, unregister listeners, and
+                // remove process-owned Hyprland sinks (external binds are
+                // never touched). No-op where the manager was not managed.
+                if let Some(manager) =
+                    app.try_state::<Arc<shortcut::linux_hotkey_sink::HotkeySinkManager>>()
+                {
+                    manager.shutdown();
                 }
             }
             _ => {}

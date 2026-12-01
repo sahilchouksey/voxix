@@ -1,0 +1,1132 @@
+# Progress — Self-Healing Hyprland Hotkey Sink
+
+Spec: /tmp/opencode/voxix-hotkey-sink-self-heal-spec.md (delta to /tmp/opencode/voxix-model-onboarding-spec.md)
+
+## Context reads
+- [x] Both specs re-read in full (contracts locked)
+- [x] linux_hotkey_sink.rs (847L), shortcut/mod.rs (1121L), tauri_impl.rs, voxix_keys.rs, rdev_backend.rs, handler.rs, commands/mod.rs, lib.rs key regions, settings.rs/model.rs regions, secure_input.rs gate, settingsStore.ts, VoxixApp.tsx, HotkeySinkSection.tsx, en/translation.json, check-translations.ts, modelStore (pending)
+
+## CHECKPOINT (compiling, unwired) — 2026-11-28
+
+Goal reached: a coherent COMPILING checkpoint so the onboarding subagent can proceed
+independently. `cargo check -p voxix` is GREEN; zero warnings in the two changed
+files. The feature is UNWIRED (manager never instantiated; bulk initializers
+unchanged) → zero runtime behavior change.
+
+Modified in this checkpoint (only these two files):
+- `core/src/shortcut/linux_hotkey_sink.rs` (untracked, ~2890L): Parts 1–3 complete
+  - Part 3 landed: `session_type()`, free functions `get_info`/`apply`/`remove`
+    (the 3 existing tauri commands now resolve), `DiagnosticRemoveOutcome`,
+    manager methods `tracked_ownership` / `diagnostic_apply` (passive, "diagnostic"
+    reference) / `diagnostic_remove` (Owned + unreferenced + fresh-exact only).
+  - First full compile pass fixed 23 pre-existing errors: `ChangeOutcome` enum
+    moved out of impl to module scope; `HyprBind` made `pub(crate)` (was exposed
+    through `pub(crate)` items); unix-only event-socket code gated `#[cfg(unix)]`
+    (`std::os::unix::net::UnixStream`, `EventConnection`, `connect_event_socket`,
+    `next_event` stub on non-unix); `XDG_RUNTIME_DIR` `Some`→`Ok`; missing `{}`
+    format arg in verify_applied_locked; borrow restructures in `ensure_locked`
+    (tracked arm + generation capture), `release_locked`, `release_reference_only`
+    (spec/display/ownership captured before mutating); `pre.map(Ok)` in
+    `reconcile_locked`; `reclassify_locked` SinkError→HotkeySafetyError conversion;
+    `reconcile_active_shortcuts`/`check_health`/`handle_disconnect` `return None`
+    blocks restructured; `tracked_ownership` temporary lifetime; non-exhaustive
+    ownership match wildcard.
+- `core/src/shortcut/mod.rs`: Phase B minimum only — `register_shortcut_unchecked`
+  / `unregister_shortcut_unchecked` (`pub(crate)`, `&ShortcutBinding` params,
+  clones at owned-backend dispatch); `register_shortcut`/`unregister_shortcut`
+  now delegate to them (identical behavior). No routing/persistence changes;
+  bulk initializers unchanged.
+
+Verified: `cargo check -p voxix` exit 0; live runtime sink still active
+(`hyprctl binds -j` → `slash / exec / /bin/true / non_consuming:false`);
+`git status` shows only the pre-existing dirty set + these edits.
+
+Known deferred work (next session), in priority order:
+1. **CRITICAL same-id transaction defect** in `change_binding_transaction`:
+   in this codebase `change_binding` keeps `old.id == new.id`, so step 5 inserts
+   `bindings_by_id[new.id]` then `release_reference_only(&old.id)` removes that
+   SAME mapping and drops a reference from the NEW sink → new sink unbound right
+   after "success". Fix: split `ensure_locked` → `ensure_key_locked(state, spec,
+   reference, record_binding)`; new `drop_sink_reference(state, key, reference)`
+   (no by-id lookup); reimplement `release_locked` on top; delete
+   `release_reference_only`; rewrite transaction with same-effective-key skip +
+   swap-mapping-then-drop-old flow.
+2. `raw_by_id` not populated for non-sink bindings in `register_checked`/
+   `resume_binding` (shutdown would rebuild with `raw = id`).
+3. `unregister_active(state, manager, all: bool)` → explicit-id list +
+   `active_sink_ids` helper.
+4. Phase B remainder: checked register/unregister routing, per-binding
+   `init_shortcuts`, `change_binding` through the transaction, suspend/resume,
+   post_process via checked path, backend start-without-registrations.
+5. Phase C: `model_readiness.rs`, commands strict 5-step order +
+   `ShortcutsInitResult`, lib.rs `manage_state::<Arc<HotkeySinkManager>>` /
+   Exit / collect_events. (lib.rs overlaps the onboarding agent — coordinate.)
+6. Phase D: frontend defer-init + `hotkey-safety-changed` listener + banner,
+   i18n 24 locales, bindings.ts via Specta regen.
+7. Phase E: 14 Rust fake-control scenarios + command/frontend tests.
+8. Phase F: validation gates. Phase G: live 10-scenario + .deb + health gate.
+   Phase H: verification doc.
+
+## Phases
+- [x] A. linux_hotkey_sink.rs rewrite: types, HyprlandControl trait, SinkKey/SinkSpec/SinkOwnership/SinkState/DesiredSink, classification over ALL matches, is_printable_key/sink_spec, HotkeySinkManager (ensure/release/reconcile/shutdown/monitor), Specta types + event, 3 diagnostic commands routed through shared classification — FILE COMPLETE AND COMPILING; semantic defects 1–3 above remain
+- [ ] B. shortcut/mod.rs: unchecked primitives ✅ (done), checked register/unregister, per-binding init_shortcuts, change_binding_transaction, suspend/resume, post_process via checked path; backend start-without-registrations
+- [ ] C. model_readiness.rs (validate_selected_model_ready), commands/mod.rs strict 5-step order + ShortcutsInitResult, lib.rs manage/Exit/collect_events
+- [ ] D. Frontend: modelReadiness.ts + test, VoxixApp.tsx defer init + hotkey-safety-changed listener + banner, i18n 24 locales, bindings.ts regen via Specta
+- [ ] E. Rust tests: 14 fake-control scenarios + command tests + frontend test
+- [ ] F. Validation gates: scoped rustfmt/prettier, git diff --check, lint, tsc, translations, format:check, test:unit, vite build, cargo check, cargo test (temporary bind_is_default fixture patch only if needed)
+- [ ] G. Live Hyprland: 10 scenarios, .deb build (sha/mtime), askpass reinstall, health gate (port 47832, /alive, authed /v1/health, logs, no EVIOCGRAB)
+- [ ] H. Verification doc at /tmp/opencode/voxix-hotkey-sink-self-heal-verification.md
+
+## Rules
+- Preserve ALL dirty work byte-for-byte (RecordingOverlay fix etc.); never reset/stage/commit
+- Never touch /tmp/opencode/voxix-sdk-icon-test.ts
+- bindings.ts via Specta regeneration only
+- No onboarding UI in this task; no onboarding_completed write from shortcut success
+- No EVIOCGRAB/uinput; no config-file writes
+
+## SESSION LOG — 2026-11-30 (orchestrator, user AFK — autonomous mode)
+
+> NOTE (2026-11-30): the "live scenario list" below includes a data purge and compositor-level actions. User pre-authorized the full pipeline while AFK ("do everything and make sure end product is completely tested"), and a full backup is taken before any purge. Any step that would fail-closed or destroy unbacked data is skipped, not forced.
+
+User is AFK; directive: complete EVERYTHING and fully test the end product.
+Confirmed state on resume:
+- Onboarding backend + frontend: DONE, all validation green (lint/tsc/unit/translations/build), screenshots verified vs approved artboard. No leftover test hooks in source (screenshot data came from CDP-injected shim in a wiped /tmp harness, not from app code).
+- Self-heal sink: `cargo check -p voxix` GREEN, manager complete but UNWIRED; critical same-id transaction defect still open.
+- Live protection: runtime Hyprland bind SUPER+slash → exec /bin/true active (re-verify before each live step).
+- Temp spec/verification files in /tmp/opencode were wiped; _PROGRESS.md is the surviving source of truth.
+
+Autonomous plan (execute in order, log each step here):
+1. [ ] Backend agent (general): defect fixes 1–3 + Phase B remainder + Phase C remainder (lib.rs manage/Exit/collect_events — additive edits only, do not revert onboarding hunks) + Phase E Rust tests. Gates: cargo check + cargo test green.
+2. [ ] Frontend agent (general): hotkey-safety-changed listener + banner, i18n 24 locales, consume regenerated bindings. Gates: lint/tsc/unit/translations/build green; banner screenshot best-effort via vite dev server.
+3. [ ] Orchestrator validation gates (Phase F): full suite re-run.
+4. [ ] Phase G: .deb build → purge + fresh install → launch → live Hyprland scenarios (incl. hyprctl reload reconcile) → health gate (port 47832, /alive, authed /v1/health, logs, no EVIOCGRAB).
+5. [ ] Phase H: verification doc (recreate at /tmp/opencode/voxix-hotkey-sink-self-heal-verification.md; note originals were wiped).
+
+### 2026-11-30 v5 shipped: hero intro in release build + fresh install PASS
+- .deb v5: sha256 d0d4860a925e31459ab4a184174819bc84b68290c798501ce54710f358bcf390
+  (28310118 bytes). Contains: hero 4× draw → FLIP dock (once per install),
+  radio/accent instant-flip flicker fix, footer under button, README
+  Windows note.
+- Purge + state wipe + fresh install + launch. S1 PASS: onboarding gate
+  visible, /alive=200, authed /v1/health=200, 0 EVIOCGRAB/uinput, protective
+  SUPER+slash bind intact (1), onboarding pending (no settings.json).
+- Installed app now on onboarding with hero intro playing first-run.
+
+### 2026-11-30 hero logo intro (4× draw → FLIP dock, once per install)
+- User: show logo as CENTER BIG logo (4× brand) with its animation, complete,
+  then animate small into the top brand slot; play ONCE per install — on
+  reopen, onboarding appears directly (no replay).
+- HeroIntro in ModelOnboarding.tsx: 192px VxLogoGrid centered (z-scrim),
+  draw ~1.5s (84 cells @ 60 cps + swap), then FLIP-dock: measure the live
+  .voxix-onboarding-brand rect and set transform translate+scale (480ms
+  composited-only morph, WebKitGTK-safe), then onDone.
+- Once-per-install: localStorage voxix.onboardingIntroPlayed; try/catch so
+  locked storage plays every time rather than never. Shell masks panel
+  content (data-intro-masked, opacity-only) until docked; noBrand screens
+  (checking) never show the intro.
+- Gates: tsc 0, lint 0, unit 47/47, build 0.
+
+### 2026-11-30 v4: radio flicker fix + footer position + README note + fresh install
+- User: switching models flashed the PREVIOUS row's selected state briefly.
+  Cause: 140ms background-color transition on rows — WebKitGTK repaints a
+  transitioning row one frame late. Fix: selection flips are INSTANT (no
+  background transition on rows/indicator dots; accent ::before keeps its
+  composited opacity fade; removed duplicate :checked rule).
+- Footer ("Models run locally.") moved INSIDE actions block on choose
+  screen: right-aligned directly under the Install button; actions column
+  flex-direction column. Other screens' footers unchanged (centered).
+- README: removed inline "(though it has not yet been fully tested)"; added
+  end note: "Windows is not tested… expect rough edges there."
+- Gates: tsc 0, lint 0, unit 47/47, build 0.
+- .deb v4: sha256 65164f98e700b76f443477f753871e4afea223e03808361b9425d0421f9de565
+  (28309948 bytes). Purge + state wipe + fresh install + launch done.
+- S1 (fresh boot) PASS: onboarding gate forced window visible, /alive=200,
+  authed /v1/health=200, 0 EVIOCGRAB/uinput hits, manual protective
+  SUPER+slash bind intact (count=1), no settings.json yet (onboarding
+  pending — correct for fresh state).
+
+### 2026-11-30 FINAL: animated grid everywhere on onboarding + release .deb v3
+- User: "only show the animated one on loading screen + onboarding."
+- Brand component now renders VxLogoGrid unconditionally (48px) — error/
+  failure/progress screens no longer show the static SVG. Loading screen
+  stays the 112px grid. Static VxLogo remains only inside VxLogoGrid
+  (final swap + reduced-motion) and 20px sidebar chrome.
+- Gates: tsc 0, lint 0, unit 47/47, build 0.
+- Release .deb v3 rebuilt AFTER final UI: sha256
+  f77a0f62b1e19736376b02a3d894618ce46458bbc872749ca0fd6345525b8715,
+  28309922 bytes. Supersedes v2 (25c8b4bc…, 28308184 bytes).
+- Next: purge + fresh install (backup exists at /tmp/opencode/
+  voxix-state-backup-20261130-063727.tar.gz), S1–S10 live scenarios,
+  end-user install doc, delete sudo askpass files at pipeline end.
+
+### 2026-11-30 VX draw: random in-letter order, both letters concurrent
+- User (after approving stroke-flow look): "paint random on both starting
+  at the same time."
+- Added vxRandomQueues(seed): each letter's stroke cells shuffled seeded
+  (Fisher–Yates, seed + letter*0x9e37); pens still start together and pop
+  ink randomly within their letter; shorter letter speeds up (target =
+  elapsed/plannedMs * longest) so BOTH finish together. Hard ink flips kept;
+  per-letter pen tip rides the newest cell; plannedMs = longest/30 cells/s.
+- Gates: tsc 0, lint 0, unit 47/47, build 0.
+
+### 2026-11-30 VX draw style: both letters start together, continuous flow
+- User: both characters must start at the SAME time; stroke must flow
+  continuously (2–3 cell tip = flowing ink), no brief breaks between draws.
+- VX_STROKES restructured to TWO pens starting concurrently:
+  pen 0 = V (one continuous down-up stroke, 40 cells), pen 1 = X
+  (backslash → slash, no lift, 44 cells). No LIFT pauses; 30 cells/s each
+  → both finish ≈1.3–1.5s. Two pen tips (one per letter) at leading edges.
+- Coverage verified: 84/84 cells, none extra (also caught a real bug: one
+  V-taper run pushed into the X stroke + a leftover empty 3rd stroke slot —
+  tiling test now guards this permanently).
+- Gates: tsc 0, lint 0, unit 47/47, build 0.
+
+### 2026-11-30 VX reveal → handwriting draw (user: "paint like VX written by hand")
+- User: cells must flip to 100% ink instantly (no per-cell opacity ramps);
+  animation should read as DRAWING "VX" like handwriting, slowly.
+- Rewrote reveal: VX_STROKES = 4 pen runs in handwriting order — V down
+  (left arm→taper→point), V up (point→right taper→arm), X backslash
+  (top-left→center→bottom-right), X slash (bottom-left→center→top-right).
+  Verified tiling: 84/84 painted cells, none outside, none double-inked
+  (X crossing retrace lays no new ink — matches handwriting).
+- Driver: ONE pen, sequential strokes, 55 cells/s (~1.9s total incl. 140ms
+  pen-lift pauses between strokes), single brighter pen-tip cell leads the
+  active stroke. Hard opacity flips only; no CSS transitions on cells.
+- Cleanup: removed dead vxEvenPaintOrder/vxStrokeRanks/cellDelay/timing
+  consts; seed no longer affects the drawing (pure geometry). Tests updated:
+  stroke tiling invariant (84 exact), single tip, seed-independent markup;
+  47/47 pass. Gates all 0.
+- Recording verification blocked: dev-preview default change re-entered the
+  checking gate (HMR reload interplay), window showed formed logo only —
+  temp change reverted; user verifies live via Developer → VX logo reveal.
+
+### 2026-11-30 VX grid reveal ROOT CAUSE fixed (rankOf index bug) + logo dev tab
+- Symptom chain: reveal ramps to ~31% ink then freezes OR completes with 62%
+  ink then "replaced by bigger static logo"; formed never fired.
+- Diagnosed by RECORDING the live window (wf-recorder @30fps, frame-stepped
+  lit-pixel series) + on-screen probe (done/total, formed, lastRAF vs probe
+  time). rAF was ALIVE (lastRAF within 13ms of probe) — not compositor
+  throttling, not layer churn, not WebKitGTK. Pure JS indexing bug:
+  rankOf is keyed by CELL ID (grid position), but the rAF loop and JSX
+  indexed it with the LIST POSITION k → most cells got undefined rank →
+  NaN delay → NaN step → `if (step>0)` never true → cells frozen; NaN<1
+  was false so pre-clamp code counted them done → formed fired early with
+  62% ink → crisp SVG "popped bigger". Post-clamp, NaN<1 false → allDone
+  never true → formed never fired → permanent 31% freeze.
+  78/252 (3×26) and 31%/62% ink ratios all match the painted-ID<84 count.
+- Fix: index rankOf by cell ID: cellDelay(rankOf[painted[k]], …) and
+  data-rank={rankOf[cell]}. Verified by re-recording: smooth 0→4116 ramp,
+  done=252/252, formed=true, clean cycles.
+- Kept: clamped incremental tween (stall-proof), rAF driver, uncover swap
+  (SVG under mosaic, one-directional fade), size snap to 16-multiples
+  (44→48 brand blur fix).
+- Added Developer tab entry "VX logo reveal" (id vxlogo): sandbox with
+  48/112/27(snap-demo) grid sizes + static SVG + Replay; i18n keys
+  developer.sandboxStatic/sandboxReplay added to 24 locales.
+- Recording-time temp changes (forced preview default, auto-replay, probe
+  UI, __lastRAF) REVERTED. Gates: tsc 0, lint 0, unit 46/46, trans 0, build 0.
+
+### 2026-11-30 VX grid logo WebKitGTK flicker fix (rAF driver)
+- User: paint distribution correct, but rendering "flickery, not smooth" in
+  the app (Chromium lab was smooth).
+- Root cause: per-cell CSS animations (84 elements) each get promoted to
+  compositor layers in WebKitGTK's DMABUF pipeline → layer churn flickers on
+  Hyprland. Harness snapshots were clean because get_snapshot renders via the
+  software path, not the window's compositor.
+- Fix: component animation core rewritten to ONE requestAnimationFrame loop
+  writing cell opacity directly (easeOutCubic per cell, watchdog at 2.5×
+  total). CSS: cells have NO animation/transition/will-change/transform;
+  formed-state crossfade kept on container-level layers only.
+  Lab page updated to the identical rAF driver.
+- Gates: tsc 0, lint 0, unit 46/46, build 0.
+
+### 2026-11-30 VX grid logo finalized (user approved)
+- User: "animation looking good in web but only happening on top of VX" →
+  root-caused with data: row-major Fisher–Yates + mulberry32 opening draws
+  clumped first 30% of ranks into rows 2–5 (top of mark); rows 8+ got zero
+  early cells. Fix: vxEvenPaintOrder — 4 horizontal bands, seeded shuffle per
+  band, round-robin interleave; whole mark paints concurrently.
+- Lab page bug found via CDP probe: mosaic root was 0×0 (sized outer wrapper
+  not the grid root; children absolute) → cells painted at zero size, only
+  final SVG visible. Fixed root size; CDP probe now reports cell 7×7 =
+  112/16 (one logo pixel), burst frames show full-mark reveal.
+- Mirror geometry locked: VX_GRID 32→16, one cell = one mark unit; finished
+  mosaic pixel-identical to VxLogo; event-driven swap (last-rank
+  animationend) + 2.5× watchdog; ghost opacity 0.
+- Applied everywhere big: checking 112 (was), About tab 48 (now grid),
+  onboarding brand 44 animated on choose screen. Sidebar 20px chrome static.
+- Removed voxix-boot-breathe (competed with mosaic; would hit reduced-motion
+  SVG path). Reduced-motion guard now dots-only.
+- Gates: tsc 0, lint 0, unit 46/46, translations 0, build 0.
+- WebKit inspector: WEBKIT_INSPECTOR_SERVER=127.0.0.1:9223 (9222 squatted by
+  user's Chrome). Lab: /tmp/opencode/vxgrid-lab.html @ :8917 (hard-refresh).
+
+### 2026-11-30 VX grid logo reliability fix (user: "not 10% reliable")
+- User symptoms: dim VX appears first; whole-logo snap mid-reveal; unstable.
+- Root causes found:
+  1. Swap used a 1200ms setTimeout → when the webview throttles timers
+     (occluded window, busy main thread) the timer fired mid-reveal and
+     crossfaded to the crisp logo over a half-painted grid ("applies to
+     entire logo immediately").
+  2. .voxix-vxgrid-final ghost at opacity 0.09 read as "dim skeleton first".
+- Fixes:
+  1. Swap is now event-driven: each cell reports data-rank; the LAST rank's
+     animationend triggers setFormed(true). Watchdog fallback at 2.5× span
+     in case animationend is swallowed. Cells' animation keeps `both` fill
+     (paint once, hold) — cannot replay or skip.
+  2. Ghost now opacity 0 — the mosaic is the only reveal; the crisp SVG only
+     appears after the last cell lands.
+- Gates: tsc 0, lint 0, unit 46/46, build 0.
+- TODO(user test): replay via Developer → Checking screen; watch 3-4 plays.
+- ui/voxix/VxLogoGrid.tsx (COMPLETE, 151L): VX_BLOCKS parsed from the real
+  VxLogo path (no bitmap to drift); vxCellMap (32×32, 2× the 16-unit mark
+  grid so block edges land on cell boundaries); mulberry32 seeded PRNG +
+  Fisher-Yates vxPaintOrder (deterministic sequence, random-feeling order);
+  per-cell 260ms paint w/ delays spread over 940ms; crossfade to crisp SVG
+  at FORMED_AT; prefers-reduced-motion → plain SVG immediately.
+- ModelOnboarding.tsx: Choose screen Shell animatedBrand (grid brand 44px);
+  Checking screen: Shell flow noBrand + VxLogoGrid size 112 (small top
+  brand removed per user; big grid logo is the brand) + status dots kept.
+- theme.css: .voxix-vxgrid* scoped styles + reduced-motion guards.
+- Orchestrator added: nothing else missing — agent had even wired
+  animatedBrand; only VxLogoGrid.test.tsx was absent (agent actually HAD
+  written it as VxLogoGrid.test.tsx; my duplicate vxLogoGrid.test.tsx
+  collided on case-insensitive lookup → TS1149; removed mine, kept agent's
+  superior version that cross-checks SVG path ↔ VX_BLOCKS via SSR markup).
+- Gates: tsc 0, lint 0, unit 46/46 (5 new grid tests), translations 0, build 0.
+- Live verify: grim burst /tmp/opencode/vxgrid-live{1,2,3}.png during reveal.
+
+### 2026-11-30 VX grid logo reliability fix (user: "not 10% reliable")
+- agent died (daily quota); did the work inline:
+- ui/voxix/modelIcons.tsx: shared providerIcon/ProviderIcon extracted from
+  ModelSection (single source; ModelSection imports it now)
+- ModelOnboarding: OptionRow component (radio + provider icon + name/hint +
+  size); ranked rows use it; resolveExtraModels + expandable "All models
+  (N)" disclosure replaces the compare table; selectable = ranked + extras
+- ranked slot 2: Nemotron → Cohere Transcribe ("Highest accuracy multilingual")
+- theme.css: brand centered + logo 44 (no wordmark); option grid 4 cols with
+  icon cell; smoother selected/hover states; base bg/shadow use rgba(255,255,255,0)
+  bases so only alpha animates (WebKitGTK white→black interpolation flicker);
+  accent bar moved to composited ::before opacity (inset box-shadow repaints
+  flicker); Install button: right-aligned, width 50%, min 180px; all-models
+  disclosure styles; focus rings killed on details/summary/labels (unexpected
+  blue ring in recording f060)
+- DeveloperTab (NEW, dev/debug only): sidebar Developer entry (DevIcon
+  flask) gated by import.meta.env.DEV || settings.debug_mode; lists Onboarding
+  + Checking/reload screens; DevPreviewFrame with floating Back button
+  (voxix.developer.back → modelOnboarding.back i18n); dispatches
+  voxix:dev-preview events; VoxixApp gate render override- i18n: allModels/languageCount_{one,other}/back added to 24 locales;
+  recommendation.nemotron→cohere; developer.note added then removed (keep
+  minimal per user)
+- Gates after each step: tsc 0, lint 0 (fixed literal-string "Back" error via
+  i18n), translations 0, unit 41/41, build 0
+- Recording-based verification: wf-recorder installed; ydotool/wtype clicks
+  failed; CDP harness in /tmp/opencode/cdp-*.mjs works (needs full shim incl.
+  plugin:os|locale + __TAURI_OS_PLUGIN_INTERNALS__; app errors at
+  modelReadiness derive without it). Real WebKitGTK flicker verification
+  still needs human clicks in the dev app (user is testing live).
+- USER: testing onboarding flicker personally in dev window; dev window
+  bounced back to Settings (model now selected); Developer tab visible.
+- Fresh install launched: S1 PASS — onboarding gate shown ("Model onboarding is
+  required; forcing main window visible"), zero shortcut init calls, /alive +
+  authed /v1/health ready:true. The SUPER+slash bind present in hyprctl is the
+  orchestrator's manual protective bind, not the app's.
+- Screenshots: /tmp/opencode/voxix-fresh-onboard3.png (full onboarding screen).
+- USER FEEDBACK (semi-AFK, live): 4 issues on the onboarding screen:
+  1. Install button alignment/spacing/padding wrong (floats bottom-right,
+     icon/text cramped)
+  2. Selection toggle experience not smooth
+  3. Want an expandable ALL-models list so users can browse/choose the full
+     catalog (not just 3 ranked rows)
+  4. Use the same per-model provider icons as the model list dialog
+     (ModelSection.tsx providerIcon)
+  Plus: remove "voxix" wordmark next to VX logo; bigger logo, top-center.
+- → UI polish agent launched (general, ui-only scope). After it lands:
+  rebuild .deb, reinstall, re-verify S1-S3, then hand to user for onboarding
+  walkthrough. NOTE: fresh-install state (no models) was consumed for these
+  screenshots; a re-purge is needed before final user acceptance so they see
+  the true first-run gate with the polished UI.
+- USER DECISION: run the DEV version for review until finalized; only ask for
+  a release .deb + end-user install experience/quirks doc when everything is
+  final. Setup done: vite dev server :1420 (bun run dev) + debug backend
+  (LD_LIBRARY_PATH=core/target/debug/build/transcribe-cpp-sys/f5bbde526eb2909d/out/lib
+  ./core/target/debug/voxix --debug). Installed app stopped; fresh-install
+  state preserved (onboarding still pending, no model installed). Dev window
+  shows the onboarding gate live with hot reload.
+- Both agents DONE; orchestrator independently verified cargo test (264 lib + integration, 0 fail) and frontend gates (41/41).
+- bindings.ts regenerated: debug run needs CARGO_MANIFEST_DIR set at runtime (`CARGO_MANIFEST_DIR=$PWD/core LD_LIBRARY_PATH=core/target/debug/build/transcribe-cpp-sys/f5bbde526eb2909d/out/lib core/target/debug/voxix --list-models`). hotkeySafetyChanged event + 4 types now exported; frontend local View type matches exactly.
+- Post-regen gates re-run: tsc 0, unit 41/41, build 0.
+- .deb v1 built 06:04 BEFORE bindings regen → superseded. FINAL .deb: sha256
+  25c8b4bc114c4a6e2f89edf6a8ddf1f78c0a004fde58c2e5a474e996966e4dae, mtime
+  2026-11-30 06:37, 28308184 bytes (bun run build:deb, includes regen'd bindings).
+- Runtime sink bind was GONE on re-check (app restarted since 11-28: pid 3354350 → 111308; nothing recreates the bind yet because the manager is unwired). REAPPLIED: `hyprctl keyword bind 'SUPER, slash, exec, /bin/true'` → verified non_consuming:false. This is a live reproduction of the exact failure mode the feature fixes.
+- IMPORTANT for Phase G: re-verify the bind before/after every live step; the old app instance does not maintain it.
+- Packaging commands: `bun run build:deb` (tauri build --bundles deb), `bun run install:deb` (apt install ./core/target/release/bundle/deb/*.deb).
+- Health gate endpoints: port 47832, /alive, authed /v1/health.
+- Health-gate token: `state/gui-client.json` .token (Bearer); service-auth.json has no raw token.
+- Installed package: voxix 0.1.0 amd64 from /usr/bin/voxix; identifier dev.xix3r.voxix.
+- Live scenario list for Phase G (post-install, each with bind verify):
+  1. Fresh launch → app starts in onboarding; NO SUPER+slash listener registered (verify: hyprctl binds has no voxix sink BEFORE model ready; hotkey does not trigger Voxix but '/' may type — acceptable during gate).
+  2. Complete onboarding (install Canary 180M Flash 208MB smallest) → listener registers ONLY after verify-applied sink exists; bind present with non_consuming:false.
+  3. Super+/ press → exactly one Pressed/Released event pair in logs, no '/' in focused input, no double-trigger.
+  4. `hyprctl reload` → configreloaded>> → logs show fail-closed: listener disabled → sink recreated+verified → re-enabled; bind present after; '/' does not leak; hotkey still triggers.
+  5. `hyprctl keyword unbind SUPER,slash` (simulated wipe) → within health-check window (≤60s) or on next reconcile the bind is restored by the app (process-owned).
+  6. Restart app with model ready → normal startup, no onboarding, sink re-ensured at init.
+  7. `hyprctl keyword bind 'SUPER, slash, exec, /bin/true'` conflict case → app must NOT overwrite user bind; safety event/banner; our bind stays ours (verify ownership classification).
+  8. Graceful exit → owned sink removed on exit, external/adopted sinks left alone; after exit bind gone but hotkey inert (no listener).
+  9. No EVIOCGRAB anywhere: grep logs + no /dev/input grabs by voxix pid.
+  10. Health gate: pm2-equivalent n/a → check /alive, authed /v1/health, port listener, log tail.
+- Fresh-install purge plan (ONLY after user-facing approval gate is impossible — user AFK authorized full pipeline; data purge = models/downloads/history): backup ~/.local/share/dev.xix3r.voxix to /tmp/opencode/voxix-state-backup-<ts>.tar.gz, then apt purge voxix + rm -rf state dir, install new .deb, launch. Backup preserves everything for restore.
+Rules inherited: no git reset/stage/commit; preserve overlay/onboarding dirty work; bindings.ts Specta regen only; runtime hyprctl binds only, process-owned.
+
+## Frontend agent log — 2026-11-30 (hotkey-safety-changed banner, task 2)
+
+Payload verified against `core/src/shortcut/linux_hotkey_sink.rs:126-146` (read-only):
+`HotkeySafetyChanged { status: "healthy"|"recovering"|"blocked", affected_binding_ids: string[], error: Option<HotkeySafetyError> }` where the error is `{ code, binding_id, binding, compositor, conflicting_action, message, retryable }` — i.e. `binding` (not `binding_raw`) and `retryable` (not `recoverable`). Consumer written against a local minimal TS type in `ui/voxix/useHotkeySafety.ts` (snake_case wire values, serde `rename_all`); `ui/bindings.ts` NOT touched (Specta regen later swaps the local type out).
+
+Files created:
+- `ui/voxix/useHotkeySafety.ts` — hook + local event types + pure `classifyHotkeySafety` helper. Listener registered immediately (same sync-throw guard as the `recording-error` listener) so events firing behind the onboarding gate are not dropped; `healthy` clears any shown notice; malformed payloads degrade to no notice.
+- `ui/voxix/HotkeySafetyBanner.tsx` — dismissible non-blocking banner: title + backend `message` + retry hint only when `retryable`; returns `null` when no notice is active (never an empty box); `role="status"`/`aria-live="polite"`; dismiss via existing `.voxix-icon-btn`.
+- `ui/voxix/useHotkeySafety.test.ts` — 8 tests: pure classification (blocked/recovering/healthy/malformed) + banner markup via `react-dom/server` with a real i18n instance carrying the production strings (renders on event with title+message+hint+`data-retryable`, non-retryable omits hint, no event renders nothing, dismiss-to-null hides). Event bridge mocked (`@tauri-apps/api/event`), hook itself mocked for markup tests so the real `classifyHotkeySafety` is tested unmocked.
+
+Files edited (additive only):
+- `ui/voxix/VoxixApp.tsx` — one import + `<HotkeySafetyBanner />` mounted at the top of the `voxix-content-wrap` div inside `VoxixMain` (the ready branch only; onboarding gate render-return block at ~line 154 preserved byte-for-byte). `git diff` on this file shows only those hunks from me; all other hunks are the pre-existing uncommitted onboarding work.
+- `ui/voxix/theme.css` — appended `.voxix-hotkey-safety*` block (orange warning card idiom matching `.voxix-onboarding-error`; theme vars `--voxix-orange`, `--space-*`, `--text-*`, `--weight-*`; rgba tints per existing precedent, no new colors invented).
+- `ui/i18n/locales/{en + 23 others}/translation.json` — new `voxix.hotkeySafety.{disabledTitle,retryHint,dismiss}` with identical English values in all 24 locales (parity requirement; same values as the onboarding roll-out pattern). Round-trip verified byte-stable: 1368 insertions, 0 deletions across the 24 files (the visible `modelOnboarding` hunks in the diff are pre-existing uncommitted work, untouched).
+
+Gate results (all exit 0, re-run after final prettier pass):
+- `bun run lint` → 0
+- `bunx tsc --noEmit` → 0
+- `bun run test:unit` → 0 (41 pass, 0 fail, 95 expect calls, 3 files)
+- `bun run check:translations` → 0 ("All 23 languages have complete translations!")
+- `bun run build` → 0 (tsc && vite build)
+- Prettier: only created/edited files formatted (`--write` on the 3 new files; `--check` clean on all touched files incl. all 24 locales). No repo-wide format.
+
+Constraints honored: no Rust/core files touched; `ui/voxix/ModelOnboarding.tsx`, `ui/stores/modelReadiness.ts`, `ui/stores/modelStore.ts` untouched (verified via `git status`); no hand edits to `ui/bindings.ts`; no commits/staging.
+
+Note for the Specta regen: when `ui/bindings.ts` gains the real `HotkeySafetyChanged`, replace the `*View` interfaces in `useHotkeySafety.ts` with the generated types (field names match, so it is a drop-in swap; `classifyHotkeySafety` needs no change).
+
+
+## Backend agent log
+
+### Milestone 1 — defects 1–3 (2026-11-30)
+1. **same-id transaction defect FIXED**: `ensure_locked` split into
+   `ensure_key_locked(state, &spec, raw, reference, record_binding)` (keyed core)
+   + thin per-binding `ensure_locked` wrapper; new
+   `drop_sink_reference(state, key, reference)` drops references **by key**
+   (no `bindings_by_id` lookup); `release_locked` reimplemented on top of it;
+   `release_reference_only` deleted. `change_binding_transaction` rewritten:
+   same-effective-key skip (both `Ok(None)` counts as same), mapping swap
+   BEFORE old-key reference drop, old key captured before the swap,
+   `record_binding=false` during in-transaction ensures (mapping written
+   explicitly at step 5), rollback restores old key mapping explicitly.
+2. **raw_by_id defect FIXED**: `register_checked` and `resume_binding` now
+   insert `raw_by_id[id] = current_binding` on success (non-sink bindings
+   included); `shutdown` skips unknown ids instead of unregistering a garbage
+   `id`-shaped binding string.
+3. **unregister_active FIXED**: signature is now `(state, manager, ids:
+   Vec<String>)` with `active_sink_ids(state)` helper. Also fixes two latent
+   fail-open bugs: the query-failed reconcile branch previously passed
+   `all=full` (targeted reasons would leave listeners registered with
+   unverifiable sinks); step 1 previously unregistered ALL active listeners
+   even for targeted reconciles (healthy bindings stayed unregistered after
+   the pass). Query-failed now always fails closed; targeted reconciles only
+   touch their target ids.
+
+Verified: `cargo check -p voxix` exit 0, 18 pre-existing warnings, ZERO in
+linux_hotkey_sink.rs. No other files touched.
+
+### Milestone 2 — Phase B + C complete (2026-11-30)
+
+**Files changed by this agent** (all other dirty files pre-existing, verified
+via d651298/e741b2b stash-snapshot diff audit; agent never ran git
+reset/stage/commit/checkout except stash push/pop pairs restored immediately):
+- `core/src/shortcut/linux_hotkey_sink.rs` (untracked): defect fixes 1–3,
+  runtime-generic manager (`HotkeySinkManager<R: Runtime = Wry>`), `new()`
+  Wry-only, traits `ShortcutRegistrar<R>`/`SafetyEmitter<R>` dyn-compatible,
+  14 unit tests w/ fake control/registrar/emitter on `tauri::test` mock app +
+  store plugin.
+- `core/src/shortcut/mod.rs`: `sink_manager()` helper (try_state + applies()
+  gate), `register_shortcut_checked`/`unregister_shortcut_checked`, checked
+  routing for suspend/resume_all_shortcuts + post_process toggle,
+  `change_binding` command routed through `change_binding_transaction`
+  (Complete/Degraded/Err mapped to BindingResponse), bulk init no longer
+  skips sink/rdev startup on registration failure.
+- `core/src/shortcut/tauri_impl.rs` + `voxix_keys.rs`: per-binding init via
+  `register_shortcut_checked` (fail-closed); voxix_keys manages
+  VoxixKeysState BEFORE the registration loop (checked path resolves it).
+- `core/src/settings.rs`: `get_settings`/`write_settings`/`get_bindings`/
+  `get_stored_binding` generic over `R: Runtime` (StoreExt is already
+  generic; zero behavior change).
+- `core/src/lib.rs` (ADDITIVE): manage `HotkeySinkManager::<Wry>::new` in
+  `initialize_core_logic` before shortcut init; `HotkeySafetyChanged` in
+  `collect_events!`; `RunEvent::Exit` calls `manager.shutdown()` via
+  try_state (mirrors TranscriptionManager pattern). Onboarding hunks
+  untouched.
+- `core/Cargo.toml` (dev-deps): `tauri/test` feature (empty feature, gates
+  `tauri::test` module only) for the mock-runtime unit tests.
+- `core/src/service/models.rs` + `core/tests/service_m{1,2,3,5}.rs`: sanctioned
+  fixture patch — `bind_is_default: false` added to test `ServiceConfig`
+  initializers (field was added to ServiceConfig without updating fixtures;
+  it broke ALL of `cargo test -p voxix`, including the new sink tests).
+
+**BUG FOUND & FIXED beyond the plan**: `is_printable_key` had the `len()==1`
+early return (`is_ascii_alphanumeric`) shadowing the punctuation list — every
+punctuation token IS single-char, so `/` `.` `,` etc. were classified
+non-printable and would never get a sink (would have silently kept the
+SUPER+/ leak the feature exists to prevent). The branch now accepts
+alphanumeric OR the mapped punctuation. Caught by `ensure_applies…` test:
+`ensure_for_binding("super+/")` returned a noop receipt.
+
+**Phase B remainder status**: checked routing DONE (register/unregister/
+suspend/resume/post_process/init/change_binding); backend start-without-
+registrations DONE (rdev `start()` was already thread-spawned; bulk init
+failures no longer skip sink+rdev startup).
+**Phase C remainder status**: DONE (lib.rs manage/collect_events/Exit —
+`model_readiness.rs` and the commands-side readiness gate already existed).
+**Phase E status**: DONE — 14 scenarios green:
+unaffected-platform noop, ensure creates+verifies, adopt external (never
+removed), conflict refuses (fail-closed), configreloaded reconcile
+(re-apply + re-register + Healthy), disconnect fail-closed → reconnect
+restore, same-id transaction regression (new sink stays bound, old released),
+different-key rollback on old-unregister failure (old sink restored),
+diagnostic_remove matrix (external/referenced/non-exact refused, owned+
+unreferenced+exact removed), listener-failure releases created sink,
+health-check heal, shutdown owned-vs-external, raw_by_id non-sink recording.
+
+**Gates**:
+- `cargo check -p voxix` → exit 0; warning JSON diff vs true-HEAD baseline:
+  22 → 22, the only file-attributable change is pre-existing
+  `voxix_keys.rs unused import get_settings` (cfg-gated) disappearing;
+  ZERO warnings in touched files.
+- `cargo test -p voxix` → exit 0; 264 lib tests (14 new) + 5 integration
+  suites, 0 failures.
+- `rustfmt --edition 2021 --check` on all 6 edited files → clean.
+- `cargo fmt -p voxix --check` → clean (whole tree, informational only).
+- `git diff --check` → clean.
+- `git stash list` → 0 (all audit snapshots popped; nothing left behind).
+
+**Notes for orchestrator/frontend**:
+- bindings.ts regenerates via Specta on the next debug run (do not hand-edit;
+  `HotkeySafetyChanged` is now in collect_events! so the event type will
+  appear).
+- `initialize_shortcuts` signature remains `Result<(), String>` (frontend
+  contract unchanged; safety events are the UI surface).
+- Sink registration is now only reachable post-model-readiness because
+  `initialize_shortcuts` (frontend-deferred) is the sole entry to
+  `shortcut::init_shortcuts`; `actions.rs` transcribe start also gates on
+  `validate_selected_model_ready` (pre-existing hunk).
+- Live runtime bind SUPER+slash → exec /bin/true still present in the fake
+  compositor (`hyprctl binds -j`) — untouched, process-owned removal only.
+
+### Milestone 3 — Phase E COMPLETE, all gates green (2026-11-30)
+
+All tasks from the backend directive are done: defects 1–3, Phase B remainder,
+Phase C remainder, Phase E tests. Gates: cargo check exit 0 (no new warnings
+in touched files), cargo test -p voxix exit 0 (264 lib + integration suites,
+0 failed), scoped rustfmt clean, git diff --check clean, git stash list 0.
+Frontend work needed: consume the Specta-regenerated bindings
+(`HotkeySafetyChanged` event + `ChangeOutcome`/`EnsureReceipt` types if
+exposed); banner + 24-locale i18n per Phase D.
+
+
+
+## VX grid swap stability agent log (2026-11-30)
+
+**Problem.** The mosaic→SVG swap was a simultaneous two-way crossfade: cells
+container faded 0→(out) while `.voxix-vxgrid-final` faded 0→1 over 240ms. On
+WebKitGTK (transparent Tauri window, DMABUF compositor, Hyprland) each
+opacity-transitioning layer gets its own composited surface; two stacked
+surfaces animating opacity in opposite directions can land frames out of
+phase, showing through each other — the "replaced by static logo" pop. The
+removed `visibility:hidden` (discrete flip) was a second pop source, already
+fixed at 5:11 PM.
+
+**Research.**
+- Tauri #9220 (webkit2gtk+transparency+compositor flicker, Hyprland, DMABUF
+  noted) and #9278 (WebKitGTK 2.38 image flicker class): flicker lives in the
+  compositor layer promotion on transparent windows, not in JS logic.
+- CSS Animations spec (w3.org/TR/css-animations-1): animated opacity is
+  treated as will-change — i.e., layer promotion; confirms minimizing
+  simultaneously-animating stacked layers.
+- Search integrations were rate-limited (HTTP 402); GitHub API issue search
+  used instead.
+
+**Mechanism chosen (one-directional uncover).** The crisp SVG mounts UNDER the
+mosaic (DOM order, no z-index) at opacity 0 during the reveal (cells are the
+only visible thing — a visible ghost was previously rejected by the user). At
+`formed`: `.voxix-vxgrid-final` snaps to opacity 1 with NO transition, in the
+same style recalc that starts the mosaic's single 240ms fade to 0. The snap is
+masked by the fully-opaque, pixel-identical mosaic, so nothing visible changes
+at that instant; exactly one layer animates, one direction. No visibility or
+display toggles at any point.
+
+**Files changed.**
+- ui/voxix/VxLogoGrid.tsx — final SVG first in DOM (under cells); swap
+  rationale documented in the effect comment.
+- ui/voxix/theme.css (~1800) — `.voxix-vxgrid-final` no transition, opacity
+  flips on `[data-formed]`; only `.voxix-vxgrid-cells` carries the 240ms fade.
+- ui/voxix/VxLogoGrid.test.tsx — new invariant: final markup precedes cells
+  markup (final-under-mosaic). 46/46 tests green.
+- /tmp/opencode/vxgrid-lab.html and /tmp/opencode/wk-repro.py — ported to the
+  identical mechanism (lab CSS + DOM order + rAF driver; harness embedded HTML
+  updated from old CSS-animation version).
+- Harness verification: 12 WebKitGTK snapshots, lit-pixel count monotonic
+  0→4116, no dip at swap (software path: logic only, not compositor flicker).
+
+**Gates.** bunx tsc --noEmit = 0; bun run lint = 0; bun run test:unit = 0 (46
+pass); bun run check:translations = 0; bun run build = 0. (First tsc/build run
+failed on an expect matcher outside the project's restricted type; rewritten
+with plain boolean compare — no test weakened.)
+
+**What the user should see live (HMR).** Developer → Checking replays; About
+tab 48px; onboarding choose-brand 44px: cells dissolve in over ~1.2s, then the
+mosaic fades away in one smooth uncover — no flash, no static-logo pop. If any
+residual flicker remains it is now confined to the single cells-container
+fade; next lever (NOT applied) would be removing that fade too (instant
+remove after formed) at the cost of a harder cut.
+
+## Replay plumbing agent log
+
+**Problem.** Developer → Model onboarding → Replay unmounted the ENTIRE app
+(close event → 30ms setTimeout → reopen event): a blank frame flashed between
+the two renders — the "every shit just very unoptimizingly vanishes, like it
+lags" complaint. React's lazy Shell also re-read localStorage only on the next
+mount, so the gap did no useful work.
+
+**Mechanism.** Instant key-swap remount, no unmount of the whole app, no event
+round-trip:
+- `VoxixApp` holds `const [previewEpoch, setPreviewEpoch] = useState(0)`; each
+  replayable preview renders `<DevPreviewFrame key={\`${id}-${previewEpoch}\`}>`.
+- Replay (onboarding) is one synchronous click handler:
+  `localStorage.removeItem("voxix.onboardingIntroPlayed"); setPreviewEpoch(e => e+1)`
+  — flag cleared BEFORE the remount commits, so the fresh `ModelOnboarding`
+  mount's intro check (useState initializer reads INTRO_KEY) sees no flag and
+  plays the hero intro. The key change swaps the subtree in a single React
+  commit: no blank frame, ever.
+- `DevPreviewFrame` now takes `onReplay?: () => void` directly (remount is
+  owned by the caller's key swap); `replayId` + the CustomEvent
+  close→setTimeout→reopen dance are gone. The `voxix:dev-preview` listener is
+  untouched (Developer tab open/toggle + Back still use it).
+- Replay button placement: onboarding preview only (right of Back). vxlogo
+  sandbox keeps exactly one Replay — its in-page nonce button; the duplicated
+  backrow replay there (and the sandbox's own redundant `DevPreviewBackButton`
+  onReplay) were removed, so the sandbox backrow is Back-only. checking
+  preview: no replay.
+
+**onFormed.** Already landed in ui/voxix/VxLogoGrid.tsx (concurrent agent):
+optional `onFormed?: () => void`, fired once in the allDone branch and the
+watchdog timeout alongside `setFormed(true)`, included in effect deps.
+Verified correct; no edit made. Markup unchanged → tests untouched.
+
+**Files changed.**
+- ui/voxix/VoxixApp.tsx — previewEpoch key-swap remount; DevPreviewFrame
+  onReplay prop (replayId removed); onboarding Replay clears
+  voxix.onboardingIntroPlayed then bumps epoch; vxlogo sandbox down to one
+  Replay (in-page nonce).
+- ui/voxix/VxLogoGrid.tsx — no change this pass (onFormed already present and
+  correct).
+
+**Gates.** bunx tsc --noEmit = 0; bun run lint = 0; bun run test:unit = 0
+(47 pass, 0 fail); bun run build = 0.
+
+**Live test (HMR).** Developer → Model onboarding → Replay: the big centered
+logo must start drawing immediately on the click — no blank flash, no
+teardown lag — and the intro plays again like a fresh install.
+
+## Hero first-run flow agent log
+
+### 2026-11-30 orchestrator: staggered reveal + button glow verified
+- User approved the dock ("transition is best now"); new ask: panel children
+  animate top→bottom like list items being added; Install button excluded —
+  sits default/dimmed (0.5) then glows 0.5→1 after the stagger completes.
+- Agent landed it and verified frame-by-frame via wf-recorder on the real
+  window (hero2/hero3.mkv): stagger = heading → rows (70ms apart, 300ms
+  each, translateY 14px + fade) → disclosure → footer; glow = 480ms 0.5→1
+  + sheen, after last item +300ms. Plays once per intro; view changes/
+  expansions render instantly; reduced-motion skips everything.
+- Combined-state gates re-verified: tsc 0, lint 0, unit 57/57 (159 expects),
+  build 0. Debug app live with HMR.
+
+**Scope:** `ui/voxix/ModelOnboarding.tsx`, `ui/voxix/theme.css`, new `ui/voxix/introFlow.ts` (+ `introFlow.test.ts`). `VoxixApp.tsx` / `VxLogoGrid.tsx` untouched.
+
+**What was wrong**
+1. FLIP dock measured `.voxix-onboarding-brand` — a full-width flex wrapper (panel ≈ 520px) — so `scale ≈ 2.7` made the 192px logo GROW instead of docking to 48px. This was the "becomes big" complaint.
+2. Draw phase ended on a fixed 1500ms timer, decoupled from the mosaic's real completion (`onFormed` existed in VxLogoGrid but was unused).
+3. Hand-off overlapped three opacity fades (panel fade, hero fade, grid swap fade) — reads as the "next screen flashes".
+4. Hero `data-fade` transitioned `transform` (already parked, still armed) alongside `opacity` — WebKitGTK may cross-fade the layer.
+5. Sheen sweep fired during the dock, not after the panel was visible.
+
+**What changed**
+- `introFlow.ts`: pure machine `draw→dock→settle→handoff→done`, legal-edge table (stray/duplicate events are no-ops), `INTRO_TIMING` single source of truth, `introSkip` (reduced-motion ∨ played).
+- Draw ends on the REAL `onFormed` (watchdog 3s covers occluded windows; `formed`/`watchdog` race, loser no-ops).
+- Dock: brand gets an inner `.voxix-onboarding-brand-grid` slot (hugs the 48px grid); measured ONCE inside a `requestAnimationFrame` → `--hero-dx/--hero-dy/--hero-scale` set + `data-dock` armed in the same pass — no re-render between measure and transition start; rAF guarantees identity is committed first so the morph animates from 0, never skips.
+- Sequence: dock lands → panel dim-in (240ms, opacity-only) → on completion hero fade (240ms, opacity-only) → unmount + `localStorage["voxix.onboardingIntroPlayed"]="1"`. Fades strictly serialized, never same-frame.
+- Sheen (`data-alive`) now only after the panel dim-in completes (intro path) or 60ms on non-intro mounts.
+- Reduced motion: intro skipped entirely (settled UI immediately, flag still set); CSS transitions hard-stopped under `prefers-reduced-motion` including the JS-set fade states.
+
+**Phase/timing table** (all composited transform/opacity only, cells flip hard 0→1)
+
+| Phase | Duration | Driver |
+|---|---|---|
+| draw (192px centered) | onFormed-driven (~1.4s typical; ≤3s watchdog) | VxLogoGrid onFormed / watchdog |
+| dock FLIP → 48px slot | 480ms cubic-bezier(0.32,0.72,0.24,1) | transform transition, armed via `data-dock` |
+| settle: panel dim-in | 240ms opacity | timer after morphDone |
+| handoff: hero fade | 240ms opacity | timer after panelShown |
+| done: unmount + flag | instant | after hero fade |
+| sheen sweep | 720ms, starts +120ms after panel fully visible | `data-alive` |
+
+**Gates:** `bunx tsc --noEmit` 0 · `bun run lint` 0 · `bun run test:unit` 54 pass / 0 fail (7 new introFlow tests) · `bun run build` 0.
+
+**Addendum — panel-children reveal (stagger + button glow), verified by recording**
+
+After the user approved the dock ("the transition is best now"), one follow-up: panel content must build top → bottom after the hand-off, with the Install button as its own dimmed → glow beat. Implemented without touching the hero machine:
+
+- `introFlow.ts`: additive `STAGGER` pacing (base 60ms, step 70ms, item 300ms, glow 480ms) + `staggerDelayMs`/`glowAfterMs` helpers (pure, tested). Machine edges unchanged.
+- `ModelOnboarding.tsx`: `Reveal` wrapper (context-driven `data-reveal="armed"` while the hero plays; single flip after `intro → null` staggers items via `transitionDelay`); Choose view wraps heading, each model row, the all-models disclosure and the footer; `introItems` counts wrapped items so the shell flips `data-alive` only at `glowAfterMs(count)`. Plays exactly once per intro — later view changes/expansions never re-hide (context defaults to revealed; non-intro mounts start revealed).
+- `theme.css`: `.voxix-onboarding-reveal` transform+opacity transition (translateY 14px while armed); border compensation for wrapped rows (`.voxix-onboarding-reveal + … .voxix-onboarding-option`); Install button pinned at `opacity: .5` pre-alive (reduced-motion exempt), `data-alive` → 480ms 0.5→1 transition + existing sheen sweep; all reduced-motion paths hard-stop.
+- Verified live with wf-recorder frame series (genuine first run: flag cleared + `selected_model` blanked, then full-screen 60fps capture): draw → dock 480ms continuous decelerating transform, zero missing-logo frames → parked pixel-exact on slot → panel dim-in → top-to-bottom stagger (row 1 in while row 2 still hidden, frame-exact) → button at 0.5 through the whole stagger → glow to 1 after the last item → sheen. No frame with both layers half-faded, no flashes.
+- User env restored after the test runs (`selected_model` restored from backup, app relaunched on Settings at 1017,23 902x1056, intro flag set so it won't replay).
+
+**Gates (final):** `bunx tsc --noEmit` 0 · `bun run lint` 0 · `bun run test:unit` 57 pass / 0 fail · `bun run build` 0.
+
+## Empty-transcript history fix agent log
+
+### 2026-12-01 batch empty-transcript → Failed + retry-in-place (core/src only)
+
+**Symptom.** canary-180m-flash returns Ok("") in 0.2–0.45 s on real 15–25 s
+speech (parakeet transcribes all three clips fully; canary handled 92 s/238 s
+clips fine → content-dependent). App bug 1: `batch.rs` saved a GUI history row
+"regardless of outcome" with `unwrap_or_default()` → blank row; job marked
+Completed because `Ok("")` is not `Err` → GUI error toast (with Retry) in
+`actions.rs` never fired. App bug 2: Retry → `inproc::transcribe_batch` →
+POST /v1/transcriptions → persisted ANOTHER WAV + ANOTHER history row per
+click, then `Err("Recording contains no speech")`; `update_transcription`
+never reached (evidence: 6 byte-identical duplicate WAVs/rows from 3 failures).
+
+**Root cause confirmation.** Both verified: live repro against the daemon via
+SDK + DB reads (rows 19/20 in the user's history.db are the orphan blanks
+from the earlier SDK run — reported, NOT deleted). The canary empty-return
+itself is a model behavior (decoder emits EOS immediately); the app-level fix
+is to treat a content-free transcript on non-trivial audio as a FAILURE.
+
+**Changes (all inside the listed files; every other dirty line untouched).**
+- `core/src/service/batch.rs` (+~210, incl. tests):
+  - `classify_batch_outcome(text, audio_sample_count, nonzero_samples,
+    duration_ms)` — pure decision helper. `has_usable_text` (Unicode
+    alphanumeric-aware, so CJK counts; "" / "   " / "…" / "?!." all empty) →
+    non-empty = Success; empty + any-non-zero-decoded-sample + ≥1 s DECODED
+    audio → `EmptyTranscript { code: "empty_transcript", message:
+    "model produced no text for Ns of audio …; retry with a different model" }`;
+    short (<1 s decoded) or all-zero audio keeps the historical benign
+    Success(""). The gate is on DECODED sample count, not header duration
+    (truncated/hostile headers can claim more than they carry). Chosen at the
+    batch.rs layer, not engine.rs: engine trait is shared with the WS finalize
+    path (`ws.rs:1900` swallows engine errors via `.ok()`) and batch.rs already
+    holds both policy inputs (decoded samples + header duration) and the typed
+    `BatchJobError`; CLI `--transcribe-file` and GUI direct-path semantics
+    ("print empty / no paste") stay untouched.
+  - `Ok(Ok(text))` arm routes through the classifier → Failed jobs get
+    `retryable: true` error; the ~:491 Completed gate now writes no
+    service_history row; WARN logged with job id (→ daemon file log).
+  - `is_retry_of_existing(headers)` — internal `x-voxix-retry: 1` marker.
+    When set: skip the WAV persist (step 3.5) AND the GUI history row.
+    (Header, not in-process engine call: GUI and daemon are separate
+    processes — an in-process decode would load a second model copy in the
+    GUI, which `commands/history.rs`'s existing comment explicitly avoids by
+    going through the daemon.)
+  - GUI-row write now requires a usable transcript: no blank-text rows from
+    ANY path (engine error, panic, empty transcript, retry). Genuine failures
+    no longer keep a daemon-written row — consistent with `actions.rs`
+    ~:1011–1025, where the toast path already creates the failed entry with
+    its own entry_id (stale "can duplicate" NOTE there updated).
+- `core/src/service/inproc.rs`: `transcribe_retry(app, samples)` — same
+  transport/base-fallback/polling as the hot path, posts `x-voxix-retry: 1`;
+  `transcribe_via` gained the `retry_of_existing` param (hot path passes
+  false; behavior unchanged).
+- `core/src/commands/history.rs` (`retry_history_entry_transcription`): early
+  guards — no samples / <1 s / all-zero → clear Err, no row touched; calls
+  `transcribe_retry` (in-place: no new WAV, no new row); empty-response
+  belt-and-braces now `has_usable_text`-based; success → existing
+  `update_transcription` (now actually reached). Missing audio file still
+  errors via `read_wav_samples` (no row touched). 429 queue-full from a
+  running job surfaces through the inproc poll mapping as a retryable Err —
+  no row created. Concurrent double-retry: each POST takes the capacity-1
+  command slot; the loser gets 429 → retryable Err, no row.
+- `core/src/managers/transcription.rs` ~:1433: empty result now WARN with
+  audio seconds + model id (was `info!` with no context).
+- `core/src/service/mod.rs`: `install_serve_file_logger(&cfg.data_dir)` —
+  the daemon previously installed NO `log` logger, so every log:: record it
+  emitted was lost (the GUI's stderr pipe forwards at debug! into a process
+  that had no logger either; under systemd stderr goes to journald only).
+  New minimal append-only logger → `<data_dir>/logs/voxix-serve.log` at
+  Debug, write-fail → logger disables itself. GUI and daemon now share the
+  same logs/ directory (voxix.log / voxix-serve.log). lib.rs left untouched
+  (heavy in-flight hotkey-sink work; the daemon-side fix is the clean one and
+  also covers externally-started daemons).
+- Tests (`batch.rs #[cfg(test)]`, 9): empty-on-real-audio → failure (with
+  code+message assertions); whitespace/punctuation-only → failure;
+  non-empty preserved verbatim; CJK counts usable; <1 s stays success;
+  exactly-1 s boundary is failure; all-zero samples stay success at any
+  duration; decoded-count gates (header lies); retry-header parsing.
+
+**Case table (before → after).**
+| Case | Before | After |
+|---|---|---|
+| Empty transcript, ≥1 s real audio | Completed + blank GUI row + no toast | Failed `empty_transcript` (retryable) + no row + GUI Err → toast/Retry |
+| Empty transcript, <1 s | Completed, empty result | Unchanged (benign Success "") |
+| All-zero samples, any length | Completed, empty result | Unchanged (benign Success "") |
+| Whitespace/punctuation-only text | Completed + blank-ish row | Failed `empty_transcript`, no row |
+| Engine Err / panic | Failed + blank GUI row | Failed + NO row (toast path owns the failed entry) |
+| User cancel | No row | Unchanged |
+| Retry success | New WAV + new row + orphan original | NO new WAV/row; entry updated in place |
+| Retry of empty-model audio | New WAV + new row + Err | Failed job surfaced, nothing persisted |
+| Retry, audio file missing | Err before any POST | Unchanged (Err, nothing persisted) |
+| Retry while job running | 429 → generic Err | 429 mapped retryable Err, no row |
+| Concurrent double-retry | 2 rows/2 WAVs risk | Loser gets 429, no row |
+
+**Gates.** `cargo test -p voxix`: 273 lib (264 baseline + 9 new) + 46
+integration (5 suites) — 0 failures. `cargo check`: 18 lib warnings =
+baseline exactly (none in touched files). `cargo build` debug OK.
+
+**Live verification.** The user's running daemon (pid 3448700) predates the
+fix (its /proc exe is the deleted pre-fix binary) and the user is testing the
+UI live in that app — NOT killed/restarted. Instead ran an ISOLATED side
+daemon (new debug binary, `--data-dir /tmp/opencode/voxix-sidecheck`,
+ephemeral port, models via symlinks to the hf_cache; user state untouched):
+- SDK repro (same 3 clips): parakeet completed with full text (389/175/317
+  chars); canary `state=failed` with
+  `{"code":"empty_transcript","message":"model produced no text for 25.5s of
+  audio …","retryable":true}` on all three (0 chars). 0 blank rows in the
+  side history.db; 6 WARN lines with job ids in `logs/voxix-serve.log` plus
+  the transcription.rs WARN with duration + model id.
+- Retry semantics via raw POST with `x-voxix-retry: 1`: canary → failed (no
+  error row), parakeet → completed 389 chars, WAV count 15→15, history rows
+  6→6 (in-place confirmed live).
+- Headless CLI (`--transcribe-file … --json`): parakeet 389 chars; canary
+  `text: ""` exit 0 — benign-empty CLI semantics intentionally preserved
+  (failure classification is scoped to the batch service path).
+- `selected_model` in the user's settings_store.json verified untouched:
+  `xix3r/voxix-parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf`.
+**Not verified live:** the GUI toast + Retry button flow in the running app
+(requires the user's stale daemon to restart with the new binary — next
+natural app relaunch picks it up; no rows/WAVs deleted).
+
+**For the user.** Rows 19 + 20 (`voxix-1796068793.wav`,
+`voxix-1796068793-913900787.wav`) in
+`~/.local/share/dev.xix3r.voxix/history.db` are blank-text orphans from the
+earlier SDK repro — delete from History at will; all other rows are real
+data and were not touched.
+
+## Linux paste regression fix agent log
+
+### 2026-12-01 paste default/migration/outcome-honesty (core/src/clipboard.rs + core/src/settings.rs only)
+
+**Symptom.** On this machine (Hyprland Wayland): dictated text never pasted,
+nothing reported. Chain: uncommitted change made Linux default `ShiftInsert`
+(wtype chord) → chord tool exited 0 → the only completion log was a DEBUG line
+in actions.rs → nothing pasted, nothing surfaced. Secondary: the v2 schema
+migration rewrote an explicitly saved `ctrl_v` → `shift_insert` on Linux,
+overriding user choice; clipboard restore/clear errors were swallowed by
+`let _ =` (an observed orphan `xclip -selection clipboard` holder kept owning
+the clipboard after a failed restore).
+
+**Changes — core/src/settings.rs.**
+- `impl Default for PasteMethod` (~:200): Linux default restored to
+  `PasteMethod::Direct` (types text via native tools, no clipboard round-trip,
+  no chord to lose); macOS/Windows stay `CtrlV`. All variants kept
+  first-class; `CURRENT_SETTINGS_SCHEMA_VERSION` stays `2`.
+- v2 migration (~:1175): deleted the `ctrl_v → shift_insert` rewrite block;
+  kept the schema stamp + `updated = true`. Comment documents that migrations
+  add missing keys and stamp the version, never rewriting an explicit saved
+  choice.
+- Tests (~:1399-1426): `linux_fresh_install_defaults_to_shift_insert` →
+  `linux_fresh_install_defaults_to_direct` (asserts `Direct`);
+  `linux_ctrl_v_paste_migrates_to_shift_insert` →
+  `linux_saved_ctrl_v_survives_v2_migration` (asserts `CtrlV` preserved after
+  the v2 stamp); `linux_current_schema_keeps_ctrl_v` unchanged. Added
+  `assert_eq!(settings.paste_method, PasteMethod::CtrlV)` to the frozen
+  v0.9.0 fixture test (locks "saved ctrl_v survives" for a realistic old
+  store).
+
+**Changes — core/src/clipboard.rs.**
+- `PasteOutcome` enum (`Delivered`/`Unverified`/`Failed(String)`) + pure
+  `classify_paste_outcome(direct, tool_result)` after `should_restore_clipboard`
+  (~:58). Not cfg-gated; 4 unit tests in the tests module.
+- `warn_unverified_paste_once()` (`std::sync::Once`): one-time WARN advising
+  Settings → Paste method → Direct.
+- `paste_via_clipboard` tail: chord result classified — `Failed` returns Err
+  (error overlay in actions.rs stays correct), `Unverified` logs
+  `info!("Paste chord sent via {method:?}; delivery not verified")` + the
+  one-time WARN, still `Ok(())` (no false error overlay).
+- `paste_direct`: one `info!("Direct paste delivered")` per `Ok(())` path
+  (Linux native-tool arm and both enigo arms).
+- `paste()`: `info!("Paste complete via {:?}", paste_method)` after
+  `paste_result?` — the user-visible receipt replacing DEBUG-only completion.
+- `is_wtype_usable`: doc comment rewritten (body untouched) — proves the tool
+  can RUN (binary exists, compositor not KDE/GNOME), not that a chord reaches
+  the target.
+- De-`let _ =` 7 sites: pre-clear sites → `log::debug!` (best-effort);
+  restore/clear-after sites → `log::warn!` with per-path messages. A failed
+  restore is now visible instead of silently leaving the transcript's xclip
+  holder owning the clipboard.
+- Extracted `wait_for_x11_clipboard_text(expected, timeout_ms)` (cfg linux,
+  read-only xclip -o / xsel --output probe, never synthesizes input); reused
+  at the original pre-chord verify site (500 ms) and after the text restore
+  on Wayland (200 ms, only when an X11 tool exists) with a `warn!` when the
+  restore doesn't converge. No pid-tracking/kill logic added.
+
+**Before/after (plan §3, confirmed).**
+
+| Scenario | Before | After (implemented) |
+|---|---|---|
+| Fresh Linux default | `ShiftInsert` (chord, silent-failure path) | `Direct` (typed text, no clipboard/race) |
+| Saved `ctrl_v`, schema v1 | Rewritten to `shift_insert` by v2 migration | Stays `ctrl_v`; schema stamped to 2 |
+| Saved `shift_insert` | Used as-is | Stays (never rewrite; user picks Direct manually) |
+| `Direct` user | Completion only at DEBUG | `info!("Direct paste delivered")` + `info!("Paste complete via Direct")`, classified `Delivered` |
+| wtype chord exit ≠ 0 | `Err` after restore → error overlay | Same (`Failed`), classification explicit |
+| wtype chord exit 0 | DEBUG-only; nothing reported | `info!("Paste chord sent via ShiftInsert; delivery not verified")` + one-time WARN; still `Ok(())` |
+| Restore failure | `let _ =` silent; stale holder owns clipboard | `warn!` per failed restore + `warn!` if X11 restore doesn't converge |
+
+**Gates.** `cargo test -p voxix`: **277 lib passed** (273 baseline + 4
+classifier), 0 failed; integration 1+13+11+16+5 = 46 passed, 0 failed.
+`cargo check`: **18 lib warnings = baseline exactly**, zero new, none in
+clipboard.rs/settings.rs (settings.rs warnings at :402/:984/:1058 are
+pre-existing, outside my edits). `cargo build` debug OK, 18 warnings.
+`bunx tsc --noEmit` clean (exit 0); `bun run lint` clean (exit 0). UI
+untouched (the required `SettingsTab.tsx:261` fallback change is routed to
+the orchestrator per plan §6).
+
+**Verified by unit test:** Direct is the Linux default; a saved `ctrl_v`
+survives the v2 migration stamp at both schema v1 and the v0.9.0 fixture;
+classifier mapping (chord exit 0 → `Unverified` with message preserved on
+`Failed`, direct Ok → `Delivered`); restore/clear error paths now log.
+**Needs live validation by the user (no synthetic input allowed):** (1) real
+dictation into a GUI app + terminal with default Direct → text appears at
+cursor, log shows `Paste complete via Direct`; (2) picker on ShiftInsert →
+if nothing pastes, log shows `delivery not verified` + one-time WARN, no
+error overlay; (3) clipboard restored after dictation and no stale
+`xclip -selection clipboard` holder from voxix after paste settles. Actual
+chord delivery cannot be proven on Wayland by any unit test — by design the
+code reports `Unverified` instead of faking it.
+
+**Not done / out of scope:** `utils.rs`, `input.rs` untouched (not needed);
+`actions.rs`, `paste_tx/`, `shortcut/`, `ui/` untouched (plan §6 routes the
+`SettingsTab.tsx` fallback change to the orchestrator). The running daemons
+(pids 3448619, 3448700) were not touched — user relaunches to pick up the
+fix.
+
+## Hotkey Wayland fix agent log — 2026-12-01
+
+Implemented `_PLAN_hotkey_wayland.md` verbatim (branch `dev`), orchestrator
+sign-offs honored (§4.5 sink-file scope granted for Change 1+2+3). No
+synthetic input, no compositor commands, running pids 3448619/3448700
+untouched, no git history operations, forbidden files untouched.
+
+**Baseline (Step 1, recorded).** `cargo test` (voxix-keys): 77 unit + 6
+doc, 0 failed. `cargo test -p voxix`: 277 lib + 1/13/11/16/5 integration,
+0 failed. `cargo check -p voxix`: 18 lib warnings, none in scope files
+(pre-existing `rdev_backend.rs:169` "method `stop` is never used" noted).
+`cargo build` OK. Tree already carried other agents' uncommitted work
+(`d93b4da`/`b5e5c8e` era); all plan line anchors re-verified with grep
+before each edit.
+
+**Changes.**
+- Step 2 — `core/crates/voxix-keys/src/manager.rs`: RC7 modifier-mismatch
+  diagnostic. `ManagerState.mismatch_logged: HashMap<(HotkeyId, u32),
+  Instant)` (:20), 5 s per-(id, held-bits) rate limit, `eprintln!` naming
+  held vs required modifiers (:54-78, :109-126). Tests
+  `modifier_only_hotkey_ignores_extra_modifier` (:694),
+  `modifier_only_hotkey_no_refire_while_held` (:715),
+  `modifier_only_unregister_stops_matching` (:732). Gate: 80 unit + 6 doc.
+- Step 3 — `core/src/shortcut/voxix_keys.rs`: RC5 refusal lifted.
+  `do_register` no longer rejects key-less hotkeys on Linux; registers
+  them with an info log (:256-266). Delta vs plan snippet: the info log is
+  guarded by `hotkey.key.is_none()` inside the existing
+  `#[cfg(target_os = "linux")]` block — an unconditional log would have
+  mislabeled every keyed hotkey AND changed non-Linux logging, which §2/§5
+  promise stays byte-for-byte identical. Gate: check clean, 18 warnings.
+- Step 4 — `core/src/shortcut/rdev_backend.rs`: RC2. `binding_to_modifier`
+  → `pub(crate)`, tokenized, chord errors name voxix-keys (fail closed),
+  unknown single token keeps the original message shape (:184-211). Tests
+  `single_alt`/`alias_option`/`alias_super_family`/`chord_ctrl_super_err`/
+  `unknown_token_err` (:213-252). Delta vs plan: `super+foo` tokenizes to
+  two tokens so it hits the chord arm, not `[_single]`; the test asserts
+  both arms with `"foo"` as the single-token case. Lib: 277→282.
+- Step 5 — `core/src/shortcut/mod.rs`: (a) Linux modifier-only routing to
+  voxix-keys first with rdev fallback in `register_shortcut_unchecked`
+  (:218-235); (b) `init_shortcuts` startup loop via
+  `register_shortcut_checked` (:120-141); (c) RC3 corrective listener swap
+  in the sink-path `Complete` arm (:393-417) + `needs_listener_swap` pure
+  helper (:514-527); (d) `validate_shortcut_for_implementation` takes
+  `&AppHandle`, loud rejection of unservable modifier-only chords, both
+  call sites updated (:605-636, :373, :461); (e) RC6 `debug!` → `warn!`
+  in suspend/resume (:565-568, :599), `debug` import removed from mod.rs
+  (the promotion left it unused — otherwise a new warning); (f) tests
+  `is_modifier_only_*` + `needs_listener_swap_cases` (:1362-1400).
+- Step 6 — `core/src/shortcut/linux_hotkey_sink.rs` (approved deviation):
+  Change 1 RC9 time-based health check in `monitor_loop` (`last_health`
+  :2735, `Ok(Some(_))` arm check :2759-2765, resets on reconnect :2745 and
+  in `Ok(None)` :2772; doc comment updated :2719-2723). Change 2 comment
+  above `same_effective_key` (:2067-2068). Change 3 status_note string
+  (:2922-2925). Gate: full suite green, sink tests (FakeRegistrar) green.
+- Step 9: GNOME fail-closed NOT implemented — recorded follow-up only.
+
+**Gates (final).** voxix-keys: **80 unit + 6 doc, 0 failed**. `cargo test
+-p voxix`: **285 lib** (277 + 5 rdev + 3 mod.rs = 285; net +3 because the
+rdev module is Linux-cfg'd) + 1/13/11/16/5 integration, **0 failed**.
+`cargo check -p voxix`: **18 lib warnings = baseline exactly**, zero new,
+none in touched files. `cargo build` OK. `cargo fmt --check`:
+voxix-keys crate exit 0; my four core files clean via `rustfmt --check
+--edition 2021` (exit 0); whole-core `cargo fmt --check` still flags
+pre-existing non-plan files (`clipboard.rs`, `managers/transcription.rs`,
+`service/batch.rs` — other agents' work, not reformatted per the no-
+reformat rule). `bunx tsc --noEmit` exit 0; `bun run lint` exit 0.
+
+**Delta vs plan §5 table:** `("alt+space","option+space")` in the
+`needs_listener_swap` plan test was labeled "same canonical sink → false",
+but `space` is non-printable (`is_printable_key` covers single
+alphanumeric/punct tokens only), so both sides are `Ok(None)` and the
+verbatim helper yields **true** — semantically required (the old `alt`
+listener must stop and the `alt+space` listener must start). Test encodes
+`true` with a comment; helper code is exactly the plan's.
+
+**Unit-tested vs needs-live-keypress:** tested — parse/route semantics
+(`binding_to_modifier` arms, `is_modifier_only`, `needs_listener_swap`),
+manager matching (modifier-only fire/no-refire/unregister, extra-group
+rejection), sink manager 14 tests unchanged green. Needs live (user,
+§7 checklist): real evdev delivery under native Wayland focus; whether
+Hyprland actually consumes `super+/` (no `/` leak); RC9 starvation fix
+proved only by live monitor logs (unbind → ≤60 s re-apply → Healthy);
+keyd-induced mismatch visibility via the new diagnostic; the
+`change_binding` end-to-end transaction (AppHandle/settings store only
+exercised by pure helpers).
+
+**Live checklist for after the user restarts the app** (plan §7, NOT
+executed here): (1) startup log shows `Registered modifier-only hotkey
+...` and the duplicate `rdev: registered binding ... as modifier` pair is
+gone; (2) change Transcribe to `ctrl+super` → fires on exactly
+Ctrl+Super, Alt does not; (3) change to `super+/` → sink `adopted as
+external` still logged, Super+/ fires and `/` does NOT reach the focused
+app; (4) user runs `hyprctl keyword unbind SUPER,slash` → ≤60 s health
+check re-applies the sink → `Healthy`, `/` stops leaking (user executes
+the compositor command, not the agent); (5) with keyd active, a
+non-firing press must show the new `voxix-keys: '...' pressed with held
+modifiers [...]` line; (6) garbage via reset/config must toast "Could not
+set shortcut", never save a dead binding.
+
+**Not done / out of scope:** GNOME Wayland fail-closed gating (§3.0.3,
+§6 step 9) — next task; `settings.rs`/`clipboard.rs`/`input.rs`/`ui/**`/
+`Cargo.toml`/`Cargo.lock` untouched; app not restarted; no settings
+written.
+
+## Cross-platform Batch A agent log — 2026-12-01
+
+Plan: `_PLAN_crossplatform_hotkeys.md` §4 (Batch A), executed §7 step 2 order.
+Commits (branch `dev`): `14052a2` (probe+bindcode+keysym fallback), `239e4c2`
+(cross-representation conflict detection), `2ab3451` (fail-closed gate +
+generators + gate wiring), `28df98c` (UI union + bindings regen), `c0a010e`
+(rustfmt-only follow-up).
+
+**Changes (file:line anchors in HEAD):**
+- `core/crates/voxix-keys/src/platform/linux/keycode.rs:172` — `key_to_key_code`
+  reverse map (letters/digits/F1–F24/sink punctuation only; media/jis/mouse/
+  navigation → None). Tests: round-trip over every stable key, anchors
+  Slash→53/A→30/F13→183/F24→194, unstable-keys rejection. `lib.rs:151`
+  exposes `platform_key_to_key_code`.
+- `core/src/shortcut/linux_hotkey_sink.rs` — `parse_hyprland_version` (:771,
+  both `Hyprland 0.51.1 built…` and `Hyprland, version 0.57.2` shapes),
+  `SinkBindMode` + `sink_bind_mode` matrix (:806): <0.56.0 → Code (verified
+  live 0.51.1), 0.56.x → Keysym (regression window), ≥0.57 → **Keysym
+  for now** per plan §9 (Code flip needs the §8 VM binds-JSON evidence;
+  TODO comment in place), unparsable → Keysym + one warn.
+  `HyprlandControl::version` (:1470) with `OnceLock` cache in
+  `HyprctlControl` (parse failures cached, spawn failures retried);
+  `FakeControl` gains `version` (defaults `(0,51,1)`) + `fail_version` +
+  `drop_next_binds` (scripts the 0.56.x never-store behavior). `HyprBind`
+  gains `#[serde(default)] keycode` (:996). `SinkKey.keycode` = wire-form
+  identity (0 = keysym form); `xkb_code` (:1193), `hyprland_code_bind_arg`/
+  `hyprland_keysym_bind_arg` fixtures; `sink_spec_with_mode` (:1298) keeps
+  `sink_spec(raw)` signature + no-op semantics (`needs_listener_swap_cases`
+  green unmodified). `ensure_spec` probes → mode → spec; `verify_applied_locked`
+  asserts the exact Code form via `code_bind_observed` (:1004); ONE bounded
+  Keysym retry on Code VerificationFailed records the applied spec in
+  `DesiredSink` (unbind/remove use the applied form; `unbind_arg_for`
+  :1004 area picks the observed wire form). Dual-form desired-map lookups in
+  `tracked_ownership`/`diagnostic_apply`/`diagnostic_remove` (both wire
+  forms, applied form wins). `classify_binds` resolves cross-representation
+  same-key binds via `keysym_resolves_to_keycode` (:1067) both directions.
+  Gate: `SinkSupport`/`classify_sink_support` (:876 area, exhaustive table),
+  `blocked_hint_line`/`blocked_no_sink_message` (§4.3 message texts incl.
+  GNOME/KDE/gamescope variants), `emit_gate_blocked` (SAFETY_EVENT wire
+  name, `HotkeySafetyCode::UnsupportedSession`, compositor populated).
+  Generators `river_line`/`labwc_line`/`wayfire_line` (verified against
+  riverctl(1), labwc-config(5), wayfire config conventions) +
+  `xkb_canonical_keysym`; `detect_compositor` gains
+  river/labwc(LABWC_PID)/wayfire(WAYFIRE_SOCKET)/cosmic/gamescope
+  (GAMESCOPE_WAYLAND_DISPLAY)/cinnamon (primary-source env facts);
+  `build_linux_sink_info` Wayland branch is a per-compositor match.
+  25 sink tests total (14 pre-existing UNMODIFIED-green + 11 new).
+- `core/src/shortcut/mod.rs` — `gate_unsupported_session` (:176) wired into
+  `register_shortcut_checked`'s manager-absent branch (:213): Linux +
+  Wayland + printable → classify → Blocked event + `Err(message)`;
+  Hyprland-without-manager passes through (pre-setup race, not unsupported);
+  `resume_all_shortcuts` manager-absent branch (:659) and `change_binding`'s
+  register call (:535) route through the gate. Env-mutation test under
+  ENV_TEST_LOCK (+ manual HYPRLAND_INSTANCE_SIGNATURE/DESKTOP_SESSION
+  save/restore — the utils helpers don't cover compositor vars).
+- `ui/voxix/useHotkeySafety.ts` — union member `"unsupported_session"`.
+- `ui/bindings.ts` — regen via the project's Specta flow (headless debug run
+  with CARGO_MANIFEST_DIR set); diff purely additive (new variant + the
+  previously pending sink types, byte-identical to the shipped
+  declarations; 0 deletions).
+
+**Deltas from the plan (4, all justified):**
+1. **≥0.57 defaults to Keysym, not Code** — plan §9 explicitly authorizes
+   this pending VM binds-JSON evidence; TODO comment cites it.
+2. **`bind_matches` tolerant-key clause + classify-level cross-form
+   resolution instead of identity-level physical keys** — an earlier
+   physical-identity design made the 14 pre-existing tests fail (their
+   fixtures are keysym-form; assertions are forbidden to edit). Plan-exact
+   semantics (§4.2: same-key match = modmask+mouse AND bind_matches OR
+   resolver OR mirror) keep all 14 green unmodified.
+3. **Probe placement**: `ensure_spec` calls `control.version()` per ensure
+   (prod `HyprctlControl` caches in OnceLock, so one spawn per session;
+   tests get deterministic per-harness behavior). The plan's "logged once"
+   warn is per failed ensure attempt, deduplicated in prod by the cache.
+4. **Commit split by separable content** — the plan's titles 1/2 couldn't
+   split intra-file without breaking "each step green": the mirror
+   direction of the resolver is load-bearing for the pre-existing tests'
+   keysym fixtures on the Code path. Commit 1 carries the classification
+   resolution (needed for greenness), commit 2 the tolerant bind_matches
+   hardening + dedicated conflict test; commits 3/4 map 1:1.
+
+**Verbatim gate counts (final tree):** `cargo test -p voxix` = **301 lib**
+(+1/13/11/16/5 integration, 0 failed; baseline 285 + 16 new);
+`voxix-keys` = **83 unit + 6 doc, 0 failed** (baseline 80+6);
+`cargo check -p voxix` = **18 lib warnings** (baseline 18, none in touched
+files); `cargo build -p voxix` success; `rustfmt --check --edition 2021`
+clean on all 4 touched Rust files; `bun run lint` 0, `bunx tsc --noEmit` 0,
+`bun test ui/voxix/useHotkeySafety.test.ts` 8/8; bindings regen compiles
+(and is what produced the committed bindings.ts).
+
+**Unit-tested vs needs-simulation (§8 Batch A rows = the simulation
+contract, all OWED to the harness agent):**
+1. code-mode sink on nested Hyprland 0.51.1 (binds -j shows keycode:61;
+   uinput SUPER+slash consumed; unbind removes exactly our bind);
+2. layout independence (headless sway xkb_layout fr: bindcode Mod4+61
+   consumes slash position while bindsym control does not);
+3. 0.56.x fallback (VM 0.56.2: probe logs Keysym fallback, keysym binds);
+4. fail-closed gate (headless sway: unsupported_session banner, hint line
+   logged, key types normally, no dictation);
+5. gate passes X11 (Xvfb: printable registers, no banner).
+
+**Out-of-scope / encountered:** pre-existing uncommitted work in
+`core/src/lib.rs`, `core/src/shortcut/tauri_impl.rs`,
+`core/crates/voxix-keys/src/listener.rs`, most of `ui/bindings.ts`, and
+~60 other files (another workstream) — left untouched except bindings.ts's
+pure-additive regen. Pids 1887656/1887731 untouched; no hyprctl commands
+run in the live session; no settings writes; no git history operations.
+`useHotkeySafety.test.ts` (8/8) exercises the union via classify
+behavior; a dedicated unsupported_session fixture there is owed-sim
+surface only if the harness asserts it.

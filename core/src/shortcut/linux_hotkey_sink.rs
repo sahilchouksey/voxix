@@ -1589,6 +1589,25 @@ pub(crate) fn emit_gate_healthy<R: Runtime>(app: &AppHandle<R>, binding_id: &str
     );
 }
 
+/// Emit a Blocked `hotkey-safety-changed` for an already-built
+/// [`HotkeySafetyError`] — the form the bulk shortcut initializers use to
+/// report a binding whose registration failed during startup (listener or
+/// sink failure), so the existing banner shows it instead of leaving a
+/// dead hotkey with only a log line. Platform-agnostic: a failed
+/// registration is reportable on every backend. Generic over the runtime
+/// so the emission is unit-testable on the mock runtime.
+pub(crate) fn emit_safety_blocked<R: Runtime>(app: &AppHandle<R>, error: HotkeySafetyError) {
+    let affected_binding_ids = vec![error.binding_id.clone()];
+    let _ = app.emit(
+        SAFETY_EVENT,
+        HotkeySafetyChanged {
+            status: HotkeySafetyStatus::Blocked,
+            affected_binding_ids,
+            error: Some(error),
+        },
+    );
+}
+
 impl Default for HyprctlControl {
     fn default() -> Self {
         Self {
@@ -4602,6 +4621,50 @@ mod tests {
 
     type TestManager = HotkeySinkManager<tauri::test::MockRuntime>;
 
+    /// Audit #2: a binding whose registration fails during startup must land
+    /// on the real `hotkey-safety-changed` wire (status Blocked, the
+    /// binding id affected, the typed error carried), so the existing
+    /// banner shows the dead hotkey instead of a log line nobody reads.
+    #[test]
+    fn emit_safety_blocked_emits_the_wire_payload() {
+        use tauri::Listener as _;
+        let received: Arc<Mutex<Option<HotkeySafetyChanged>>> = Arc::new(Mutex::new(None));
+        let sink = received.clone();
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        app.listen(SAFETY_EVENT, move |e| {
+            let payload: HotkeySafetyChanged = serde_json::from_str(e.payload()).expect("payload");
+            *sink.lock().unwrap() = Some(payload);
+        });
+
+        emit_safety_blocked(
+            &app.handle(),
+            HotkeySafetyError::new(
+                HotkeySafetyCode::RegistrationFailed,
+                "transcribe",
+                "super+/",
+                "The hotkey 'super+/' (transcribe) could not be registered: evdev",
+                true,
+            ),
+        );
+
+        // `listen` delivers asynchronously on the mock runtime; drain it.
+        for _ in 0..50 {
+            if received.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let payload = received.lock().unwrap().take().expect("event delivered");
+        assert_eq!(payload.status, HotkeySafetyStatus::Blocked);
+        assert_eq!(payload.affected_binding_ids, vec!["transcribe".to_string()]);
+        let error = payload.error.expect("blocked carries an error");
+        assert_eq!(error.code, HotkeySafetyCode::RegistrationFailed);
+        assert_eq!(error.binding_id, "transcribe");
+        assert_eq!(error.binding, "super+/");
+        assert!(error.retryable);
+    }
     #[test]
     fn mock_app_smoke() {
         let app = tauri::test::mock_app();

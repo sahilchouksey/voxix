@@ -151,7 +151,12 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
         KeyboardImplementation::Tauri => tauri_impl::init_shortcuts(app),
         KeyboardImplementation::VoxixKeys => match voxix_keys::init_shortcuts(app) {
             Ok(()) => Ok(()),
-            Err(e) => {
+            // A per-binding failure is not a backend failure: the manager is
+            // up and every other binding registered. Falling back here would
+            // persist `Tauri` as the implementation and silently switch the
+            // user's backend for one dead hotkey, so propagate instead.
+            Err(voxix_keys::ShortcutInitError::Binding(e)) => Err(e),
+            Err(voxix_keys::ShortcutInitError::Backend(e)) => {
                 error!("Failed to initialize voxix-keys shortcuts: {}", e);
                 // Fall back to Tauri implementation and persist this fallback
                 warn!("Falling back to Tauri global shortcut implementation and saving fallback to settings");
@@ -492,22 +497,161 @@ fn portal_gate(app: &AppHandle, binding: &ShortcutBinding, compositor: &str) -> 
 /// — the shortcut stays disabled rather than the key leaking into inputs),
 /// then registers the listener and tracks it for reconcile/shutdown.
 ///
-/// When no sink manager applies (unaffected platforms, or before setup
-/// manages the state) this runs the fail-closed session gate, then falls
-/// through to [`register_shortcut_unchecked`].
-pub fn register_shortcut_checked(app: &AppHandle, binding: &ShortcutBinding) -> Result<(), String> {
+/// Why a checked registration failed, with the typed safety error kept so
+/// callers that surface failures (the bulk initializers) can emit the
+/// exact `hotkey-safety-changed` code instead of a bare string.
+#[derive(Debug)]
+pub(crate) enum CheckedRegistrationError {
+    /// A sink-managed failure: the manager's typed `HotkeySafetyError`.
+    /// Never emitted by the manager on this path, so the caller owns the
+    /// banner.
+    Sink(crate::shortcut::linux_hotkey_sink::HotkeySafetyError),
+    /// The fail-closed session gate refused the binding. The gate already
+    /// emitted its own Blocked event with the precise code
+    /// (`UnsupportedSession`, `PortalPending`, ...), so callers must not
+    /// emit again — only report.
+    Gate { message: String },
+    /// A listener-level failure with no sink involved (parse error,
+    /// evdev/manager registration error). Nothing else reports it.
+    Listener { message: String },
+}
+
+impl CheckedRegistrationError {
+    /// The message every `String`-returning caller already expects.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Sink(e) => e.message.clone(),
+            Self::Gate { message } | Self::Listener { message } => message.clone(),
+        }
+    }
+
+    /// Whether the safety banner still needs to be emitted for this
+    /// failure. `false` only for the gate, which emits its own event.
+    pub(crate) fn needs_safety_event(&self) -> bool {
+        !matches!(self, Self::Gate { .. })
+    }
+
+    /// The typed error for the safety banner. A sink error is passed through
+    /// unchanged (its code is already precise: `Conflict`, `ApplyFailed`,
+    /// ...); a listener failure becomes `RegistrationFailed`.
+    pub(crate) fn safety_error(
+        &self,
+        binding: &ShortcutBinding,
+    ) -> crate::shortcut::linux_hotkey_sink::HotkeySafetyError {
+        match self {
+            Self::Sink(e) => e.clone(),
+            Self::Gate { message } | Self::Listener { message } => {
+                crate::shortcut::linux_hotkey_sink::HotkeySafetyError::new(
+                    crate::shortcut::linux_hotkey_sink::HotkeySafetyCode::RegistrationFailed,
+                    &binding.id,
+                    &binding.current_binding,
+                    format!(
+                        "The hotkey '{}' ({}) could not be registered: {}",
+                        binding.current_binding, binding.id, message
+                    ),
+                    true,
+                )
+            }
+        }
+    }
+}
+
+/// Typed variant of [`register_shortcut_checked`]: the same routing, but the
+/// failure keeps its [`CheckedRegistrationError`] so the bulk initializers
+/// can emit the precise safety code.
+pub(crate) fn register_shortcut_checked_typed(
+    app: &AppHandle,
+    binding: &ShortcutBinding,
+) -> Result<(), CheckedRegistrationError> {
     #[cfg(target_os = "linux")]
     {
         if sink_manager(app).is_none() {
             if let Some(message) = gate_unsupported_session(app, binding) {
-                return Err(message);
+                return Err(CheckedRegistrationError::Gate { message });
             }
         }
     }
     if let Some(manager) = sink_manager(app) {
-        return manager.register_checked(binding).map_err(|e| e.message());
+        return manager.register_checked(binding).map_err(|e| match e {
+            crate::shortcut::linux_hotkey_sink::SinkError::Safety(e) => {
+                CheckedRegistrationError::Sink(e)
+            }
+            other => CheckedRegistrationError::Listener {
+                message: other.message(),
+            },
+        });
     }
     register_shortcut_unchecked(app, binding)
+        .map_err(|message| CheckedRegistrationError::Listener { message })
+}
+
+/// Emit the Blocked `hotkey-safety-changed` for a failed checked
+/// registration, unless the failure was already reported by the session
+/// gate (which owns its own emission).
+pub(crate) fn emit_registration_failed(
+    app: &AppHandle,
+    binding: &ShortcutBinding,
+    error: &CheckedRegistrationError,
+) {
+    if !error.needs_safety_event() {
+        return;
+    }
+    crate::shortcut::linux_hotkey_sink::emit_safety_blocked(app, error.safety_error(binding));
+}
+
+/// A binding that must work for the product to be usable: the transcribe
+/// hotkeys. `transcribe_with_post_process` only counts when the user has
+/// enabled post-processing (the initializers skip it otherwise).
+pub(crate) fn is_user_facing_transcribe_binding(id: &str, post_process_enabled: bool) -> bool {
+    id == "transcribe" || (id == "transcribe_with_post_process" && post_process_enabled)
+}
+
+/// One binding's result from the startup registration loop.
+#[derive(Debug, Clone)]
+pub(crate) struct InitBindingOutcome {
+    pub id: String,
+    pub user_facing: bool,
+    pub error: Option<String>,
+}
+
+/// Aggregate the per-binding startup results into the init result.
+///
+/// Every failed binding has already been reported on the safety banner by
+/// the caller; this decides what the `initialize_shortcuts` command returns,
+/// which the frontend renders as its post-ready error with a Retry button.
+///
+/// * Any **user-facing transcribe** binding that failed ⇒ `Err` naming the
+///   binding, so `ShortcutsInitialized` is not set and the Retry re-runs
+///   init. A dead transcribe hotkey with a "success" result is the exact
+///   "nothing happens when I press the key" report.
+/// * Only optional bindings failed (post-process while disabled, unknown
+///   ids) ⇒ `Ok`, with the failures left on the banner.
+pub(crate) fn init_outcome(outcomes: &[InitBindingOutcome]) -> Result<(), String> {
+    let failures: Vec<String> = outcomes
+        .iter()
+        .filter_map(|o| {
+            o.error
+                .as_ref()
+                .filter(|_| o.user_facing)
+                .map(|e| format!("{}: {}", o.id, e))
+        })
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to register hotkey{}: {}",
+            if failures.len() == 1 { "" } else { "s" },
+            failures.join("; ")
+        ))
+    }
+}
+
+/// When no sink manager applies (unaffected platforms, or before setup
+/// manages the state) this runs the fail-closed session gate, then falls
+/// through to [`register_shortcut_unchecked`].
+pub fn register_shortcut_checked(app: &AppHandle, binding: &ShortcutBinding) -> Result<(), String> {
+    register_shortcut_checked_typed(app, binding).map_err(|e| e.message())
 }
 
 /// Checked unregistration: the sink-aware mirror of
@@ -2068,5 +2212,179 @@ mod tests {
         let message = portal_failed_message("super+/", "recovery failed");
         assert!(message.contains("re-save"), "{message}");
         assert!(message.contains("would reach the focused app"), "{message}");
+    }
+
+    // ------------------------------------------------------------------
+    // Startup registration outcome (audit #2: silent dead hotkeys).
+    // ------------------------------------------------------------------
+
+    fn outcome(id: &str, user_facing: bool, error: Option<&str>) -> InitBindingOutcome {
+        InitBindingOutcome {
+            id: id.to_string(),
+            user_facing,
+            error: error.map(str::to_string),
+        }
+    }
+
+    fn binding(id: &str, raw: &str) -> ShortcutBinding {
+        ShortcutBinding {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            default_binding: raw.to_string(),
+            current_binding: raw.to_string(),
+        }
+    }
+
+    /// All bindings registered: init succeeds.
+    #[test]
+    fn init_outcome_all_ok_is_ok() {
+        let r = init_outcome(&[
+            outcome("transcribe", true, None),
+            outcome("transcribe_with_post_process", true, None),
+        ]);
+        assert!(r.is_ok());
+    }
+
+    /// THE BUG: a failed transcribe binding used to be only `error!`-logged
+    /// and init returned `Ok`, so `ShortcutsInitialized` was set and the
+    /// frontend's Retry never ran. It must fail and name the binding.
+    #[test]
+    fn init_outcome_failed_transcribe_binding_is_err_naming_it() {
+        let r = init_outcome(&[
+            outcome("transcribe", true, Some("evdev open failed")),
+            outcome("transcribe_with_post_process", true, None),
+        ]);
+        let msg = r.expect_err("a dead transcribe hotkey must fail init");
+        assert!(msg.contains("transcribe"), "must name the binding: {msg}");
+        assert!(
+            msg.contains("evdev open failed"),
+            "must carry the cause: {msg}"
+        );
+        assert!(!msg.contains("transcribe_with_post_process"), "{msg}");
+    }
+
+    /// Several failures are all named in one message.
+    #[test]
+    fn init_outcome_multiple_failures_are_joined() {
+        let r = init_outcome(&[
+            outcome("transcribe", true, Some("a")),
+            outcome("transcribe_with_post_process", true, Some("b")),
+        ]);
+        let msg = r.expect_err("two dead transcribe bindings must fail init");
+        assert!(msg.contains("transcribe: a"), "{msg}");
+        assert!(msg.contains("transcribe_with_post_process: b"), "{msg}");
+        assert!(msg.contains("hotkeys"), "plural for several: {msg}");
+    }
+
+    /// Optional bindings (post-process while the feature is off, unknown
+    /// ids) may fail without failing init: they are reported on the banner
+    /// by the caller, but the product is still usable.
+    #[test]
+    fn init_outcome_optional_failure_stays_ok() {
+        let r = init_outcome(&[
+            outcome("transcribe", true, None),
+            outcome("transcribe_with_post_process", false, Some("conflict")),
+            outcome("something_else", false, Some("parse")),
+        ]);
+        assert!(r.is_ok(), "optional bindings must not fail init");
+    }
+
+    /// The user-facing predicate matches exactly the enabled transcribe
+    /// bindings.
+    #[test]
+    fn user_facing_transcribe_bindings() {
+        assert!(is_user_facing_transcribe_binding("transcribe", false));
+        assert!(is_user_facing_transcribe_binding("transcribe", true));
+        assert!(is_user_facing_transcribe_binding(
+            "transcribe_with_post_process",
+            true
+        ));
+        assert!(!is_user_facing_transcribe_binding(
+            "transcribe_with_post_process",
+            false
+        ));
+        assert!(!is_user_facing_transcribe_binding("cancel", true));
+    }
+
+    /// A listener failure maps to `RegistrationFailed` and must be emitted;
+    /// the session gate already emitted its own event so it must not be
+    /// re-emitted; a sink error keeps its precise code.
+    #[test]
+    fn checked_registration_error_maps_to_safety_codes() {
+        use crate::shortcut::linux_hotkey_sink::HotkeySafetyCode;
+
+        let b = binding("transcribe", "super+/");
+
+        let listener = CheckedRegistrationError::Listener {
+            message: "Failed to register hotkey: evdev".into(),
+        };
+        assert!(listener.needs_safety_event());
+        let e = listener.safety_error(&b);
+        assert_eq!(e.code, HotkeySafetyCode::RegistrationFailed);
+        assert_eq!(e.binding_id, "transcribe");
+        assert_eq!(e.binding, "super+/");
+        assert!(e.retryable);
+        assert!(e.message.contains("evdev"), "{}", e.message);
+
+        let gate = CheckedRegistrationError::Gate {
+            message: "no sink".into(),
+        };
+        assert!(
+            !gate.needs_safety_event(),
+            "the gate owns its own emission; re-emitting would duplicate the banner"
+        );
+
+        let sink = CheckedRegistrationError::Sink(
+            crate::shortcut::linux_hotkey_sink::HotkeySafetyError::new(
+                HotkeySafetyCode::Conflict,
+                "transcribe",
+                "super+/",
+                "conflict",
+                false,
+            ),
+        );
+        assert!(sink.needs_safety_event());
+        assert_eq!(sink.safety_error(&b).code, HotkeySafetyCode::Conflict);
+        assert_eq!(sink.message(), "conflict");
+    }
+
+    /// The message every `String` caller expects is preserved for each arm.
+    #[test]
+    fn checked_registration_error_message_round_trips() {
+        assert_eq!(
+            CheckedRegistrationError::Listener {
+                message: "x".into()
+            }
+            .message(),
+            "x"
+        );
+        assert_eq!(
+            CheckedRegistrationError::Gate {
+                message: "y".into()
+            }
+            .message(),
+            "y"
+        );
+    }
+
+    /// A `Binding` init failure must display as its message and must be a
+    /// distinct variant from `Backend`, so the dispatcher never flips the
+    /// user's backend for a per-binding problem.
+    #[test]
+    fn voxix_keys_init_error_separates_backend_from_binding() {
+        use super::voxix_keys::ShortcutInitError;
+        assert!(matches!(
+            ShortcutInitError::Backend("m".into()),
+            ShortcutInitError::Backend(_)
+        ));
+        assert!(matches!(
+            ShortcutInitError::Binding("m".into()),
+            ShortcutInitError::Binding(_)
+        ));
+        assert_eq!(
+            ShortcutInitError::Binding("transcribe: x".into()).to_string(),
+            "transcribe: x"
+        );
     }
 }

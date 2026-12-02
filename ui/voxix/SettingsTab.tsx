@@ -74,7 +74,13 @@ const HotkeySection = () => {
   const updateSetting = useSettingsStore((s) => s.updateSetting);
   const binding = settings?.bindings?.transcribe?.current_binding ?? "";
   const modOnly = isModifierOnly(binding);
-  const minTime = settings?.minimum_key_time ?? 0.2;
+  const minTime = settings?.minimum_key_time ?? 0;
+  const holdToTalk = settings?.push_to_talk !== false;
+  const lockEnabled = settings?.double_tap_lock_enabled ?? true;
+  // The double-tap lock is implemented in the coordinator's push-to-talk
+  // path; in Tap-to-toggle mode every press toggles and releases are
+  // ignored, so the lock and double-tap-only toggles do nothing there.
+  const toggleModeCaption = holdToTalk ? undefined : "Hold to talk only.";
 
   return (
     <Group title="Hot Key">
@@ -94,7 +100,7 @@ const HotkeySection = () => {
               { value: "hold", label: "Hold to talk" },
               { value: "tap", label: "Tap to toggle" },
             ]}
-            value={settings?.push_to_talk === false ? "tap" : "hold"}
+            value={holdToTalk ? "hold" : "tap"}
             onChange={(v) => updateSetting("push_to_talk", v === "hold")}
           />
         }
@@ -102,11 +108,16 @@ const HotkeySection = () => {
       <Row
         icon={<HandTapIcon size={16} />}
         title="Enable double-tap lock"
-        caption="Tap the hotkey twice to keep recording hands-free. Tap again to stop."
+        caption={
+          holdToTalk
+            ? "Tap the hotkey twice to keep recording hands-free. Tap again to stop."
+            : toggleModeCaption
+        }
         control={
           <Toggle
-            on={settings?.double_tap_lock_enabled ?? true}
+            on={lockEnabled}
             onChange={(v) => updateSetting("double_tap_lock_enabled", v)}
+            disabled={!holdToTalk}
           />
         }
       />
@@ -114,32 +125,34 @@ const HotkeySection = () => {
         <Row
           icon={<HandTapIcon size={16} />}
           title="Use double-tap only"
-          caption="Disable press-and-hold; only double-tap starts recording."
+          caption={
+            holdToTalk
+              ? "Disable press-and-hold; only double-tap starts recording."
+              : toggleModeCaption
+          }
           control={
             <Toggle
               on={settings?.use_double_tap_only ?? false}
               onChange={(v) => updateSetting("use_double_tap_only", v)}
-              disabled={!(settings?.double_tap_lock_enabled ?? true)}
+              disabled={!holdToTalk || !lockEnabled}
             />
           }
         />
       )}
-      {modOnly && (
-        <Row
-          icon={<ClockIcon size={16} />}
-          title={`Ignore below ${minTime.toFixed(1)}s`}
-          caption="Accidental taps shorter than this are discarded silently."
-          control={
-            <Slider
-              value={minTime}
-              min={0}
-              max={2}
-              step={0.1}
-              onChange={(v) => updateSetting("minimum_key_time", v)}
-            />
-          }
-        />
-      )}
+      <Row
+        icon={<ClockIcon size={16} />}
+        title={`Ignore below ${minTime.toFixed(1)}s`}
+        caption="Taps shorter than this are ignored for the double-tap lock."
+        control={
+          <Slider
+            value={minTime}
+            min={0}
+            max={2}
+            step={0.1}
+            onChange={(v) => updateSetting("minimum_key_time", v)}
+          />
+        }
+      />
     </Group>
   );
 };

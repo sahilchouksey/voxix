@@ -637,9 +637,31 @@ pub fn validate_shortcut(raw: &str) -> Result<(), String> {
     result
 }
 
+/// Why the voxix-keys bulk init failed. The dispatcher in `super` treats a
+/// [`Self::Backend`] failure as "this backend is unusable, fall back to
+/// Tauri", while a [`Self::Binding`] failure means the backend is fine and
+/// one hotkey could not be registered — falling back would silently flip
+/// the user's configured backend for a per-binding problem.
+#[derive(Debug)]
+pub(crate) enum ShortcutInitError {
+    /// The hotkey manager itself could not be created.
+    Backend(String),
+    /// A user-facing binding failed to register. Each failure has already
+    /// been reported on the safety banner.
+    Binding(String),
+}
+
+impl std::fmt::Display for ShortcutInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Backend(m) | Self::Binding(m) => write!(f, "{m}"),
+        }
+    }
+}
+
 /// Initialize voxix-keys shortcuts
-pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
-    let state = VoxixKeysState::new(app.clone())?;
+pub fn init_shortcuts(app: &AppHandle) -> Result<(), ShortcutInitError> {
+    let state = VoxixKeysState::new(app.clone()).map_err(ShortcutInitError::Backend)?;
 
     // Manage the state BEFORE the registration loop: the checked path routes
     // registrations through `app.try_state::<VoxixKeysState>()` (the sink
@@ -650,14 +672,16 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
 
     let default_bindings = settings::get_default_settings().bindings;
     let user_settings = settings::load_or_create_app_settings(app);
+    let post_process_enabled = user_settings.post_process_enabled;
 
     // Register all bindings except cancel (which is dynamic)
+    let mut outcomes: Vec<super::InitBindingOutcome> = Vec::new();
     for (id, default_binding) in default_bindings {
         if id == "cancel" {
             continue;
         }
         // Skip post-processing shortcut when the feature is disabled
-        if id == "transcribe_with_post_process" && !user_settings.post_process_enabled {
+        if id == "transcribe_with_post_process" && !post_process_enabled {
             continue;
         }
 
@@ -668,17 +692,27 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
             .unwrap_or(default_binding);
 
         // Checked path: on sink-managed platforms the Hyprland sink is
-        // verified per binding; a failure is reported but does not abort the
-        // bulk init (matching this backend's existing per-binding policy).
-        if let Err(e) = super::register_shortcut_checked(app, &binding) {
+        // verified per binding. A failure is reported on the safety banner
+        // (so the existing banner shows the dead hotkey) and aggregated so
+        // a failed transcribe binding fails init instead of leaving a
+        // silent dead hotkey with a "success" result.
+        let result = super::register_shortcut_checked_typed(app, &binding);
+        if let Err(e) = &result {
             error!(
                 "Failed to register voxix-keys shortcut {} during init: {}",
-                id, e
+                id,
+                e.message()
             );
+            super::emit_registration_failed(app, &binding, e);
         }
+        outcomes.push(super::InitBindingOutcome {
+            id: id.clone(),
+            user_facing: super::is_user_facing_transcribe_binding(&id, post_process_enabled),
+            error: result.as_ref().err().map(|e| e.message()),
+        });
     }
 
-    Ok(())
+    super::init_outcome(&outcomes).map_err(ShortcutInitError::Binding)
 }
 
 /// Register the cancel shortcut (called when recording starts)

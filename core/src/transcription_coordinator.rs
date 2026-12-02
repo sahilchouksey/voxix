@@ -55,12 +55,23 @@ struct TapSettings {
     min_t: Duration,
 }
 
-fn tap_settings(app: &AppHandle) -> TapSettings {
+/// `minimum_key_time` is an accidental-tap guard, and only a modifier-only
+/// binding (`alt`, `ctrl+shift`) can be brushed by accident: a printable
+/// chord needs a deliberate key press. A natural double tap is ~70-120ms per
+/// tap, so applying the floor to a keyed binding made every tap ineligible —
+/// both taps discarded, no lock and no transcription. The floor therefore
+/// applies to modifier-only bindings only.
+fn tap_settings(app: &AppHandle, hotkey_string: &str) -> TapSettings {
     let s = crate::settings::get_settings(app);
+    let modifier_only = crate::shortcut::is_modifier_only(hotkey_string);
     TapSettings {
         lock: s.double_tap_lock_enabled,
         only: s.double_tap_lock_enabled && s.use_double_tap_only,
-        min_t: Duration::from_secs_f64(s.minimum_key_time.max(0.0)),
+        min_t: if modifier_only {
+            Duration::from_secs_f64(s.minimum_key_time.max(0.0))
+        } else {
+            Duration::ZERO
+        },
     }
 }
 
@@ -160,7 +171,8 @@ impl TranscriptionCoordinator {
                                         PendingAction::DeferRelease(release) => {
                                             if matches!(&stage, Stage::Recording(id) if id == &release.binding_id)
                                             {
-                                                let settings = tap_settings(&app);
+                                                let settings =
+                                                    tap_settings(&app, &release.hotkey_string);
                                                 if settings.lock && !settings.only {
                                                     // A too-short release is an
                                                     // ineligible accidental tap:
@@ -233,7 +245,7 @@ impl TranscriptionCoordinator {
                             is_pressed,
                             push_to_talk,
                         } => {
-                            let settings = tap_settings(&app);
+                            let settings = tap_settings(&app, &hotkey_string);
                             let lock = settings.lock;
                             let only = settings.only;
                             let min_t = settings.min_t;
@@ -265,19 +277,20 @@ impl TranscriptionCoordinator {
                                 recording_binding,
                             ) {
                                 PttAction::CancelRelease => {
+                                    // A press that cancels a deferred release
+                                    // is the same physical key still held
+                                    // down (X11 auto-repeat: a synthesized
+                                    // release/press pair). It must never lock:
+                                    // locking here left the recording
+                                    // hands-free while the key was down, and
+                                    // the next repeat press ended it mid-hold.
+                                    // A genuine second tap cannot reach this
+                                    // arm — its first release runs the grace
+                                    // to expiry (arming the tap window, 50ms
+                                    // vs a ~70ms fastest re-press) — so the
+                                    // double-tap lock is handled exclusively
+                                    // by the tap-window arm below.
                                     pending = None;
-                                    // A qualifying press inside the grace
-                                    // window is the second tap of a double tap:
-                                    // lock the still-running recording.
-                                    // Auto-repeat presses that cancel the release
-                                    // after a short tap are ineligible (the
-                                    // press lasted a few ms) and never lock.
-                                    if lock
-                                        && !only
-                                        && tap_is_eligible(&taps, &binding_id, now, min_t)
-                                    {
-                                        locked = Some(binding_id);
-                                    }
                                     continue;
                                 }
                                 PttAction::DeferRelease => {
@@ -626,6 +639,9 @@ mod tests {
         simulate_mode(events, lock, only, min_t_ms, true)
     }
 
+    /// `modifier_only: false` models a printable chord (`super+/`), where
+    /// `minimum_key_time` must not gate eligibility; `true` models a
+    /// modifier-only binding (`alt`), where it does. Mirrors `tap_is_eligible`.
     fn simulate_mode(
         events: &[Ev],
         lock: bool,
@@ -633,6 +649,18 @@ mod tests {
         min_t_ms: u64,
         push_to_talk: bool,
     ) -> SimResult {
+        simulate_binding(events, lock, only, min_t_ms, push_to_talk, true)
+    }
+
+    fn simulate_binding(
+        events: &[Ev],
+        lock: bool,
+        only: bool,
+        min_t_ms: u64,
+        push_to_talk: bool,
+        modifier_only: bool,
+    ) -> SimResult {
+        let min_t_ms = if modifier_only { min_t_ms } else { 0 };
         let only = lock && only;
         let mut stage = SimStage::Idle;
         let mut pending: Option<SimPending> = None;
@@ -651,9 +679,16 @@ mod tests {
             let now = clock_ms;
 
             match ev {
+                // The two timeout arms mirror the production `recv_timeout`
+                // arm, which is driven by the deadline of whatever action is
+                // pending: a `DeferRelease`-shaped timeout can only fire
+                // while a `DeferRelease` is pending, and a `TapWindow`-shaped
+                // one only while a `TapWindow` is. Each arm therefore peeks
+                // at the variant before taking it — an unconditional `take()`
+                // would silently drop the other variant and wedge the lock.
                 Ev::Grace => {
-                    // The `DeferRelease` timeout arm.
-                    if let Some(SimPending::DeferRelease) = pending.take() {
+                    if matches!(pending, Some(SimPending::DeferRelease)) {
+                        pending = None;
                         if stage == SimStage::Recording {
                             if lock && !only {
                                 let eligible =
@@ -675,7 +710,8 @@ mod tests {
                 Ev::TapWindow => {
                     // The `TapWindow` timeout arm: stop iff the window armed
                     // with an active recording.
-                    if let Some(SimPending::TapWindow) = pending.take() {
+                    if matches!(pending, Some(SimPending::TapWindow)) {
+                        pending = None;
                         if stage == SimStage::Recording {
                             stage = SimStage::Processing;
                             stops += 1;
@@ -708,15 +744,10 @@ mod tests {
                         recording_binding,
                     ) {
                         PttAction::CancelRelease => {
+                            // Mirror of production: a press cancelling a
+                            // deferred release is the same key still held
+                            // (auto-repeat). Cancel the release, never lock.
                             pending = None;
-                            // A qualifying press inside the grace window is the
-                            // second tap of a double tap: lock the recording.
-                            if lock
-                                && !only
-                                && press_start_ms.is_none_or(|start| now - start >= min_t_ms)
-                            {
-                                locked = true;
-                            }
                             continue;
                         }
                         PttAction::DeferRelease => {
@@ -1051,5 +1082,150 @@ mod tests {
         let result = simulate_mode(&events, false, false, 0, false);
         assert_eq!(result.stops, 0);
         assert_eq!(result.stage, SimStage::Recording);
+    }
+
+    // ---------------------------------------------------------------------
+    // `minimum_key_time` applies to modifier-only bindings only. A printable
+    // chord (`super+/`) cannot be brushed by accident the way a bare modifier
+    // can, and a natural double tap is ~70-120ms per tap — so a stored 0.2s
+    // floor used to make every tap ineligible: both taps were discarded, no
+    // lock and no transcription either.
+    // ---------------------------------------------------------------------
+
+    /// A 70ms tap: press, 13 spacer events (5ms each), release. The simulator
+    /// clock advances 5ms per event, so the press→release span is exactly
+    /// 70ms — under the 200ms floor, inside DOUBLE_TAP_WINDOW.
+    fn tap_70ms() -> Vec<Ev> {
+        let mut events = vec![Ev::Press];
+        events.extend(std::iter::repeat_n(Ev::Wait, 13));
+        events.push(Ev::Release);
+        events
+    }
+
+    /// Printable chord with a stored `minimum_key_time` of 200ms: a natural
+    /// 70ms double tap must lock the recording, not discard both taps.
+    #[test]
+    fn printable_chord_fast_double_tap_locks_despite_minimum_key_time() {
+        let mut events = tap_70ms(); // t=5 press → t=75 release
+        events.push(Ev::Grace); // t=80: arms the tap window
+        events.push(Ev::Wait);
+        events.push(Ev::Wait);
+        events.push(Ev::Wait); // t=95: clear the 30ms debounce
+        events.extend(tap_70ms()); // t=100 second press: locks
+        let result = simulate_binding(&events, true, false, 200, true, false);
+        assert_eq!(result.starts, 1, "the first tap must start exactly once");
+        assert_eq!(
+            result.discards, 0,
+            "a 70ms tap of a printable chord must never be discarded"
+        );
+        assert!(
+            result.locked,
+            "the second tap must lock the recording even with minimum_key_time=200ms"
+        );
+        assert_eq!(result.stage, SimStage::Recording);
+    }
+
+    /// Same sequence for a modifier-only binding keeps the floor: the first
+    /// tap is too short, so it is discarded and the window never arms; the
+    /// second press then starts a fresh recording instead of locking one.
+    #[test]
+    fn modifier_only_fast_double_tap_still_discarded_below_minimum_key_time() {
+        let mut events = tap_70ms();
+        events.push(Ev::Grace);
+        events.push(Ev::Wait);
+        events.push(Ev::Wait);
+        events.push(Ev::Wait);
+        events.extend(tap_70ms());
+        let result = simulate_binding(&events, true, false, 200, true, true);
+        assert_eq!(
+            result.discards, 1,
+            "the first tap is too short for a modifier-only binding"
+        );
+        assert!(!result.locked, "no tap was eligible, so nothing can lock");
+        assert_eq!(result.stops, 0);
+    }
+
+    /// Double-tap-only mode with a printable chord: a fast double tap must
+    /// start and lock (it used to start nothing at all).
+    #[test]
+    fn printable_chord_double_tap_only_fast_double_tap_starts_and_locks() {
+        let mut events = tap_70ms();
+        events.push(Ev::Grace);
+        events.push(Ev::Wait);
+        events.push(Ev::Wait);
+        events.push(Ev::Wait);
+        events.extend(tap_70ms());
+        let result = simulate_binding(&events, true, true, 200, true, false);
+        assert_eq!(result.starts, 1, "the double tap must start exactly once");
+        assert!(result.locked, "the double tap must lock the recording");
+        assert_eq!(result.stage, SimStage::Recording);
+    }
+
+    /// A single 70ms tap of a printable chord with the 200ms floor stored
+    /// transcribes normally on window expiry instead of being swallowed.
+    #[test]
+    fn printable_chord_single_fast_tap_transcribes_despite_minimum_key_time() {
+        let mut events = tap_70ms();
+        events.push(Ev::Grace);
+        events.push(Ev::TapWindow);
+        let result = simulate_binding(&events, true, false, 200, true, false);
+        assert_eq!(result.discards, 0);
+        assert_eq!(result.stops, 1, "the single tap must transcribe");
+        assert!(!result.locked);
+        assert_eq!(result.stage, SimStage::Processing);
+    }
+    /// X11 auto-repeat under the double-tap lock: a held key emits the
+    /// initial press, then (after the repeat delay) synthesized
+    /// release/press pairs, then one genuine release. The first synthesized
+    /// re-press arrives >= `minimum_key_time` after the original press, so
+    /// the `CancelRelease` arm used to read it as "the second tap of a
+    /// double tap" and LOCK the recording mid-hold; the next repeat press
+    /// then counted as the single stop-tap and ended the recording while
+    /// the key was still down. Recording must survive the whole burst and
+    /// transcribe exactly once after the genuine key-up.
+    ///
+    /// Asserted at every prefix of the burst, because the final state alone
+    /// masks the bug: later repeat pairs happen to unlock again.
+    #[test]
+    fn autorepeat_burst_under_lock_does_not_lock_mid_hold() {
+        let mut events = vec![Ev::Press];
+        events.extend(std::iter::repeat_n(Ev::Wait, 40)); // held to t=205
+        for _ in 0..6 {
+            events.push(Ev::Release);
+            events.push(Ev::Press);
+        }
+        events.push(Ev::Release); // genuine key-up
+        events.push(Ev::Grace); // arms the tap window (an eligible tap)
+        events.push(Ev::TapWindow); // window expires: transcribe
+
+        // The whole burst, plus the genuine release: nothing may lock or
+        // stop while the key is physically held.
+        let burst_len = 1 + 40 + 12;
+        for (i, _) in events.iter().enumerate().take(burst_len + 1) {
+            let r = simulate_binding(&events[..=i], true, false, 200, true, false);
+            assert!(
+                !r.locked,
+                "locked mid-hold at event {i}: auto-repeat must never lock the recording"
+            );
+            assert_eq!(
+                r.stops, 0,
+                "recording stopped mid-hold at event {i}: auto-repeat must not end it"
+            );
+            assert_eq!(
+                r.stage,
+                SimStage::Recording,
+                "recording must stay active at event {i}"
+            );
+        }
+
+        let result = simulate_binding(&events, true, false, 200, true, false);
+        assert_eq!(result.starts, 1);
+        assert_eq!(
+            result.stops, 1,
+            "the genuine key-up transcribes exactly once"
+        );
+        assert!(!result.locked);
+        assert_eq!(result.stage, SimStage::Processing);
+        assert_eq!(result.discards, 0);
     }
 }

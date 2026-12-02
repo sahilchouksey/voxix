@@ -277,19 +277,20 @@ impl TranscriptionCoordinator {
                                 recording_binding,
                             ) {
                                 PttAction::CancelRelease => {
+                                    // A press that cancels a deferred release
+                                    // is the same physical key still held
+                                    // down (X11 auto-repeat: a synthesized
+                                    // release/press pair). It must never lock:
+                                    // locking here left the recording
+                                    // hands-free while the key was down, and
+                                    // the next repeat press ended it mid-hold.
+                                    // A genuine second tap cannot reach this
+                                    // arm — its first release runs the grace
+                                    // to expiry (arming the tap window, 50ms
+                                    // vs a ~70ms fastest re-press) — so the
+                                    // double-tap lock is handled exclusively
+                                    // by the tap-window arm below.
                                     pending = None;
-                                    // A qualifying press inside the grace
-                                    // window is the second tap of a double tap:
-                                    // lock the still-running recording.
-                                    // Auto-repeat presses that cancel the release
-                                    // after a short tap are ineligible (the
-                                    // press lasted a few ms) and never lock.
-                                    if lock
-                                        && !only
-                                        && tap_is_eligible(&taps, &binding_id, now, min_t)
-                                    {
-                                        locked = Some(binding_id);
-                                    }
                                     continue;
                                 }
                                 PttAction::DeferRelease => {
@@ -743,15 +744,10 @@ mod tests {
                         recording_binding,
                     ) {
                         PttAction::CancelRelease => {
+                            // Mirror of production: a press cancelling a
+                            // deferred release is the same key still held
+                            // (auto-repeat). Cancel the release, never lock.
                             pending = None;
-                            // A qualifying press inside the grace window is the
-                            // second tap of a double tap: lock the recording.
-                            if lock
-                                && !only
-                                && press_start_ms.is_none_or(|start| now - start >= min_t_ms)
-                            {
-                                locked = true;
-                            }
                             continue;
                         }
                         PttAction::DeferRelease => {
@@ -1177,5 +1173,59 @@ mod tests {
         assert_eq!(result.stops, 1, "the single tap must transcribe");
         assert!(!result.locked);
         assert_eq!(result.stage, SimStage::Processing);
+    }
+    /// X11 auto-repeat under the double-tap lock: a held key emits the
+    /// initial press, then (after the repeat delay) synthesized
+    /// release/press pairs, then one genuine release. The first synthesized
+    /// re-press arrives >= `minimum_key_time` after the original press, so
+    /// the `CancelRelease` arm used to read it as "the second tap of a
+    /// double tap" and LOCK the recording mid-hold; the next repeat press
+    /// then counted as the single stop-tap and ended the recording while
+    /// the key was still down. Recording must survive the whole burst and
+    /// transcribe exactly once after the genuine key-up.
+    ///
+    /// Asserted at every prefix of the burst, because the final state alone
+    /// masks the bug: later repeat pairs happen to unlock again.
+    #[test]
+    fn autorepeat_burst_under_lock_does_not_lock_mid_hold() {
+        let mut events = vec![Ev::Press];
+        events.extend(std::iter::repeat_n(Ev::Wait, 40)); // held to t=205
+        for _ in 0..6 {
+            events.push(Ev::Release);
+            events.push(Ev::Press);
+        }
+        events.push(Ev::Release); // genuine key-up
+        events.push(Ev::Grace); // arms the tap window (an eligible tap)
+        events.push(Ev::TapWindow); // window expires: transcribe
+
+        // The whole burst, plus the genuine release: nothing may lock or
+        // stop while the key is physically held.
+        let burst_len = 1 + 40 + 12;
+        for (i, _) in events.iter().enumerate().take(burst_len + 1) {
+            let r = simulate_binding(&events[..=i], true, false, 200, true, false);
+            assert!(
+                !r.locked,
+                "locked mid-hold at event {i}: auto-repeat must never lock the recording"
+            );
+            assert_eq!(
+                r.stops, 0,
+                "recording stopped mid-hold at event {i}: auto-repeat must not end it"
+            );
+            assert_eq!(
+                r.stage,
+                SimStage::Recording,
+                "recording must stay active at event {i}"
+            );
+        }
+
+        let result = simulate_binding(&events, true, false, 200, true, false);
+        assert_eq!(result.starts, 1);
+        assert_eq!(
+            result.stops, 1,
+            "the genuine key-up transcribes exactly once"
+        );
+        assert!(!result.locked);
+        assert_eq!(result.stage, SimStage::Processing);
+        assert_eq!(result.discards, 0);
     }
 }

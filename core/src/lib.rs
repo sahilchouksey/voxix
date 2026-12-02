@@ -82,26 +82,72 @@ fn level_filter_from_u8(value: u8) -> log::LevelFilter {
     }
 }
 
-fn build_console_filter() -> env_filter::Filter {
-    let mut builder = EnvFilterBuilder::new();
+/// Default per-target silencing for log targets that are pure noise at the
+/// level the rest of the app runs at. `ort::lifetime` emits a TRACE line
+/// for every ONNX Value created or dropped (1567 lines in 2s during a model
+/// load), which rotates the ~1200-line file ring in about two minutes and
+/// hides real diagnostics.
+///
+/// These are DEFAULTS: a directive is added to the builder BEFORE the
+/// user's `RUST_LOG` is parsed, and `env_filter` lets the later directive
+/// win for the same target, so `RUST_LOG=ort::lifetime=trace` still
+/// overrides this.
+pub(crate) const QUIET_LOG_TARGETS: &[(&str, log::LevelFilter)] =
+    &[("ort::lifetime", log::LevelFilter::Off)];
 
-    match std::env::var("RUST_LOG") {
-        Ok(spec) if !spec.trim().is_empty() => {
-            if let Err(err) = builder.try_parse(&spec) {
+/// Whether a log record's target is silenced by default at `level`. Used by
+/// the file and webview targets, which filter on a plain level and have no
+/// per-target directives, so the same noise list applies to every sink.
+/// Mirrors `env_filter`'s own semantics: a record passes a directive when
+/// its level is at or below the directive's level, so with `Off` nothing at
+/// that target passes — which is exactly "silenced at every level".
+pub(crate) fn is_quiet_log_target(target: &str, level: log::Level) -> bool {
+    QUIET_LOG_TARGETS
+        .iter()
+        .any(|(t, max)| target == *t && (*max == log::LevelFilter::Off || level > *max))
+}
+
+/// Apply the default noise directives to a builder. Must run before the
+/// user's `RUST_LOG` spec is parsed so the user can still override.
+pub(crate) fn apply_quiet_log_targets(builder: &mut EnvFilterBuilder) -> &mut EnvFilterBuilder {
+    for (target, level) in QUIET_LOG_TARGETS {
+        builder.filter_module(target, *level);
+    }
+    builder
+}
+
+/// Build the console/daemon filter from an explicit `RUST_LOG` spec (or
+/// `None` when unset). Pure in its inputs so the directive ordering is
+/// unit-testable without racing the process environment.
+pub(crate) fn build_filter_for(
+    rust_log: Option<&str>,
+    default_level: log::LevelFilter,
+) -> env_filter::Filter {
+    let mut builder = EnvFilterBuilder::new();
+    apply_quiet_log_targets(&mut builder);
+
+    match rust_log.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => {
+            if builder.try_parse(spec).is_err() {
                 log::warn!(
-                    "Ignoring invalid RUST_LOG value '{}': {}. Falling back to info-level console logging",
-                    spec,
-                    err
+                    "Ignoring invalid RUST_LOG value '{spec}'. Falling back to {default_level:?} logging"
                 );
-                builder.filter_level(log::LevelFilter::Info);
+                builder.filter_level(default_level);
             }
         }
-        _ => {
-            builder.filter_level(log::LevelFilter::Info);
+        None => {
+            builder.filter_level(default_level);
         }
     }
 
     builder.build()
+}
+
+fn build_console_filter() -> env_filter::Filter {
+    build_filter_for(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        log::LevelFilter::Info,
+    )
 }
 
 pub(crate) fn show_main_window(app: &AppHandle) {
@@ -919,6 +965,81 @@ mod headless_guard_tests {
     }
 }
 
+#[cfg(test)]
+mod log_filter_tests {
+    use super::*;
+    use log::Log as _;
+
+    fn record(target: &'static str, level: log::Level) -> log::Record<'static> {
+        log::Record::builder()
+            .level(level)
+            .target(target)
+            .args(format_args!("x"))
+            .build()
+    }
+
+    /// The `ort::lifetime` TRACE firehose (one line per ONNX Value) rotated
+    /// the file log ring in ~2 minutes and hid real diagnostics. The default
+    /// directive list must silence it.
+    #[test]
+    fn default_directives_silence_ort_lifetime() {
+        let f = build_filter_for(None, log::LevelFilter::Trace);
+        assert!(
+            !f.matches(&record("ort::lifetime", log::Level::Trace)),
+            "ort::lifetime TRACE must be off by default, even at a Trace log level"
+        );
+    }
+
+    /// Silencing is per target: everything else still passes at its level.
+    #[test]
+    fn quiet_targets_do_not_affect_other_targets() {
+        let f = build_filter_for(None, log::LevelFilter::Trace);
+        assert!(f.matches(&record("ort::session", log::Level::Trace)));
+        assert!(f.matches(&record("service::batch", log::Level::Info)));
+        assert!(f.matches(&record("voxix_app_lib::actions", log::Level::Debug)));
+    }
+
+    /// A user `RUST_LOG` still overrides the default: the directive is added
+    /// BEFORE the spec is parsed, and the later directive wins.
+    #[test]
+    fn rust_log_overrides_the_default() {
+        let f = build_filter_for(Some("trace,ort::lifetime=trace"), log::LevelFilter::Info);
+        assert!(
+            f.matches(&record("ort::lifetime", log::Level::Trace)),
+            "an explicit RUST_LOG directive must win over the default"
+        );
+    }
+
+    /// A user spec that does not mention the target keeps the default.
+    #[test]
+    fn rust_log_without_the_target_keeps_it_quiet() {
+        let f = build_filter_for(Some("trace"), log::LevelFilter::Info);
+        assert!(!f.matches(&record("ort::lifetime", log::Level::Trace)));
+        assert!(f.matches(&record("anything_else", log::Level::Trace)));
+    }
+
+    /// A spec `env_filter` genuinely rejects (`=maybe` is not a level; a
+    /// bare non-level token is accepted as a module directive, which the
+    /// daemon separately warns about) falls back to the default level, and
+    /// the noise stays quiet.
+    #[test]
+    fn invalid_rust_log_falls_back_and_stays_quiet() {
+        let f = build_filter_for(Some("service::x=maybe"), log::LevelFilter::Info);
+        assert!(!f.matches(&record("ort::lifetime", log::Level::Trace)));
+        assert!(f.matches(&record("service::x", log::Level::Info)));
+    }
+
+    /// The file/webview targets filter on a plain level; they must apply the
+    /// same noise list, since that is where the firehose actually landed.
+    #[test]
+    fn is_quiet_log_target_matches_only_the_noise_target() {
+        assert!(is_quiet_log_target("ort::lifetime", log::Level::Trace));
+        assert!(is_quiet_log_target("ort::lifetime", log::Level::Error));
+        assert!(!is_quiet_log_target("ort::session", log::Level::Trace));
+        assert!(!is_quiet_log_target("voxix_app_lib", log::Level::Trace));
+    }
+}
+
 /// Headless one-shot transcription for the `--transcribe-file` / `--list-devices`
 /// path. Drives the same `TranscriptionManager::transcribe` the app uses; no
 /// mic, no VAD, no download. Returns a process exit code (0 ok, 1 runtime
@@ -1285,6 +1406,7 @@ pub fn run(cli_args: CliArgs) {
                     .filter(|metadata| {
                         let file_level = FILE_LOG_LEVEL.load(Ordering::Relaxed);
                         metadata.level() <= level_filter_from_u8(file_level)
+                            && !is_quiet_log_target(metadata.target(), metadata.level())
                     }),
                     // Stream logs to the webview (via the `log://log` event) so the
                     // debug panel's live log viewer can show them in real time. Only
@@ -1294,6 +1416,7 @@ pub fn run(cli_args: CliArgs) {
                         WEBVIEW_LOG_STREAMING.load(Ordering::Relaxed)
                             && metadata.level()
                                 <= level_filter_from_u8(FILE_LOG_LEVEL.load(Ordering::Relaxed))
+                            && !is_quiet_log_target(metadata.target(), metadata.level())
                     }),
                 ])
                 .build(),

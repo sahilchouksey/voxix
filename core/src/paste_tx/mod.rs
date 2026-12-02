@@ -52,6 +52,11 @@ use windows as platform;
 /// paste paths.
 pub(crate) mod windows_classify;
 
+/// Pure frontmost-app classification for macOS delivery decisions (Paced
+/// typing into remote-desktop clients). Compiled everywhere (unit tests run
+/// on any OS); consumed only by the macOS paste path.
+pub(crate) mod macos_classify;
+
 /// Windows-only FFI helpers live in the platform module; the pure
 /// classifier calls into it from the legacy adjust hook.
 #[cfg(target_os = "windows")]

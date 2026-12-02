@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="docs/assets/intro.mp4"><img src="docs/assets/intro.gif" alt="VoxiX — 20× real-time on-device speech-to-text" width="880" /></a><br>
+  <a href="docs/assets/intro.mp4"><img src="docs/assets/intro.gif" alt="VoxiX — say it, it's typed. On-device speech-to-text at 20× real-time" width="880" /></a><br>
   <sub><a href="docs/assets/intro.mp4">▶ Watch the intro (mp4)</a> — smoother than the GIF; rendered from the app's own design tokens</sub>
 </p>
 

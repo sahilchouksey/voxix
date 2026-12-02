@@ -259,7 +259,22 @@ fn paste_via_clipboard(
         result
     };
 
-    #[cfg(not(target_os = "linux"))]
+    // Windows: the transcript write replaces the plain arboard write with
+    // the exclusion-marked raw write (hex #851, item 8) — Win+V history and
+    // cloud sync must not record the transcription. Failure degrades to the
+    // arboard write (the paste itself still proceeds; only the exclusion
+    // marking is lost).
+    #[cfg(target_os = "windows")]
+    let write_result = unsafe {
+        crate::paste_tx::windows::write_text_excluding_history(text).or_else(|e| {
+            log::warn!("Exclusion-marked transcript write failed ({e}); writing unmarked");
+            clipboard
+                .write_text(text)
+                .map_err(|we| format!("Failed to write to clipboard: {we}"))
+        })
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let write_result = clipboard
         .write_text(text)
         .map_err(|e| format!("Failed to write to clipboard: {}", e));

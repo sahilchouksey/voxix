@@ -59,6 +59,22 @@ const MAX_FORMAT_BYTES: usize = 64 * 1024 * 1024;
 /// (hex REMOTE_DESKTOP_PASTE_DELAY, src/windows/paste.rs:25-28).
 const REMOTE_DESKTOP_PASTE_DELAY: Duration = Duration::from_millis(400);
 
+/// Registered clipboard-format names that keep the transcript out of Win+V
+/// history and cloud sync (hex #851 sets the two-method chain,
+/// src/windows/paste.rs:326-331): ExcludeClipboardContentFromMonitorProcessing
+/// excludes the content from monitoring (history AND cloud per Microsoft's
+/// clipboard-identity docs); CanIncludeInClipboardHistory=0 and
+/// CanUploadToCloudClipboard=0 are the explicit per-surface opt-outs Chrome
+/// writes for Incognito copies. All three are registered atoms carrying a
+/// DWORD; a format that fails to register is skipped (degrade: the transcript
+/// may appear in history — never destructive). The pure arg/format-name
+/// construction is unit-testable; the FFI write is not (Linux host).
+const EXCLUSION_FORMATS: [(&str, u32); 3] = [
+    ("ExcludeClipboardContentFromMonitorProcessing", 1),
+    ("CanIncludeInClipboardHistory", 0),
+    ("CanUploadToCloudClipboard", 0),
+];
+
 const IMAGE_BITMAP_TYPE: GDI_IMAGE_TYPE = GDI_IMAGE_TYPE(0);
 const LR_CREATEDIBSECTION_FLAG: IMAGE_FLAGS = IMAGE_FLAGS(0x2000);
 
@@ -224,6 +240,70 @@ unsafe fn render_text(shared: &WinTxShared) {
     if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0))).is_err() {
         let _ = GlobalFree(Some(hg));
     }
+}
+
+/// Writes CF_UNICODETEXT and marks the formats that keep the content out of
+/// Win+V history and cloud sync (hex #851, src/windows/paste.rs:326-342 —
+/// hex marks the paste write itself). The clipboard must NOT be open; the
+/// helper opens it ownerless (a null HWND is the documented "no window"
+/// association) and closes it. Used for the transcript write only — restore
+/// and snapshot writes are the user's own content and stay unmarked.
+/// NOTE: the FFI body cannot run on a Linux host (no user32/kernel32); the
+/// EXCLUSION_FORMATS construction is the unit-tested part. A failed marking
+/// degrades to an ordinary write (the caller falls back) — never
+/// destructive.
+pub(crate) unsafe fn write_text_excluding_history(text: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    OpenClipboard(None).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+
+        for (name, value) in EXCLUSION_FORMATS {
+            let name_wide = wide(name);
+            let format = RegisterClipboardFormatW(PCWSTR(name_wide.as_ptr()));
+            if format == 0 {
+                continue;
+            }
+            if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>()) {
+                let ptr = GlobalLock(hg) as *mut u32;
+                if !ptr.is_null() {
+                    *ptr = value;
+                    let _ = GlobalUnlock(hg);
+                    if SetClipboardData(format, Some(HANDLE(hg.0))).is_err() {
+                        let _ = GlobalFree(Some(hg));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(hg));
+                }
+            }
+        }
+
+        let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, wide_text.len() * 2) else {
+            return Err("GlobalAlloc failed for transcript text".to_string());
+        };
+        let ptr = GlobalLock(hg) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hg));
+            return Err("GlobalLock failed for transcript text".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide_text.as_ptr(), ptr, wide_text.len());
+        let _ = GlobalUnlock(hg);
+        if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0))).is_err() {
+            let _ = GlobalFree(Some(hg));
+            return Err("SetClipboardData failed for transcript text".to_string());
+        }
+        Ok(())
+    })();
+    let closed = CloseClipboard();
+    result?;
+    closed.map_err(|e| format!("CloseClipboard failed: {e}"))
 }
 
 unsafe extern "system" fn paste_wnd_proc(
@@ -459,11 +539,7 @@ unsafe fn publish(hwnd: HWND) -> Result<u32, String> {
 unsafe fn publish_formats() -> Result<(), String> {
     EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
 
-    for (name, value) in [
-        ("ExcludeClipboardContentFromMonitorProcessing", 1u32),
-        ("CanIncludeInClipboardHistory", 0u32),
-        ("CanUploadToCloudClipboard", 0u32),
-    ] {
+    for (name, value) in EXCLUSION_FORMATS {
         let name_wide = wide(name);
         let format = RegisterClipboardFormatW(PCWSTR(name_wide.as_ptr()));
         if format == 0 {

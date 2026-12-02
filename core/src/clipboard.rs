@@ -83,19 +83,16 @@ fn paste_via_clipboard_failed_with_chord_error(err: &str) -> bool {
 /// Whether the saved clipboard should be written back now. Hex semantics
 /// (src/paste/clipboard_restore.rs:20-27): restore only if the clipboard
 /// still holds what we pasted; if the user copied something during the
-/// window, stand down and leave their copy.
+/// window, stand down and leave their copy. With nothing saved (empty or
+/// unreadable pre-paste clipboard) there is nothing to restore — hex's
+/// NothingToRestore — so the transcript stays for a manual Ctrl+V; only the
+/// untrusted-read fallback in the caller restores (clears) unconditionally.
 fn should_restore_clipboard(
     current_contents: Option<&str>,
     our_paste: &str,
     saved_text: Option<&String>,
 ) -> bool {
-    // Nothing was saved (the clipboard was empty or unreadable pre-paste):
-    // restore means clearing, which must still happen so the transcript does
-    // not linger — the read-back guard decides above this function.
-    match saved_text {
-        None => true,
-        Some(_) => current_contents == Some(our_paste),
-    }
+    saved_text.is_some() && current_contents == Some(our_paste)
 }
 
 /// Whether the post-chord read-back can be trusted for the restore guard.
@@ -1602,9 +1599,9 @@ mod tests {
             "our paste",
             Some(&saved)
         ));
-        // Nothing saved (clipboard was empty/unreadable pre-paste): restore
-        // (clearing) still applies so the transcript never lingers.
-        assert!(should_restore_clipboard(
+        // Nothing saved (clipboard was empty/unreadable pre-paste): hex's
+        // NothingToRestore — nothing to put back, so the transcript stays.
+        assert!(!should_restore_clipboard(
             Some("our paste"),
             "our paste",
             None
@@ -1618,6 +1615,25 @@ mod tests {
         assert!(!read_back_trusted(&Err(())));
         assert!(!read_back_trusted(&Ok(String::new())));
         assert!(read_back_trusted(&Ok("some text".to_string())));
+    }
+
+    /// Image-only restore: the clipboard held no text pre-paste (a
+    /// screenshot), so there is nothing to restore — hex's
+    /// NothingToRestore. The transcript stays on the clipboard either way;
+    /// only an untrusted read-back falls back to the unconditional
+    /// restore/clear in the caller.
+    #[test]
+    fn image_only_save_has_nothing_to_restore() {
+        assert!(!should_restore_clipboard(
+            Some("our paste"),
+            "our paste",
+            None
+        ));
+        assert!(!should_restore_clipboard(
+            Some("user copied this"),
+            "our paste",
+            None
+        ));
     }
 
     #[test]

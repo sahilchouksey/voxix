@@ -1,4 +1,4 @@
-//! Frontmost-app classification for macOS paste delivery (pure; hex
+//! Frontmost-app classification for macOS paste delivery (pure; the reference
 //! typing_for_frontmost, src/paste/macos.rs:481-498 + REMOTE_DESKTOP_CLIENTS
 //! at :114).
 //!
@@ -7,7 +7,7 @@
 //! running-Chromium probe that is not verifiable here — it is stubbed off
 //! (honest no-op) until the probe exists (plan §2.4).
 
-/// How to deliver text to the frontmost app (hex Typing).
+/// How to deliver text to the frontmost app (the reference Typing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypingChoice {
     /// Clipboard paste as today.
@@ -20,10 +20,10 @@ pub(crate) enum TypingChoice {
 }
 
 /// Remote-desktop clients whose ⌘V races the clipboard forward
-/// (hex REMOTE_DESKTOP_CLIENTS, src/paste/macos.rs:114).
+/// (the reference REMOTE_DESKTOP_CLIENTS, src/paste/macos.rs:114).
 const REMOTE_DESKTOP_CLIENTS: [&str; 2] = ["com.microsoft.rdc.macos", "com.microsoft.windowsapp"];
 
-/// Whether `bundle_id` is one of the remote-desktop clients (hex
+/// Whether `bundle_id` is one of the remote-desktop clients (reference
 /// is_remote_desktop_client — case-insensitive contains).
 pub(crate) fn is_remote_desktop_client(bundle_id: &str) -> bool {
     REMOTE_DESKTOP_CLIENTS
@@ -31,7 +31,7 @@ pub(crate) fn is_remote_desktop_client(bundle_id: &str) -> bool {
         .any(|client| client.eq_ignore_ascii_case(bundle_id))
 }
 
-/// How to deliver text to the app with this bundle id (hex
+/// How to deliver text to the app with this bundle id (reference
 /// typing_for_frontmost: the bundle decides first, so a remote desktop
 /// client never pays for the Chromium check). `chromium_race_detected` is
 /// the running-Chromium probe result — currently stubbed false at the call
@@ -50,7 +50,7 @@ pub(crate) fn typing_for_bundle(
 }
 
 /// Whether Paced typing can handle this text: it cannot type line breaks
-/// (hex refuses multi-line into typing apps, src/paste/macos.rs:303-307 —
+/// (the reference refuses multi-line into typing apps, src/paste/macos.rs:303-307 —
 /// "this app requires typing; cannot type line breaks"). Pure guard so the
 /// refusal decision is tested without a mac.
 pub(crate) fn paced_typing_accepts(text: &str) -> bool {

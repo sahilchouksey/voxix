@@ -56,11 +56,11 @@ const MAX_FORMAT_BYTES: usize = 64 * 1024 * 1024;
 /// Remote-desktop clients forward a clipboard change to the remote session
 /// asynchronously and the remote fetches the text only when it pastes; a
 /// chord sent at once can reach the remote before the new clipboard does
-/// (hex REMOTE_DESKTOP_PASTE_DELAY, src/windows/paste.rs:25-28).
+/// (the reference REMOTE_DESKTOP_PASTE_DELAY, src/windows/paste.rs:25-28).
 const REMOTE_DESKTOP_PASTE_DELAY: Duration = Duration::from_millis(400);
 
 /// Registered clipboard-format names that keep the transcript out of Win+V
-/// history and cloud sync (hex #851 sets the two-method chain,
+/// history and cloud sync (the reference #851 sets the two-method chain,
 /// src/windows/paste.rs:326-331): ExcludeClipboardContentFromMonitorProcessing
 /// excludes the content from monitoring (history AND cloud per Microsoft's
 /// clipboard-identity docs); CanIncludeInClipboardHistory=0 and
@@ -95,7 +95,7 @@ pub(super) struct WinTxShared {
     auto_submit_key: AutoSubmitKey,
     /// ClipboardHandling::CopyToClipboard — settle by leaving the transcript
     /// on the clipboard as plain text instead of restoring the snapshot.
-    /// Also flipped at runtime when the chord is rejected (hex #2975): the
+    /// Also flipped at runtime when the chord is rejected (the reference #2975): the
     /// transcript must not be restored over when nothing was pasted.
     preserve_transcript: Mutex<bool>,
 }
@@ -110,7 +110,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Reads the foreground window's class, its process-path file stem, and the
 /// keyboard-focused window's class — the inputs of the pure classifier
-/// (hex Foreground::read, src/windows/paste.rs:130-149). Any read failing
+/// (the reference Foreground::read, src/windows/paste.rs:130-149). Any read failing
 /// yields None for that field; the classifier is total over that.
 pub(super) unsafe fn classify_foreground_window() -> windows_classify::PasteTarget {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
@@ -243,8 +243,8 @@ unsafe fn render_text(shared: &WinTxShared) {
 }
 
 /// Writes CF_UNICODETEXT and marks the formats that keep the content out of
-/// Win+V history and cloud sync (hex #851, src/windows/paste.rs:326-342 —
-/// hex marks the paste write itself). The clipboard must NOT be open; the
+/// Win+V history and cloud sync (the reference #851, src/windows/paste.rs:326-342 —
+/// the reference marks the paste write itself). The clipboard must NOT be open; the
 /// helper opens it ownerless (a null HWND is the documented "no window"
 /// association) and closes it. Used for the transcript write only — restore
 /// and snapshot writes are the user's own content and stay unmarked.
@@ -743,7 +743,7 @@ pub(super) fn run(
 ) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-    // Foreground classification BEFORE the publish (hex resolves the target
+    // Foreground classification BEFORE the publish (the reference resolves the target
     // first, src/windows/paste.rs:283-289): a shell target never gets a
     // chord, and remote-desktop timing/java shift suppression need the class
     // before injection.
@@ -751,7 +751,7 @@ pub(super) fn run(
     if target == windows_classify::PasteTarget::Shell {
         // Nothing in front takes a paste: leave the transcript for a manual
         // Ctrl+V instead of sending it to the desktop/taskbar flyout and
-        // losing it (hex :344-363 — its copy path keeps the transcript too).
+        // losing it (the reference :344-363 — its copy path keeps the transcript too).
         let message = "Copied to clipboard — the paste target is the Windows shell (desktop or taskbar), so no paste was sent. Press Ctrl+V to paste.";
         warn!("[reliable-paste] {message}");
         app_handle
@@ -764,7 +764,7 @@ pub(super) fn run(
     let is_remote_desktop = target == windows_classify::PasteTarget::RemoteDesktop;
     let shift = match paste_method {
         // CtrlShiftV expresses terminal paste; java targets force plain
-        // Ctrl+V (hex paste_with_shift_into, :50-56).
+        // Ctrl+V (the reference paste_with_shift_into, :50-56).
         PasteMethod::CtrlShiftV => match target {
             windows_classify::PasteTarget::JavaApp => PasteMethod::CtrlV,
             other => other,
@@ -774,7 +774,7 @@ pub(super) fn run(
     let paste_method = &shift;
     if is_remote_desktop {
         // The remote forwards a clipboard change asynchronously and fetches
-        // the text only when it pastes: give the publish a head start (hex
+        // the text only when it pastes: give the publish a head start (reference
         // REMOTE_DESKTOP_PASTE_DELAY, :25-28).
         std::thread::sleep(REMOTE_DESKTOP_PASTE_DELAY);
     }
@@ -804,7 +804,7 @@ pub(super) fn run(
     }
     info!("[reliable-paste] published transcript (delayed render)");
 
-    // Sequence re-check before injection (hex :289-295): if the clipboard
+    // Sequence re-check before injection (the reference :289-295): if the clipboard
     // changed while the transcript was being prepared (a fast external copy
     // between snapshot and publish), abort — restoring would clobber the
     // user's copy, and injecting would paste the wrong thing. The transcript
@@ -835,7 +835,7 @@ pub(super) fn run(
             // Windows refused the chord (elevated window / security software,
             // UIPI): nothing was pasted, so the transcript must stay on the
             // clipboard for a manual Ctrl+V instead of the snapshot coming
-            // back over it (hex #2975 semantics, src/windows/paste.rs:596-605).
+            // back over it (the reference #2975 semantics, src/windows/paste.rs:596-605).
             shared.state.lock().unwrap().injection_failed = true;
             *shared.preserve_transcript.lock().unwrap() = true;
             error!("[reliable-paste] failed to send paste chord: {e}");

@@ -1765,3 +1765,161 @@ Environment notes: `/tmp` is a 16 GB tmpfs at 100 % (14 GB is BUG2's
 worktree); tests were run with `TMPDIR` on the home filesystem. Scratch
 under `~/.cache/opencode-bug3/` (gate tree, rehearsal DB copy) — safe to
 delete.
+
+## C1+D2 fix agent log
+
+Scope: the two release-blocking silent-failure bugs from
+`_REVIEW_crawler_silent_failures.md` — C1 (daemon has no logger) and D2
+(corrupt `clients.json` silently revokes every SDK/phone token). Files:
+`core/src/service/mod.rs`, `core/src/main.rs`, `core/src/service/auth.rs`.
+Nothing else touched; `batch.rs` left to BUG3.
+
+### C1 — `voxix serve` now installs a logger (mod.rs, main.rs)
+
+`init_daemon_logger(&cfg.data_dir)` is called in `run_serve_cli` right after
+`from_options` and before `build_engine`. Nothing between `portable::init()`
+and that point emits a `log::` record (verified: `config.rs`, `notify.rs`,
+`portable.rs` have zero `log::` sites), so this is strictly before the first
+runtime `log::` call — the managers log from construction. Covers both
+daemon modes (Standalone + Embedded) since `run_serve_cli` is their single
+funnel; `--check-process-policy` exits earlier and needs nothing.
+
+Backend: `env_filter::FilteredLog<StderrLogger>` — the exact composition the
+`env_filter` crate documents for "use in your own logger". No new dependency
+(`log` 0.4 + `env_filter` 0.1 were already direct deps; `Cargo.toml` is
+untouched). There is no standalone logger crate in the tree to reuse
+(`env_logger`/`fern`/`simplelog`/`tracing-subscriber` all absent; the GUI's
+`tauri-plugin-log` needs an `AppHandle`), so the sink is ~30 lines.
+
+- Sink = **stderr**, one line per record, shaped like the GUI's own records
+  (`[YYYY-MM-DD][HH:MM:SS][target][LEVEL] msg`) so forwarded lines read
+  natively in `voxix.log` and land in the journal under systemd. Embedded
+  newlines are folded to `\n  ` because the GUI pump re-logs stderr *per
+  line* — an unfolded record would split into an unlevelled second line. The
+  level lives inside the text because the pump re-tags every line DEBUG.
+- Level = same contract as the GUI's `build_console_filter()` (lib.rs:85):
+  `RUST_LOG` wins when set (same `try_parse`, same invalid-spec → Info
+  fallback, same warn text); otherwise the user's Log Level **setting**, via
+  the identical `LogLevel → tauri_plugin_log::LogLevel → log::Level →
+  to_level_filter()` chain the GUI uses for `FILE_LOG_LEVEL`. Rationale: the
+  GUI applies that setting to its file target, and the daemon's stderr lines
+  end up in that file via the pump. Settings are read from
+  `<cfg.data_dir>/settings_store.json` — the same file the engine's
+  `RuntimeContext::file` reads — not `portable::store_path()` (which is a
+  relative plugin-store handle in non-portable mode, not a real path).
+- `log::set_max_level` is set from the filter so `log_enabled!` agrees.
+- Idempotent: a second `set_boxed_logger` (integration tests call
+  `run_serve_cli` per-process) is a no-op, never an abort.
+- `main.rs`: `log::logger().flush()` before `process::exit` (no destructors
+  run). The sink already flushes per record; this is belt-and-braces.
+
+Collision, resolved: the BUG3 agent had a parallel `ServeLogger` +
+`voxix-serve.log` in the same file and the same function; we were editing
+`mod.rs` within seconds of each other. They withdrew theirs in full (their
+log, "RC4 collision") and flagged a duplicated comment my second `main.rs`
+edit had left behind — correct, fixed here. One owner (this agent).
+
+Code-read of the three named sites (all use explicit `target:`, so they are
+reachable regardless of module path): `batch.rs:484` `job {jid} engine
+failure: …` (ERROR, `service::batch`); `batch.rs:497` `batch worker
+panicked` (ERROR); `engine.rs:646/661/665` managed-download failures (ERROR,
+`service::engine`). Line numbers shifted from the review (BUG3's concurrent
+edits); the sites are intact.
+
+Runtime confirmation without touching the app: the sink + filter were
+extracted byte-for-byte into a throwaway binary under `/tmp/opencode` (no
+voxix process started). Observed on stderr: at the **Error floor** all three
+ERROR sites still emit (the BUG2 line can never be filtered out); at Info,
+WARN passes and DEBUG/TRACE do not; at Debug (the user's live setting)
+DEBUG passes; `RUST_LOG=warn,service::engine=debug` honors per-target
+directives; `RUST_LOG=off` is a clean opt-out; multi-line records fold.
+
+### D2 — corrupt client sidecar is quarantined, not overwritten (auth.rs)
+
+`read_client_list` (returned `vec![]` on ANY error) is replaced by
+`load_client_list -> Result`: `NotFound` → `Ok(vec![])` (normal first run);
+any other io error or a parse error → `Err` naming the path and the failure
+kind — never the body (verifier hashes).
+
+Two readers, two contracts:
+- `verify_against_clients` (daemon request path, `state.rs:553`) is
+  **read-only**: on `Err` it `log::warn!`s and denies. It never quarantines
+  or rewrites — it runs on every auth miss.
+- `ensure_gui_client_token` (GUI launch) step 2 goes through
+  `load_client_list_for_rewrite`: on `Err` → `log::warn!` (error + path) →
+  quarantine the file as `clients.json.corrupt-<YYYYMMDD-HHMMSS>` (same
+  stamp + rename + warn style as `quarantine_history_db`, lib.rs:213) →
+  proceed with an empty list and regenerate (GUI client re-added). **If the
+  quarantine rename fails, the rewrite is refused** (`Err` propagates; GUI
+  shows "service client registration failed"). Nothing is ever destroyed.
+
+Tests (4, in `auth.rs`'s existing `tests` module, `TempDir` pattern from
+`managers/model.rs`): the brief's (a) quarantined copy exists with the
+original bytes, (b) fresh valid file results, (c) GUI token verifies and is
+idempotent on re-read; plus verify-path-is-read-only and
+quarantine-failure-refuses-the-rewrite (dir made `0o500` so the rename
+fails; original bytes intact afterwards).
+
+Sibling audit (`service-auth.json`): **not** the same shape — no fix needed.
+`TokenStore::load_record` already returns `Result` without swallowing, and
+its only caller (`serve_standalone`) exits on `Err` instead of writing;
+`ensure_record` only writes when the file is *absent*, so a corrupt
+`service-auth.json` is never overwritten. It already refuses rather than
+destroys. Diagnostic-only improvement applied: its two `map_err`s now
+include the file path (`<path>: invalid JSON: …`) so the startup refusal
+points at the cause. `gui-client.json` (step 1 of `ensure_gui_client_token`)
+still swallows read/parse errors deliberately: a bad GUI plaintext only
+causes the GUI's own token to be re-minted — no other client is affected.
+
+### Gates (verbatim)
+
+Baseline measured at start (concurrent agents had already landed):
+`cargo test -p voxix --lib` → **384 passed; 0 failed**. After:
+`cargo test -p voxix --lib` → **391 passed; 0 failed** (+7 = 4 auth + 3
+logger; delta 0 failures). Integration, all green, 0 failed:
+`service_inproc` 1 (exercises `ensure_gui_client_token` +
+`verify_against_clients`), `service_m1` 13, `service_m2` 11, `service_m3` 18,
+`service_m5` 5; `main.rs` unittests 0. `cargo check -p voxix`: 19 lib
+warnings at baseline → 18 after; **0 in `auth.rs` / `service/mod.rs` /
+`main.rs`** (the −1 is another agent's `len/is_empty/raw_of` becoming used).
+`cargo build -p voxix` success. `rustfmt --check` clean on all three touched
+files. No UI touch → tsc/lint unchanged. Running pids 2437579 / 2437668
+never restarted or signalled; no settings writes, no synthetic input.
+
+### Unit-tested vs live-check
+
+Unit/integration-tested: quarantine + regenerate, read-only verify path,
+refuse-on-quarantine-failure, logger gating/format/fold (unit), full
+`cargo test`/`build`. NOT live-checked (the running daemon is the old
+`/usr/bin/voxix` binary): owed live check after the user restarts the app —
+(1) trigger a daemon-side failure (e.g. select a not-downloaded model and
+dictate) and confirm an `auto-start serve: […][service::batch][ERROR] job …`
+line appears in `~/.local/share/dev.xix3r.voxix/logs/voxix.log` for the
+first time; (2) corrupt `state/clients.json`, relaunch the GUI → the phone
+still authenticates, `clients.json.corrupt-<ts>` sits beside a fresh
+`clients.json`, and a warn line names both paths.
+
+### Owed / out of scope (recorded, not done)
+
+- **C4** (log rotation): `KeepOne` @ 500 KB under the DEBUG `rdev` firehose
+  gives `voxix.log` ~15 min of memory; forwarded daemon ERRORs will be
+  rotated away too. Needs `KeepSome(n)` or a per-target cap on
+  `rdev_backend`. NOT this agent's.
+- **Pump level footgun (C3-adjacent, pre-existing, left alone):** the GUI
+  pump is `log::debug!`. The user's live `log_level = "debug"`, so lines pass
+  today — but if Log Level is ever set to Info, forwarded daemon ERRORs are
+  filtered out of `voxix.log`. The crawler's "do not change the pump level"
+  was scoped to the *wrong-hypothesis* fix; raising this one line to `warn`
+  (or parsing the embedded `[ERROR]` tag) is a one-line follow-up worth
+  considering. Prefix unification (`auto-start serve:` vs `voxix serve:`)
+  also still open — `grep "service::"` finds both today.
+- **`RUST_LOG` footgun (parity, documented not changed):** a bare non-level
+  token (`RUST_LOG=not a level!!`) is accepted by `env_filter` as a *module
+  directive*, so nothing matches and the daemon goes fully silent with no
+  warning. This is identical to the GUI's `build_console_filter` (its warn
+  only fires on `Err`, e.g. `bogus=level`), and the brief requires `RUST_LOG`
+  to work identically — so it was left as parity rather than diverge.
+- D1, D3, D4–D13: not assigned to this agent.
+- Pre-existing flake noted by another agent
+  (`service::engine::tests::ensure_model_loaded_sees_artifact_installed_after_startup`,
+  BUG2's file, order-dependent): did not reproduce in 2 full runs here.

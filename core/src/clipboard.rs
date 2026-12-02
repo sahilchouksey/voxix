@@ -50,11 +50,85 @@ fn ensure_enigo(app_handle: &AppHandle) {
     }
 }
 
-/// Whether the previous clipboard contents should be restored after a paste
-/// chord attempt. A missing input backend must keep the transcription on the
-/// clipboard; every other outcome preserves the historical restore behavior.
-fn should_restore_clipboard(chord_result: &Result<(), String>) -> bool {
-    !matches!(chord_result, Err(e) if e == ENIGO_UNAVAILABLE)
+/// Whether `err` came from the clipboard-chord path (which leaves the
+/// transcript on the clipboard by design now). Direct typing and external
+/// scripts fail without touching the clipboard — their errors need no
+/// "press Ctrl+V" suffix.
+fn paste_via_clipboard_failed_with_chord_error(err: &str) -> bool {
+    // The chord-path failures are exactly: ENIGO_UNAVAILABLE (kept verbatim),
+    // "Unsupported paste method", and the per-tool failure strings of the
+    // chord senders (wtype/dotool/ydotool/xdotool/enigo). Match by the
+    // tool-error shape rather than string-cataloging every message.
+    err == ENIGO_UNAVAILABLE
+        || err == "Unsupported paste method"
+        || err == "Invalid paste method for clipboard paste"
+        || err.starts_with("Failed to lock Enigo")
+        || [
+            "wtype failed",
+            "Failed to execute wtype",
+            "dotool failed",
+            "Failed to spawn dotool",
+            "Failed to write to dotool stdin",
+            "Failed to wait for dotool",
+            "Failed to execute dotool",
+            "ydotool failed",
+            "Failed to execute ydotool",
+            "xdotool failed",
+            "Failed to execute xdotool",
+        ]
+        .iter()
+        .any(|prefix| err.starts_with(prefix))
+}
+
+/// Whether the saved clipboard should be written back now. Hex semantics
+/// (src/paste/clipboard_restore.rs:20-27): restore only if the clipboard
+/// still holds what we pasted; if the user copied something during the
+/// window, stand down and leave their copy.
+fn should_restore_clipboard(
+    current_contents: Option<&str>,
+    our_paste: &str,
+    saved_text: Option<&String>,
+) -> bool {
+    // Nothing was saved (the clipboard was empty or unreadable pre-paste):
+    // restore means clearing, which must still happen so the transcript does
+    // not linger — the read-back guard decides above this function.
+    match saved_text {
+        None => true,
+        Some(_) => current_contents == Some(our_paste),
+    }
+}
+
+/// Whether the post-chord read-back can be trusted for the restore guard.
+/// Errors or an empty read mean we cannot tell an external copy from a
+/// failed read; falling back to the unconditional restore (today's behavior)
+/// is the silent-safe choice — stand-down-on-read-failure would lose the
+/// restore in the common no-external-change case (plan §2.1, item 4).
+fn read_back_trusted(current: &Result<String, ()>) -> bool {
+    matches!(current, Ok(text) if !text.is_empty())
+}
+
+/// Actionable failure text: the transcript is on the clipboard, the chord
+/// didn't land, say both (hex copied_only, src/linux/paste.rs:336-350).
+fn chord_failure_message(paste_method: &PasteMethod, err: &str) -> String {
+    // ENIGO_UNAVAILABLE keeps its existing special shape: actions.rs:973
+    // maps it to the macOS-flavored accessibility copy and must keep
+    // matching on the exact sentinel.
+    if err == ENIGO_UNAVAILABLE {
+        return err.to_string();
+    }
+    let shortcut = match paste_method {
+        PasteMethod::CtrlShiftV => "Ctrl+Shift+V",
+        PasteMethod::ShiftInsert => "Shift+Insert",
+        _ => "Ctrl+V",
+    };
+    // Install hint for wtype-chord failures, hex's copied_only shape adapted
+    // to voxix's tool set: hex names the RemoteDesktop portal + wtype; voxix
+    // covers the same delivery space with dotool/ydotool as the uinput
+    // alternatives (and kwtype on KDE has no chord support).
+    let install_hint = "install wtype (wlroots compositors) or dotool/ydotool with the input group";
+    format!(
+        "Copied to clipboard — press {shortcut} to paste (automatic paste failed: {err}; {install_hint})"
+    )
 }
 
 /// Outcome of one paste attempt, decided only from observable inputs (the
@@ -214,16 +288,19 @@ fn paste_via_clipboard(
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
     // Send paste key combo. The chord result is captured, NOT propagated with
-    // `?`: the clipboard MUST be restored below either way, otherwise a
-    // failed chord leaves the transcript behind (and a stale-image restore
-    // undone). The error is returned after restore.
+    // `?`: the clipboard handling below depends on it either way. On any
+    // chord failure the transcription must stay on the clipboard (hex
+    // copied_only semantics, src/linux/paste.rs:336-350 + state.clear_pending()
+    // at :679-682): a restore would clobber the only copy of the user's
+    // words. The error is returned immediately; no restore runs.
     let chord_result = send_paste_chord(app_handle, paste_method);
 
     // If no input backend exists, do NOT restore: the transcription is still on
     // the clipboard and must stay there so the user can paste it manually.
-    // Every other chord outcome restores the previous clipboard as before.
-    if !should_restore_clipboard(&chord_result) {
-        log::warn!("Paste chord unavailable; keeping transcription on clipboard");
+    // Every other chord failure keeps the transcript too now (item 3): the
+    // caller maps the failure to an actionable "press Ctrl+V" message.
+    if let Err(e) = &chord_result {
+        log::warn!("Paste chord failed ({e}); keeping transcription on clipboard");
         return chord_result;
     }
 
@@ -239,6 +316,44 @@ fn paste_via_clipboard(
     #[cfg(not(target_os = "linux"))]
     let after_delay = paste_delay_after_ms;
     std::thread::sleep(Duration::from_millis(after_delay));
+
+    // Read-back guard (hex restore-guard pattern, src/paste/clipboard_restore.rs:
+    // 20-27): restore only if the clipboard still holds our paste. If the user
+    // copied something between the write and now, their copy wins — restoring
+    // would clobber it. When no read-back is available, fall back to the
+    // unconditional restore (today's behavior): external copies made during
+    // the window are only detectable via a successful read, and stand-down on
+    // read failure would lose the restore in the common case (plan §2.1).
+    #[cfg(target_os = "linux")]
+    let current_text = if is_wayland() && !is_x11_clipboard_tool_available() {
+        // No X11 read-back tool; arboard on Wayland reads through the
+        // compositor's data-control protocol when available.
+        clipboard.read_text().map_err(|_| ())
+    } else {
+        read_x11_clipboard_text()
+            .filter(|t| !t.is_empty())
+            .ok_or(())
+    };
+    #[cfg(target_os = "linux")]
+    let restore_allowed = if read_back_trusted(&current_text) {
+        let allowed = should_restore_clipboard(
+            current_text.as_deref().ok().as_deref(),
+            text,
+            saved_text.as_ref(),
+        );
+        if !allowed {
+            log::debug!("clipboard changed externally after paste; leaving it");
+        }
+        allowed
+    } else {
+        log::debug!("clipboard read-back unavailable; restoring unconditionally");
+        true
+    };
+    #[cfg(not(target_os = "linux"))]
+    let restore_allowed = true;
+    if !restore_allowed {
+        return Ok(());
+    }
 
     // Restore original clipboard content.
     // Text takes priority so this path stays identical to the previous behavior;
@@ -1398,6 +1513,18 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         }
     }
 
+    // Any chord failure leaves the transcript on the clipboard (item 3); map
+    // the error to hex's copied_only message so the user knows the words are
+    // one Ctrl+V away (kept verbatim for the ENIGO_UNAVAILABLE sentinel,
+    // which actions.rs maps to its own accessibility copy).
+    let paste_result = paste_result.map_err(|e| {
+        if paste_via_clipboard_failed_with_chord_error(&e) {
+            chord_failure_message(&paste_method, &e)
+        } else {
+            e
+        }
+    });
+
     paste_result?;
 
     info!("Paste complete via {:?}", paste_method);
@@ -1460,14 +1587,95 @@ mod tests {
     }
 
     #[test]
-    fn restore_is_skipped_only_when_input_backend_is_unavailable() {
-        // The clipboard must only be restored when the chord actually had a
-        // chance to fire; otherwise the transcription is all the user has left.
-        assert!(should_restore_clipboard(&Ok(())));
-        assert!(should_restore_clipboard(&Err("other failure".to_string())));
-        assert!(!should_restore_clipboard(&Err(
-            ENIGO_UNAVAILABLE.to_string()
-        )));
+    fn restore_is_skipped_when_clipboard_no_longer_holds_our_paste() {
+        // Hex semantics (clipboard_restore.rs:20-27): restore only if the
+        // clipboard still holds what we pasted; a user copy made during the
+        // window must win.
+        let saved = "original".to_string();
+        assert!(should_restore_clipboard(
+            Some("our paste"),
+            "our paste",
+            Some(&saved)
+        ));
+        assert!(!should_restore_clipboard(
+            Some("user copied this"),
+            "our paste",
+            Some(&saved)
+        ));
+        // Nothing saved (clipboard was empty/unreadable pre-paste): restore
+        // (clearing) still applies so the transcript never lingers.
+        assert!(should_restore_clipboard(
+            Some("our paste"),
+            "our paste",
+            None
+        ));
+    }
+
+    #[test]
+    fn read_back_failure_falls_back_to_unconditional_restore() {
+        // A failed/empty read cannot tell an external copy from a broken
+        // read: restoring (today's behavior) is the silent-safe fallback.
+        assert!(!read_back_trusted(&Err(())));
+        assert!(!read_back_trusted(&Ok(String::new())));
+        assert!(read_back_trusted(&Ok("some text".to_string())));
+    }
+
+    #[test]
+    fn chord_failure_message_names_shortcut_and_cause() {
+        let msg = chord_failure_message(&PasteMethod::CtrlV, "wtype failed: boom");
+        assert!(
+            msg.contains("Copied to clipboard — press Ctrl+V to paste"),
+            "must name the manual shortcut: {msg}"
+        );
+        assert!(
+            msg.contains("wtype failed: boom"),
+            "must carry the cause: {msg}"
+        );
+        assert!(
+            msg.contains(
+                "install wtype (wlroots compositors) or dotool/ydotool with the input group"
+            ),
+            "must carry the install hint: {msg}"
+        );
+    }
+
+    #[test]
+    fn chord_failure_message_names_the_configured_shortcut() {
+        let msg = chord_failure_message(&PasteMethod::CtrlShiftV, "chord lost");
+        assert!(msg.contains("press Ctrl+Shift+V to paste"), "{msg}");
+        let msg = chord_failure_message(&PasteMethod::ShiftInsert, "chord lost");
+        assert!(msg.contains("press Shift+Insert to paste"), "{msg}");
+    }
+
+    #[test]
+    fn enigo_unavailable_keeps_its_sentinel_message() {
+        // actions.rs maps this exact string to the accessibility copy; the
+        // chord_failure mapping must never wrap or alter it.
+        assert_eq!(
+            chord_failure_message(&PasteMethod::CtrlV, ENIGO_UNAVAILABLE),
+            ENIGO_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn chord_error_classification_covers_chord_path_only() {
+        // Chord-path errors get the copied_only treatment.
+        assert!(paste_via_clipboard_failed_with_chord_error(
+            "wtype failed: x"
+        ));
+        assert!(paste_via_clipboard_failed_with_chord_error(
+            ENIGO_UNAVAILABLE
+        ));
+        assert!(paste_via_clipboard_failed_with_chord_error(
+            "Failed to execute ydotool: no daemon"
+        ));
+        // Direct-typing / external-script failures never touch the clipboard.
+        assert!(!paste_via_clipboard_failed_with_chord_error(
+            "kwtype only works on KDE Plasma"
+        ));
+        assert!(!paste_via_clipboard_failed_with_chord_error(
+            "External script 'x' failed with exit code Some(1)"
+        ));
     }
 
     #[test]

@@ -2,69 +2,19 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowDownCircle,
-  CanaryIcon,
   CheckmarkCircle,
   Circle,
-  CohereIcon,
   ExclamationTriangle,
-  FunAsrIcon,
-  GenericModelIcon,
-  GigaIcon,
-  GraniteIcon,
   LockShield,
-  MoonshineIcon,
-  NemotronIcon,
-  ParakeetIcon,
-  QwenIcon,
-  VoxtralIcon,
-  Waveform,
-  WhisperIcon,
 } from "./icons";
 import { Badge, Btn, Dots } from "./ui";
 import { ModelDownloadProgress } from "./ModelDownloadProgress";
+import { ProviderIcon } from "./modelIcons";
 import { useModelStore } from "@/stores/modelStore";
 import type { ModelInfo } from "@/bindings";
 
 const fmtSize = (mb: number) =>
   mb >= 1024 ? `${(mb / 1024).toFixed(1)}GB` : `${Math.round(mb)}MB`;
-
-const providerIcon = (m: ModelInfo) => {
-  const id = m.id.toLowerCase();
-  const name = m.name.toLowerCase();
-  const key = `${id} ${name}`;
-  if (key.includes("parakeet")) return ParakeetIcon;
-  if (key.includes("canary")) return CanaryIcon;
-  if (key.includes("whisper")) return WhisperIcon;
-  if (key.includes("voxtral")) return VoxtralIcon;
-  if (key.includes("qwen")) return QwenIcon;
-  if (key.includes("granite")) return GraniteIcon;
-  if (key.includes("giga")) return GigaIcon;
-  if (key.includes("moonshine")) return MoonshineIcon;
-  if (key.includes("cohere")) return CohereIcon;
-  if (key.includes("fun-asr") || key.includes("fun_asr")) return FunAsrIcon;
-  if (key.includes("nemotron")) return NemotronIcon;
-  if (key.includes("sense")) return Waveform;
-  if (key.includes("breeze")) return Waveform;
-  if (m.engine_type === "Parakeet") return ParakeetIcon;
-  if (m.engine_type === "Canary") return CanaryIcon;
-  if (m.engine_type === "Cohere") return CohereIcon;
-  if (m.engine_type === "GigaAM") return GigaIcon;
-  if (m.engine_type === "Moonshine" || m.engine_type === "MoonshineStreaming")
-    return MoonshineIcon;
-  if (m.engine_type === "SenseVoice") return Waveform;
-  return GenericModelIcon;
-};
-
-const ProviderIcon = ({
-  model,
-  size = 18,
-}: {
-  model: ModelInfo;
-  size?: number;
-}) => {
-  const Icon = providerIcon(model);
-  return <Icon size={size} />;
-};
 
 const badge = (m: ModelInfo): string | null => {
   if (!m.is_recommended) return null;

@@ -62,13 +62,8 @@ fn service_base_candidates(primary: &str) -> Vec<String> {
     if primary.starts_with("http://[::1]") {
         // Extract the port from the primary URL so the IPv4 fallback
         // also uses the daemon's actual (possibly ephemeral) port.
-        let port = primary
-            .rsplit(':').next()
-            .unwrap_or("47832");
-        vec![
-            primary.to_string(),
-            format!("http://127.0.0.1:{port}"),
-        ]
+        let port = primary.rsplit(':').next().unwrap_or("47832");
+        vec![primary.to_string(), format!("http://127.0.0.1:{port}")]
     } else {
         vec![primary.to_string()]
     }

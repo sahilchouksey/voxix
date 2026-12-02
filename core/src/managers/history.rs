@@ -562,9 +562,8 @@ impl HistoryManager {
                 result
             }
             (_, None) => {
-                let sql = format!(
-                    "SELECT {HISTORY_COLUMNS} FROM transcription_history ORDER BY id DESC"
-                );
+                let sql =
+                    format!("SELECT {HISTORY_COLUMNS} FROM transcription_history ORDER BY id DESC");
                 let mut stmt = conn.prepare(&sql)?;
                 let result = stmt
                     .query_map([], Self::map_history_entry)?

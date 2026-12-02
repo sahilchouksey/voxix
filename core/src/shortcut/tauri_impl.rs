@@ -36,7 +36,17 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
             .cloned()
             .unwrap_or(default_binding);
 
-        if let Err(e) = register_shortcut(app, binding) {
+        // On Linux, modifier-only bindings are owned by the rdev backend.
+        // Tauri's global-shortcut plugin rejects them, so don't fail init.
+        #[cfg(target_os = "linux")]
+        if super::is_modifier_only(&binding.current_binding) {
+            continue;
+        }
+
+        // Checked path: on sink-managed platforms the Hyprland sink is
+        // verified per binding and a failure fails init closed (the caller
+        // keeps the hotkey disabled instead of leaking the key).
+        if let Err(e) = super::register_shortcut_checked(app, &binding) {
             error!("Failed to register shortcut {} during init: {}", id, e);
             failures.push(format!("{id}: {e}"));
         }
@@ -72,19 +82,11 @@ pub fn validate_shortcut(raw: &str) -> Result<(), String> {
     // Check for at least one non-modifier key
     let has_non_modifier = parts.iter().any(|part| !modifiers.contains(&part.as_str()));
 
-    if !has_non_modifier {
-        return Err("Tauri shortcuts must include a main key (letter, number, F-key, etc.) in addition to modifiers".into());
+    if has_non_modifier {
+        Ok(())
+    } else {
+        Err("Tauri shortcuts must include a main key (letter, number, F-key, etc.) in addition to modifiers".into())
     }
-
-    // Sequoia 15.0–15.1 option/shift-only chord guard: warn-only, appended
-    // to the Ok result. Registration proceeds (the ban was reverted in 15.2).
-    #[cfg(target_os = "macos")]
-    if let Some(warning) = super::sequoia_chord::sequoia_chord_warning_if_needed(raw) {
-        warn!("{}", warning);
-        return Ok(());
-    }
-
-    Ok(())
 }
 
 /// Register a shortcut using Tauri's global-shortcut plugin

@@ -109,6 +109,10 @@ pub struct ShortcutsInitialized;
 #[specta::specta]
 #[tauri::command]
 pub fn initialize_shortcuts(app: AppHandle) -> Result<(), String> {
+    // The frontend defers this command until model readiness, but keep the
+    // backend check as the authoritative race-safe boundary.
+    crate::model_readiness::validate_selected_model_ready(&app)?;
+
     // Check if already initialized
     if app.try_state::<ShortcutsInitialized>().is_some() {
         log::debug!("Shortcuts already initialized");

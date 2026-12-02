@@ -8,13 +8,17 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Circle,
   CircleEllipsis,
+  CircleAlert,
   Clock,
   ClipboardCopy,
   Code,
   Copy,
   Cpu,
+  Download,
   Globe,
   Hand,
   Info,
@@ -30,6 +34,7 @@ import {
   Server,
   Settings,
   Sparkles,
+  FlaskConical,
   SpellCheck,
   Trash2,
   TriangleAlert,
@@ -38,6 +43,7 @@ import {
   XCircle,
   Menu,
   X,
+  ArrowLeft,
   type LucideIcon,
 } from "lucide-react";
 
@@ -60,6 +66,8 @@ export const GearIcon = sized(Settings);
 export const ClockIcon = sized(Clock);
 export const InfoIcon = sized(Info);
 export const TransformsIcon = sized(SpellCheck);
+export const DevIcon = sized(FlaskConical);
+export const ArrowLeftIcon = sized(ArrowLeft);
 export const MicIcon = sized(Mic);
 export const GlobeIcon = sized(Globe);
 export const HandTapIcon = sized(Hand);
@@ -91,3 +99,7 @@ export const XIcon = sized(X);
 export const CpuIcon = sized(Cpu);
 export const LinkIcon = sized(Link);
 export const CodeIcon = sized(Code);
+export const DownloadIcon = sized(Download);
+export const ChevronDownIcon = sized(ChevronDown);
+export const ChevronRightIcon = sized(ChevronRight);
+export const ExclamationCircle = sized(CircleAlert);

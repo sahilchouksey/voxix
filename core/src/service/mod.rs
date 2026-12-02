@@ -285,7 +285,10 @@ pub async fn serve_standalone(
     }
     eprintln!(
         "voxix serve listening on {} (pid {})",
-        listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| cfg.bind.clone()),
+        listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| cfg.bind.clone()),
         std::process::id()
     );
 

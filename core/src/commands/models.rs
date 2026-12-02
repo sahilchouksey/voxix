@@ -5,6 +5,19 @@ use log::error;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+fn clear_deleted_active_model_settings(
+    settings: &mut crate::settings::AppSettings,
+    model_id: &str,
+) -> bool {
+    if settings.selected_model != model_id {
+        return false;
+    }
+
+    settings.selected_model.clear();
+    settings.onboarding_completed = false;
+    true
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn get_available_models(
@@ -61,14 +74,15 @@ pub async fn delete_model(
     model_id: String,
 ) -> Result<(), String> {
     // If deleting the active model, unload it and clear the setting
-    let settings = get_settings(&app_handle);
+    let mut settings = get_settings(&app_handle);
     if settings.selected_model == model_id {
         transcription_manager
             .unload_model()
             .map_err(|e| format!("Failed to unload model: {}", e))?;
 
-        let mut settings = get_settings(&app_handle);
-        settings.selected_model = String::new();
+        // Clear selection and onboarding bookkeeping in one settings write so
+        // the model-deleted event can never expose a half-updated state.
+        clear_deleted_active_model_settings(&mut settings, &model_id);
         write_settings(&app_handle, settings);
     }
 
@@ -176,4 +190,36 @@ pub async fn cancel_download(
     model_manager
         .cancel_download(&model_id)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clear_deleted_active_model_settings;
+    use crate::settings::AppSettings;
+
+    #[test]
+    fn active_delete_clears_selection_and_onboarding_together() {
+        let mut settings = AppSettings {
+            selected_model: "active".to_string(),
+            onboarding_completed: true,
+            ..AppSettings::default()
+        };
+
+        assert!(clear_deleted_active_model_settings(&mut settings, "active"));
+        assert!(settings.selected_model.is_empty());
+        assert!(!settings.onboarding_completed);
+    }
+
+    #[test]
+    fn non_active_delete_preserves_selection_and_onboarding() {
+        let mut settings = AppSettings {
+            selected_model: "active".to_string(),
+            onboarding_completed: true,
+            ..AppSettings::default()
+        };
+
+        assert!(!clear_deleted_active_model_settings(&mut settings, "other"));
+        assert_eq!(settings.selected_model, "active");
+        assert!(settings.onboarding_completed);
+    }
 }

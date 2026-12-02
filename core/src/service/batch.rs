@@ -376,12 +376,21 @@ pub async fn post_transcriptions(
             .get("x-history-mode")
             .and_then(|v| v.to_str().ok()),
     );
-    let caller_recording = request
-        .headers()
-        .get("x-recording-name")
-        .and_then(|v| v.to_str().ok())
-        .filter(|n| safe_wav_name(n))
-        .map(str::to_owned);
+    // The caller's own recording name is honoured ONLY together with
+    // `X-History-Mode: gui`: the GUI is the one caller that has already
+    // saved the file, so skipping `persist_wav` is safe for it. In service
+    // mode a bare name must NOT suppress persistence, or the row points at
+    // a file the daemon never wrote (BUG3 review H1 / crawler D5) — so the
+    // header is ignored unless the mode is `gui`.
+    let caller_recording = match history_mode {
+        HistoryMode::Gui => request
+            .headers()
+            .get("x-recording-name")
+            .and_then(|v| v.to_str().ok())
+            .filter(|n| safe_wav_name(n))
+            .map(str::to_owned),
+        HistoryMode::Service => None,
+    };
 
     // 3. Collect the body (bounded by axum DefaultBodyLimit already at 64 MiB).
     let body_bytes = match axum::body::to_bytes(request.into_body(), BATCH_BODY_CAP).await {

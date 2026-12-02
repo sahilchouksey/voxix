@@ -293,27 +293,107 @@ mod history_init_tests {
     }
 
     /// The documented daemon-first install (systemd unit up before the GUI
-    /// ever ran): the daemon creates the full 11-column table at
-    /// `user_version=0`. The GUI's migration then fails on "duplicate column".
-    /// Invariant (B1): that is a schema conflict, not corruption — the GUI
-    /// must raise it as a visible error and must NOT quarantine the file.
+    /// ever ran): the daemon creates the full 11-column table. Invariant
+    /// (crawler D2 / P5): the GUI must then migrate that DB to latest — NOT
+    /// fail on "duplicate column" and exit. The daemon stamps the table it
+    /// creates with the `user_version` whose schema that DDL is, so M1 is a
+    /// no-op (`IF NOT EXISTS`), M2–M5 are already satisfied, and M8/M9 run.
+    /// Before the fix the table was left at `user_version=0`, M2's
+    /// `ALTER TABLE … ADD COLUMN` hit "duplicate column name", and since
+    /// `f5f60d4` that is a fatal dialog on EVERY launch with the SDK rows
+    /// unreachable.
     #[test]
-    fn daemon_first_schema_is_not_treated_as_corruption() {
+    fn daemon_first_schema_migrates_to_latest_and_keeps_rows() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = dir.path().join("history.db");
         let conn = rusqlite::Connection::open(&db).expect("open");
-        // Exactly what `service::audio_record::save_gui_history_entry` creates.
-        crate::service::audio_record::save_gui_history_entry(
-            dir.path(),
-            "voxix-1.wav",
-            "hi",
-            None,
-            None,
-        )
-        .expect("daemon writes into a fresh db");
+        // Exactly what `service::audio_record::save_gui_history_entry`
+        // creates on a fresh install, twice (two SDK requests).
+        for (name, text) in [("voxix-1.wav", "first"), ("voxix-2.wav", "second")] {
+            crate::service::audio_record::save_gui_history_entry(
+                dir.path(),
+                name,
+                text,
+                None,
+                None,
+            )
+            .expect("daemon writes into a fresh db");
+        }
+        // The daemon must have stamped the version its DDL corresponds to
+        // (the pre-index version: the daemon's DDL has no unique index).
+        let stamped: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(
+            stamped,
+            crate::managers::history::UNIQUE_FILE_NAME_VERSION - 1,
+            "the daemon must stamp user_version on the table it creates"
+        );
         drop(conn);
 
-        let err = run_gui_migrations(&db).expect_err("daemon-first schema conflicts with M2");
+        // THE DEFECT: the GUI's chain failed here on "duplicate column name".
+        run_gui_migrations(&db).expect("a daemon-created DB must migrate to latest");
+
+        let conn = rusqlite::Connection::open(&db).expect("reopen");
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, crate::managers::history::UNIQUE_FILE_NAME_VERSION);
+        // The user's SDK rows are intact and reachable.
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT file_name, transcription_text FROM transcription_history ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(
+            rows,
+            vec![
+                ("voxix-1.wav".to_string(), "first".to_string()),
+                ("voxix-2.wav".to_string(), "second".to_string())
+            ]
+        );
+        // And the index landed on the daemon-written table.
+        let indexed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name='transcription_history_file_name_uq'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(indexed, 1);
+    }
+
+    /// The B1 half still holds: a daemon-created table that is NOT
+    /// stampable — modelled here as the raw DDL at `user_version=0` — is a
+    /// schema conflict, never corruption. This pins the classifier so the
+    /// fatal-dialog path cannot regress into quarantine.
+    #[test]
+    fn daemon_first_schema_at_version_zero_is_not_treated_as_corruption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        let conn = rusqlite::Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE transcription_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_name TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                saved BOOLEAN NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                transcription_text TEXT NOT NULL,
+                post_processed_text TEXT,
+                post_process_prompt TEXT,
+                post_process_requested BOOLEAN NOT NULL DEFAULT 0,
+                client_label TEXT,
+                client_icon TEXT
+            );",
+        )
+        .expect("unstamped daemon-shaped table");
+        drop(conn);
+
+        let err = run_gui_migrations(&db).expect_err("unstamped schema conflicts with M2");
 
         assert!(
             !is_history_corruption(&err),

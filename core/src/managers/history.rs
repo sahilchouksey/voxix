@@ -59,7 +59,28 @@ pub(crate) static MIGRATIONS: &[M] = &[
 
 /// `user_version` at which the one-row-per-recording index landed. Legacy
 /// duplicate rows must be collapsed before a DB reaches this version.
-const UNIQUE_FILE_NAME_VERSION: i32 = 9;
+/// `pub(crate)`: the daemon stamps `UNIQUE_FILE_NAME_VERSION - 1` on the
+/// table it creates (`service::audio_record`), so the GUI's migration 9 is
+/// the only step left to run on a daemon-first install (crawler D2).
+pub(crate) const UNIQUE_FILE_NAME_VERSION: i32 = 9;
+
+/// One history row as the pre-migration dedupe sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DedupeRow {
+    pub id: i64,
+    pub file_name: String,
+    /// Empty for a failed transcription.
+    pub transcription_text: String,
+}
+
+/// What the pre-migration dedupe did. `removed` is `(id, file_name)` per
+/// deleted row (for the UI event); `orphan_wavs` are files no surviving row
+/// references, to be unlinked only AFTER migration 9 has committed.
+#[derive(Debug, Default)]
+pub(crate) struct DedupeOutcome {
+    pub removed: Vec<(i64, String)>,
+    pub orphan_wavs: Vec<PathBuf>,
+}
 
 /// A history row whose transcription failed (`transcription_text = ''`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +167,43 @@ pub(crate) fn duplicate_failed_rows(
         let keeper = group
             .iter()
             .find(|r| !has_nano_suffix(&r.file_name))
+            .or_else(|| group.first())
+            .expect("group is non-empty");
+        delete.extend(group.iter().filter(|r| *r != keeper).map(|r| r.id));
+    }
+    delete.sort_unstable();
+    delete
+}
+
+/// Rows to delete so at most ONE row remains per `file_name` — the widened
+/// pre-index collapse (BUG3 review B1 / crawler D1). The unique index
+/// rejects ANY same-name pair, but the fingerprint pass only ever looks at
+/// failed rows with distinct nano-suffixed names, so three shapes slipped
+/// past it and made `CREATE UNIQUE INDEX` fail on every launch.
+///
+/// Pure, and deliberately independent of the WAV on disk: two rows with one
+/// `file_name` share one file by construction, so no file is ever removed
+/// for this collapse. `rows` are ordered by id ASC.
+///
+/// Rule, per name held by more than one row: keep the first (lowest id)
+/// row with a NON-EMPTY `transcription_text` — a transcript is the only
+/// user data a row can hold, and it must never be the row that goes; if no
+/// row has one, keep the lowest id.
+pub(crate) fn same_name_duplicate_rows(rows: &[DedupeRow]) -> Vec<i64> {
+    use std::collections::BTreeMap;
+    let mut by_name: BTreeMap<&str, Vec<&DedupeRow>> = BTreeMap::new();
+    for row in rows {
+        by_name.entry(row.file_name.as_str()).or_default().push(row);
+    }
+
+    let mut delete = Vec::new();
+    for (_, group) in by_name {
+        if group.len() < 2 {
+            continue;
+        }
+        let keeper = group
+            .iter()
+            .find(|r| !r.transcription_text.is_empty())
             .or_else(|| group.first())
             .expect("group is non-empty");
         delete.extend(group.iter().filter(|r| *r != keeper).map(|r| r.id));
@@ -256,11 +314,16 @@ impl HistoryManager {
         // BUG3: collapse the legacy duplicate failure rows BEFORE the unique
         // file_name index can be created — a DB that still holds two rows for
         // one recording would otherwise fail to migrate (and the GUI would
-        // not start). One-time: once no duplicate failed rows remain this is
-        // a single indexed read that changes nothing.
+        // not start). One-time: once no duplicates remain this is a
+        // single table scan that changes nothing.
+        let mut orphan_wavs: Vec<PathBuf> = Vec::new();
         if version_before < UNIQUE_FILE_NAME_VERSION {
-            let removed = Self::dedupe_failed_duplicates(&conn, &self.recordings_dir)?;
-            for (id, file_name) in &removed {
+            let outcome = Self::dedupe_failed_duplicates(&conn, &self.recordings_dir)?;
+            // Unlinked only after migration 9 has committed, so a failed
+            // migration can never leave the DB at v8 with its files gone
+            // (BUG3 review B1(c)).
+            orphan_wavs = outcome.orphan_wavs;
+            for (id, file_name) in &outcome.removed {
                 info!(
                     "Removed duplicate history row {} ({}) for an existing recording",
                     id, file_name
@@ -269,13 +332,24 @@ impl HistoryManager {
                     error!("Failed to emit history-updated event: {}", e);
                 }
             }
-            if !removed.is_empty() {
-                info!("Collapsed {} duplicate history rows", removed.len());
+            if !outcome.removed.is_empty() {
+                info!("Collapsed {} duplicate history rows", outcome.removed.len());
             }
         }
 
         // Apply any pending migrations
         migrations.to_latest(&mut conn)?;
+
+        // Migration 9 committed: the collapsed rows can no longer come
+        // back, so their orphan WAVs are safe to remove. A stray file is
+        // cleaned by the next retention sweep and must not block startup.
+        for path in &orphan_wavs {
+            if path.exists() {
+                if let Err(e) = fs::remove_file(path) {
+                    error!("Failed to delete duplicate WAV {}: {}", path.display(), e);
+                }
+            }
+        }
 
         // Get version after migration
         let version_after: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -292,85 +366,139 @@ impl HistoryManager {
         Ok(())
     }
 
-    /// Migrate from tauri-plugin-sql's migration tracking to rusqlite_migration's.
-    /// tauri-plugin-sql used a _sqlx_migrations table, while rusqlite_migration uses
-    /// SQLite's user_version pragma. This function checks if the old system was in use
-    /// and sets the user_version accordingly so migrations don't re-run.
-    /// Collapse legacy duplicate failure rows (BUG3, see
-    /// `duplicate_failed_rows` for the rule). Returns `(id, file_name)` per
-    /// removed row so the caller can notify the UI. No-op when the table does
-    /// not exist yet (fresh install) or holds no duplicate failed rows.
+    /// Collapse legacy duplicate rows so migration 9's unique `file_name`
+    /// index can be built (BUG3; see `duplicate_failed_rows` and
+    /// `same_name_duplicate_rows` for the two rules). Returns `(id,
+    /// file_name)` per removed row so the caller can notify the UI. No-op
+    /// when the table does not exist yet (fresh install) or holds no
+    /// duplicates.
+    ///
+    /// Two passes, in this order:
+    ///
+    /// 1. **Same-name sweep** — EVERY `file_name` held by more than one row,
+    ///    whatever the rows hold and whether or not the WAV exists. This is
+    ///    what makes the index unconditionally buildable (BUG3 review B1,
+    ///    crawler D1: the old nano-GLOB guard let "both failed, plain
+    ///    names", "failed + successful" and "WAV missing" slip through).
+    ///    Never removes a file: same-name rows share one recording.
+    /// 2. **Fingerprint pass** — failed rows with DISTINCT names whose WAVs
+    ///    are byte-identical (the service's nano-suffixed copy of the GUI's
+    ///    row). Content-aware keep-preference lives here, and only here.
+    ///
+    /// Every `DELETE` runs in ONE transaction. Orphan WAVs are NOT unlinked
+    /// here: they are returned so the caller can remove them only after
+    /// migration 9 has committed (BUG3 review B1(c)/crawler D4). A failure
+    /// mid-way leaves the DB exactly as it was and nothing on disk is
+    /// touched.
     fn dedupe_failed_duplicates(
         conn: &Connection,
         recordings_dir: &std::path::Path,
-    ) -> Result<Vec<(i64, String)>> {
+    ) -> Result<DedupeOutcome> {
         let table_exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='transcription_history'",
             [],
             |row| row.get(0),
         )?;
         if !table_exists {
-            return Ok(Vec::new());
+            return Ok(DedupeOutcome::default());
         }
 
-        // The nano-suffixed name is the service's signature (the GUI never
-        // writes one), so this cheap guard skips the fingerprint pass entirely
-        // on any DB that never had the bug.
-        let nano_rows: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM transcription_history
-             WHERE transcription_text = '' AND file_name GLOB 'voxix-[0-9]*-[0-9]*.wav'",
-            [],
-            |row| row.get(0),
-        )?;
-        if nano_rows == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history
-             WHERE transcription_text = '' ORDER BY id ASC",
-        )?;
-        let rows: Vec<FailedRow> = stmt
-            .query_map([], |row| {
-                Ok(FailedRow {
-                    id: row.get(0)?,
-                    file_name: row.get(1)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
-
-        let fp = |name: &str| fingerprint_wav(&recordings_dir.join(name));
-        let delete = duplicate_failed_rows(&rows, &fp);
-        let delete_set: std::collections::HashSet<i64> = delete.iter().copied().collect();
-        let kept_files: std::collections::HashSet<String> = rows
-            .iter()
-            .filter(|r| !delete_set.contains(&r.id))
-            .map(|r| r.file_name.clone())
-            .collect();
-
-        let mut removed = Vec::with_capacity(delete.len());
-        for row in rows.iter().filter(|r| delete_set.contains(&r.id)) {
-            conn.execute(
-                "DELETE FROM transcription_history WHERE id = ?1",
-                params![row.id],
+        // ---- Pass 1: same-name sweep (no WAV dependency). ---------------
+        let all_rows: Vec<DedupeRow> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_name, transcription_text FROM transcription_history ORDER BY id ASC",
             )?;
-            // Remove the orphan WAV — only if no surviving row points at it.
-            if !kept_files.contains(&row.file_name) {
-                let path = recordings_dir.join(&row.file_name);
-                if path.exists() {
-                    if let Err(e) = fs::remove_file(&path) {
-                        // The row is gone; a stray file is cleaned by the
-                        // next retention sweep and must not block startup.
-                        error!("Failed to delete duplicate WAV {}: {}", row.file_name, e);
-                    }
-                }
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(DedupeRow {
+                        id: row.get(0)?,
+                        file_name: row.get(1)?,
+                        transcription_text: row.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let same_name_delete = same_name_duplicate_rows(&all_rows);
+        let same_name_ids: std::collections::HashSet<i64> =
+            same_name_delete.iter().copied().collect();
+
+        // ---- Pass 2: fingerprint pass over the failed rows that survive. --
+        // Only worth its I/O when a failed row exists at all; the old guard
+        // keyed on the service's nano-suffix GLOB, which is exactly the
+        // signature the three B1 shapes lack.
+        let failed_rows: Vec<FailedRow> = all_rows
+            .iter()
+            .filter(|r| r.transcription_text.is_empty() && !same_name_ids.contains(&r.id))
+            .map(|r| FailedRow {
+                id: r.id,
+                file_name: r.file_name.clone(),
+            })
+            .collect();
+        let (fingerprint_delete, kept_files) = if failed_rows.is_empty() {
+            (
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            )
+        } else {
+            let fp = |name: &str| fingerprint_wav(&recordings_dir.join(name));
+            let fingerprint_delete: std::collections::HashSet<i64> =
+                duplicate_failed_rows(&failed_rows, &fp)
+                    .into_iter()
+                    .collect();
+            // Every surviving row's name — across ALL rows, not just the
+            // failed ones (BUG3 review M2): a successful row may reference
+            // the same file, and its audio must never be unlinked.
+            let kept_files: std::collections::HashSet<String> = all_rows
+                .iter()
+                .filter(|r| !fingerprint_delete.contains(&r.id) && !same_name_ids.contains(&r.id))
+                .map(|r| r.file_name.clone())
+                .collect();
+            (fingerprint_delete, kept_files)
+        };
+
+        // ---- Apply: one transaction for every DELETE. --------------------
+        let mut removed: Vec<(i64, String, bool)> = Vec::new();
+        // `(id, file_name, is_fingerprint_pass)`: only fingerprint-pass
+        // removals may unlink a file; same-name removals never do.
+        for row in &all_rows {
+            if same_name_ids.contains(&row.id) {
+                removed.push((row.id, row.file_name.clone(), false));
+            } else if fingerprint_delete.contains(&row.id) {
+                removed.push((row.id, row.file_name.clone(), true));
             }
-            removed.push((row.id, row.file_name.clone()));
         }
-        Ok(removed)
+        if removed.is_empty() {
+            return Ok(DedupeOutcome::default());
+        }
+
+        let tx = conn.unchecked_transaction()?;
+        for (id, _, _) in &removed {
+            tx.execute(
+                "DELETE FROM transcription_history WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
+
+        let mut result = Vec::with_capacity(removed.len());
+        let mut orphans = Vec::new();
+        for (id, file_name, is_fingerprint_pass) in removed {
+            if is_fingerprint_pass && !kept_files.contains(&file_name) {
+                orphans.push(recordings_dir.join(&file_name));
+            }
+            result.push((id, file_name));
+        }
+        Ok(DedupeOutcome {
+            removed: result,
+            orphan_wavs: orphans,
+        })
     }
 
+    /// Migrate from tauri-plugin-sql's migration tracking to rusqlite_migration's.
+    /// tauri-plugin-sql used a _sqlx_migrations table, while rusqlite_migration uses
+    /// SQLite's user_version pragma. This function checks if the old system was in use
+    /// and sets the user_version accordingly so migrations don't re-run.
     fn migrate_from_tauri_plugin_sql(&self, conn: &Connection) -> Result<()> {
         // Check if the old _sqlx_migrations table exists
         let has_sqlx_migrations: bool = conn
@@ -1337,12 +1465,13 @@ mod tests {
             std::fs::write(recordings.join(name), bytes).expect("write wav");
         }
 
-        let mut conn = setup_conn();
+        let conn = setup_conn();
         for (_id, name) in USER_DB {
             insert_plain(&conn, name, "").expect("seed row");
         }
 
-        let removed = HistoryManager::dedupe_failed_duplicates(&conn, &recordings).expect("dedupe");
+        let outcome = HistoryManager::dedupe_failed_duplicates(&conn, &recordings).expect("dedupe");
+        let removed = outcome.removed;
 
         assert_eq!(
             removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -1360,6 +1489,21 @@ mod tests {
             vec!["voxix-1796204325.wav", "voxix-1796204485.wav"]
         );
 
+        // The rows are gone in the dedupe's transaction; the orphan WAVs
+        // are handed back, not yet unlinked (BUG3 review B1(c): the caller
+        // removes them only after migration 9 has committed).
+        assert_eq!(outcome.orphan_wavs.len(), 6);
+        let mut before_commit: Vec<String> = std::fs::read_dir(&recordings)
+            .expect("read recordings")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        before_commit.sort();
+        assert_eq!(before_commit.len(), 8, "no file is touched before commit");
+        for path in &outcome.orphan_wavs {
+            std::fs::remove_file(path).expect("unlink after commit");
+        }
+
         let mut remaining: Vec<String> = std::fs::read_dir(&recordings)
             .expect("read recordings")
             .filter_map(|e| e.ok())
@@ -1373,7 +1517,8 @@ mod tests {
 
         // Idempotent: a second pass is a no-op.
         let again = HistoryManager::dedupe_failed_duplicates(&conn, &recordings).expect("dedupe 2");
-        assert!(again.is_empty());
+        assert!(again.removed.is_empty());
+        assert!(again.orphan_wavs.is_empty());
     }
 
     #[test]
@@ -1382,7 +1527,7 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open");
         let dir = tempfile::tempdir().expect("temp dir");
         let removed = HistoryManager::dedupe_failed_duplicates(&conn, dir.path()).expect("noop");
-        assert!(removed.is_empty());
+        assert!(removed.removed.is_empty());
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name='transcription_history'",
@@ -1392,11 +1537,11 @@ mod tests {
             .expect("count");
         assert_eq!(tables, 0);
 
-        // Healthy DB (only GUI-named rows): untouched.
+        // Healthy DB (only distinct GUI-named rows): untouched.
         let conn = setup_conn();
         insert_plain(&conn, "voxix-1.wav", "").expect("row");
         let removed = HistoryManager::dedupe_failed_duplicates(&conn, dir.path()).expect("noop");
-        assert!(removed.is_empty());
+        assert!(removed.removed.is_empty());
         assert_eq!(count_rows(&conn), 1);
     }
 
@@ -1435,5 +1580,275 @@ mod tests {
             None,
         )
         .expect("insert under the migrated schema");
+    }
+
+    // -----------------------------------------------------------------
+    // BUG3 review B1 / crawler D1: migration 9 must be buildable on EVERY
+    // legacy same-`file_name` shape, not only the nano-suffixed one.
+    // -----------------------------------------------------------------
+
+    fn dedupe_rows(spec: &[(i64, &str, &str)]) -> Vec<DedupeRow> {
+        spec.iter()
+            .map(|(id, name, text)| DedupeRow {
+                id: *id,
+                file_name: name.to_string(),
+                transcription_text: text.to_string(),
+            })
+            .collect()
+    }
+
+    /// The same-name keeper rule, pure. A transcript is the only user data
+    /// a row can hold, so a row that has one always wins over a lower-id
+    /// row that does not; among equals the lowest id wins.
+    #[test]
+    fn same_name_rule_keeps_a_transcript_over_a_lower_id() {
+        let delete = same_name_duplicate_rows(&dedupe_rows(&[
+            (1, "voxix-7.wav", ""),
+            (2, "voxix-7.wav", "hello"),
+            (3, "voxix-7.wav", "later"),
+        ]));
+        assert_eq!(
+            delete,
+            vec![1, 3],
+            "the FIRST transcript-bearing row (2) is the keeper"
+        );
+
+        let delete = same_name_duplicate_rows(&dedupe_rows(&[
+            (1, "voxix-7.wav", ""),
+            (2, "voxix-7.wav", ""),
+        ]));
+        assert_eq!(
+            delete,
+            vec![2],
+            "no transcript anywhere: keep the lowest id"
+        );
+
+        // Distinct names are never touched, even with identical content.
+        let delete = same_name_duplicate_rows(&dedupe_rows(&[
+            (1, "voxix-7.wav", ""),
+            (2, "voxix-8.wav", ""),
+        ]));
+        assert!(delete.is_empty());
+    }
+
+    /// BUG3 review M2: a FAILED row's WAV must not be unlinked while a
+    /// SUCCESSFUL row (outside the fingerprint pass's input) still names
+    /// the same file. Two distinct names, byte-identical audio: the
+    /// fingerprint pass would normally delete the nano copy, but here the
+    /// successful row is what keeps its name alive.
+    #[test]
+    fn fingerprint_pass_never_deletes_a_wav_a_successful_row_still_uses() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).expect("recordings dir");
+        let audio = vec![0xCCu8; 4096];
+        std::fs::write(recordings.join("voxix-100.wav"), &audio).expect("wav");
+        std::fs::write(recordings.join("voxix-100-1.wav"), &audio).expect("wav");
+
+        let conn = setup_conn();
+        insert_plain(&conn, "voxix-100.wav", "a real transcript").expect("success row");
+        insert_plain(&conn, "voxix-100-1.wav", "").expect("failed nano row");
+
+        let outcome = HistoryManager::dedupe_failed_duplicates(&conn, &recordings).expect("dedupe");
+        // The failed nano row is alone in its fingerprint group (the
+        // success row is not in the pass's input), so nothing is deleted
+        // and — the point — no orphan is proposed.
+        assert!(outcome.removed.is_empty());
+        assert!(outcome.orphan_wavs.is_empty());
+        assert_eq!(count_rows(&conn), 2);
+    }
+
+    /// A v0-shaped legacy table (the 6-column original) holding the given
+    /// `(file_name, transcription_text)` rows, with `user_version = 0`, as
+    /// an old binary leaves it. The GUI's real chain (dedupe + MIGRATIONS)
+    /// is then run against it by `migrate_legacy`.
+    fn legacy_db(rows: &[(&str, &str)]) -> Connection {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE transcription_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_name TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                saved BOOLEAN NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                transcription_text TEXT NOT NULL
+            );",
+        )
+        .expect("legacy schema");
+        for (name, text) in rows {
+            conn.execute(
+                "INSERT INTO transcription_history (file_name, timestamp, saved, title, transcription_text)
+                 VALUES (?1, 1, 0, 't', ?2)",
+                params![name, text],
+            )
+            .expect("seed legacy row");
+        }
+        conn
+    }
+
+    /// Run the GUI's startup path (pre-migration dedupe, then the real
+    /// migration chain) exactly as `init_database` does, for a DB at
+    /// `version_before < UNIQUE_FILE_NAME_VERSION`. Returns the dedupe's
+    /// removals and the version it landed on.
+    fn migrate_legacy(
+        conn: &mut Connection,
+        recordings_dir: &std::path::Path,
+    ) -> Result<(Vec<(i64, String)>, i32)> {
+        let outcome = HistoryManager::dedupe_failed_duplicates(conn, recordings_dir)?;
+        Migrations::new(MIGRATIONS.to_vec()).to_latest(conn)?;
+        let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        Ok((outcome.removed, version))
+    }
+
+    fn rows_as_names(conn: &Connection) -> Vec<(i64, String, String)> {
+        conn.prepare(
+            "SELECT id, file_name, transcription_text FROM transcription_history ORDER BY id",
+        )
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("rows")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("collect")
+    }
+
+    /// B1.1 — same `file_name`, BOTH rows failed, no nano-suffixed row
+    /// anywhere in the DB. The nano-GLOB guard returned early; the pair
+    /// survived; `CREATE UNIQUE INDEX` threw `UNIQUE constraint failed`
+    /// (ext. 2067) and `user_version` stayed 8.
+    #[test]
+    fn same_name_both_failed_migrates_to_v9() {
+        let mut conn = legacy_db(&[("voxix-7.wav", ""), ("voxix-7.wav", "")]);
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let (removed, version) =
+            migrate_legacy(&mut conn, dir.path()).expect("migration 9 must build");
+
+        // Exactly one row survives (the lowest id); nothing else touched.
+        assert_eq!(
+            removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(version, UNIQUE_FILE_NAME_VERSION);
+        assert_eq!(rows_as_names(&conn).len(), 1);
+        assert_eq!(rows_as_names(&conn)[0].0, 1);
+        // No WAV is deleted for a same-name collapse: the survivor still
+        // needs it. (There is none on disk here; the point is nothing is
+        // attempted — the dedupe must not depend on WAV presence.)
+    }
+
+    /// B1.2 — same `file_name`, one FAILED + one SUCCESSFUL. The dedupe's
+    /// `WHERE transcription_text = ''` input made the success row invisible,
+    /// so the failed row was a group of one and the index creation failed.
+    /// The keeper must be the row that holds a transcript.
+    #[test]
+    fn same_name_failed_plus_successful_migrates_to_v9_keeping_the_transcript() {
+        let mut conn = legacy_db(&[("voxix-7.wav", ""), ("voxix-7.wav", "hello world")]);
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let (removed, version) =
+            migrate_legacy(&mut conn, dir.path()).expect("migration 9 must build");
+
+        assert_eq!(version, UNIQUE_FILE_NAME_VERSION);
+        // THE DEFECT: the success row (id 2) must be the keeper even though
+        // the failed row (id 1) has the lower id.
+        assert_eq!(
+            removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let survivors = rows_as_names(&conn);
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].2, "hello world");
+        assert_eq!(survivors[0].0, 2);
+    }
+
+    /// The inverse order (success first, failure second): the success row
+    /// is also the lowest id and is kept.
+    #[test]
+    fn same_name_successful_plus_failed_keeps_the_lowest_id_success() {
+        let mut conn = legacy_db(&[("voxix-7.wav", "hello"), ("voxix-7.wav", "")]);
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let (removed, _) = migrate_legacy(&mut conn, dir.path()).expect("migration 9 must build");
+        assert_eq!(
+            removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(rows_as_names(&conn)[0].0, 1);
+    }
+
+    /// B1.3 — same `file_name`, WAV missing (user pruned `recordings/`).
+    /// `fingerprint_wav` → `None` → rows excluded from grouping → index
+    /// creation failed. The same-name sweep must not look at the WAV at all.
+    #[test]
+    fn same_name_missing_wav_migrates_to_v9() {
+        let mut conn = legacy_db(&[("voxix-7.wav", ""), ("voxix-7.wav", "")]);
+        // recordings dir exists but holds no WAV.
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("recordings")).expect("recordings dir");
+
+        let (removed, version) = migrate_legacy(&mut conn, &dir.path().join("recordings"))
+            .expect("migration 9 must build");
+
+        assert_eq!(
+            removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(version, UNIQUE_FILE_NAME_VERSION);
+        assert_eq!(rows_as_names(&conn).len(), 1);
+    }
+
+    /// Crawler P2 — two SUCCESSFUL rows under one name (two dictations
+    /// stopping in the same wall-clock second under the old binary). Not a
+    /// `transcription_text = ''` shape at all, but the index rejects it the
+    /// same way. Keep the lowest id; never lose the row, only the dup.
+    #[test]
+    fn same_name_two_successful_rows_migrates_to_v9() {
+        let mut conn = legacy_db(&[("voxix-7.wav", "first"), ("voxix-7.wav", "second")]);
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let (removed, version) =
+            migrate_legacy(&mut conn, dir.path()).expect("migration 9 must build");
+
+        assert_eq!(version, UNIQUE_FILE_NAME_VERSION);
+        assert_eq!(
+            removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        let survivors = rows_as_names(&conn);
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].2, "first");
+    }
+
+    /// A same-name group never deletes the WAV the survivor still points
+    /// at, and the survivor's audio stays playable after the collapse.
+    #[test]
+    fn same_name_collapse_never_deletes_the_survivors_wav() {
+        let mut conn = legacy_db(&[("voxix-7.wav", ""), ("voxix-7.wav", "hello")]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).expect("recordings dir");
+        std::fs::write(recordings.join("voxix-7.wav"), b"RIFF....").expect("wav");
+
+        let (removed, _) = migrate_legacy(&mut conn, &recordings).expect("migration 9 must build");
+
+        assert_eq!(
+            removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(
+            recordings.join("voxix-7.wav").exists(),
+            "the keeper's audio must survive the same-name collapse"
+        );
+    }
+
+    /// Idempotent: a second startup after the collapse changes nothing.
+    #[test]
+    fn same_name_collapse_is_idempotent() {
+        let mut conn = legacy_db(&[("voxix-7.wav", ""), ("voxix-7.wav", "hello")]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        migrate_legacy(&mut conn, dir.path()).expect("first startup");
+        let (again, version) = migrate_legacy(&mut conn, dir.path()).expect("second startup");
+        assert!(again.is_empty(), "second pass must be a no-op: {again:?}");
+        assert_eq!(version, UNIQUE_FILE_NAME_VERSION);
     }
 }

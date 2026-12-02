@@ -126,7 +126,15 @@ pub fn save_gui_history_entry(
                 existing_tables.join(", ")
             ));
         }
-        conn.execute_batch(
+        // Create the table AND stamp it with the `user_version` whose schema
+        // this DDL is (the pre-index version). Without the stamp the DB sits
+        // at `user_version=0` and the GUI's migration 2 (`ALTER TABLE … ADD
+        // COLUMN post_processed_text`) fails on "duplicate column name" — a
+        // fatal dialog on every launch of a daemon-first install, with the
+        // SDK rows unreachable (crawler D2 / P5). Stamped, the GUI's M1 is a
+        // no-op, M2–M7 are already satisfied, and M8/M9 are the only steps
+        // that do anything. One batch so a table can never exist unstamped.
+        conn.execute_batch(&format!(
             "CREATE TABLE transcription_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 file_name TEXT NOT NULL,
@@ -139,8 +147,10 @@ pub fn save_gui_history_entry(
                 post_process_requested BOOLEAN NOT NULL DEFAULT 0,
                 client_label TEXT,
                 client_icon TEXT
-            );",
-        )
+            );
+            PRAGMA user_version = {};",
+            crate::managers::history::UNIQUE_FILE_NAME_VERSION - 1
+        ))
         .map_err(|e| format!("cannot create transcription_history schema: {e}"))?;
     }
 
@@ -169,7 +179,7 @@ pub fn save_gui_history_entry(
 
     let timestamp = Utc::now().timestamp(); // seconds, matches save_entry
     let title = gui_title(timestamp);
-    conn.execute(
+    let insert_sql = format!(
         "INSERT INTO transcription_history (
             file_name,
             timestamp,
@@ -181,22 +191,63 @@ pub fn save_gui_history_entry(
             post_process_requested,
             client_label,
             client_icon
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            file_name,
-            timestamp,
-            false,
-            &title,
-            transcription_text,
-            Option::<String>::None,
-            Option::<String>::None,
-            false,
-            client_label,
-            client_icon,
-        ],
-    )
-    .map_err(|e| format!("history.db insert failed: {e}"))?;
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10){conflict}",
+        // H2: against the GUI's unique `file_name` index (migration 9) a
+        // plain INSERT is rejected and the caller never learns its history
+        // row was not written. `ON CONFLICT(file_name) DO NOTHING` turns
+        // that into the same idempotent write the GUI's `insert_or_get_id`
+        // performs. The clause is only valid once the index EXISTS — on a
+        // pre-v9 (daemon-first) DB SQLite rejects the conflict target at
+        // prepare time ("does not match any PRIMARY KEY or UNIQUE
+        // constraint") — so it is appended only when the index is present.
+        conflict = if has_file_name_index(&conn)? {
+            " ON CONFLICT(file_name) DO NOTHING"
+        } else {
+            ""
+        }
+    );
+    let inserted = conn
+        .execute(
+            &insert_sql,
+            params![
+                file_name,
+                timestamp,
+                false,
+                &title,
+                transcription_text,
+                Option::<String>::None,
+                Option::<String>::None,
+                false,
+                client_label,
+                client_icon,
+            ],
+        )
+        .map_err(|e| format!("history.db insert failed: {e}"))?;
+    if inserted == 0 {
+        // The DO NOTHING arm fired: a row already exists for this
+        // recording. Resolve its id explicitly so the caller can address
+        // it (the GUI's row is left byte-for-byte unchanged).
+        return conn
+            .query_row(
+                "SELECT id FROM transcription_history WHERE file_name = ?1",
+                params![file_name],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("history.db conflict resolve failed: {e}"));
+    }
     Ok(conn.last_insert_rowid())
+}
+
+/// Whether the GUI's unique `file_name` index (migration 9,
+/// `transcription_history_file_name_uq`) exists in this DB.
+fn has_file_name_index(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'index'
+         AND name = 'transcription_history_file_name_uq'",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("cannot read history.db schema: {e}"))
 }
 
 #[cfg(test)]
@@ -350,5 +401,82 @@ mod tests {
             .expect("columns")
             .map(|r| r.expect("column name"))
             .collect()
+    }
+
+    /// Crawler D2 / P5: a table the daemon creates from scratch carries the
+    /// `user_version` whose schema that DDL is, so the GUI's migration
+    /// chain runs to latest instead of failing on "duplicate column".
+    #[test]
+    fn daemon_created_table_is_stamped_with_the_pre_index_version() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        save_gui_history_entry(data_dir.path(), "voxix-1.wav", "", None, None)
+            .expect("daemon writes into a fresh db");
+        let conn = Connection::open(data_dir.path().join("history.db")).expect("open db");
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(
+            version,
+            crate::managers::history::UNIQUE_FILE_NAME_VERSION - 1
+        );
+        // And the chain the GUI runs really does land at latest.
+        let mut conn = conn;
+        rusqlite_migration::Migrations::new(crate::managers::history::MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .expect("GUI migration must succeed on a daemon-created DB");
+    }
+
+    /// BUG3 review H2: against the GUI's unique index the daemon's INSERT
+    /// must not be silently rejected. A same-name write resolves to the
+    /// existing row's id and leaves that row byte-for-byte unchanged.
+    #[test]
+    fn insert_against_the_unique_index_resolves_the_existing_row() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let first =
+            save_gui_history_entry(data_dir.path(), "voxix-1.wav", "user's row", None, None)
+                .expect("first");
+        let db = data_dir.path().join("history.db");
+        // Bring the DB to the GUI's latest (unique index in place).
+        let mut conn = Connection::open(&db).expect("open db");
+        rusqlite_migration::Migrations::new(crate::managers::history::MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .expect("migrate");
+        drop(conn);
+
+        // THE DEFECT: this was a ConstraintViolation, logged, id lost.
+        let again =
+            save_gui_history_entry(data_dir.path(), "voxix-1.wav", "daemon dup", None, None)
+                .expect("a same-name write must not fail against the index");
+
+        assert_eq!(
+            again, first,
+            "the caller gets the id of the row that exists"
+        );
+        let conn = Connection::open(&db).expect("open db");
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, transcription_text FROM transcription_history")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(
+            rows,
+            vec![(first, "user's row".to_string())],
+            "exactly one row, and it is still the user's"
+        );
+    }
+
+    /// H2 on a pre-index (daemon-first) DB: no conflict target is valid
+    /// there, so the plain INSERT path must still run — the two writes
+    /// land as two rows until the GUI's migration 9 collapses them.
+    #[test]
+    fn insert_on_a_pre_index_db_uses_the_plain_path() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let first =
+            save_gui_history_entry(data_dir.path(), "voxix-1.wav", "", None, None).expect("first");
+        let second = save_gui_history_entry(data_dir.path(), "voxix-1.wav", "dup", None, None)
+            .expect("pre-index DB has no constraint to conflict with");
+        assert_eq!((first, second), (1, 2));
     }
 }

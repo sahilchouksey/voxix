@@ -1920,6 +1920,130 @@ clean`), then re-used the shared `core/target`. Not done, by scope: the
 optional resume-skip optimisation; the hex-shaped `rebind` backend command
 (trace §7 follow-up); a listener-level health probe (S7).
 
+## A2 fix agent log (2026-12-02)
+
+Spec: `_REVIEW_crawler_lifecycle.md` A2 ("X11: modifier-only hotkeys leak into
+voxix-keys and can never be unregistered"), the crawler's 5-line minimal fix
+plus its suggested regression test. Tree `36ebcf0`; both touched files were
+byte-clean there (`git diff -- <file>` empty) and rustfmt-clean.
+
+### Root cause fixed
+Register and unregister routed a modifier-only Linux binding on different
+predicates. `register_shortcut_unchecked` routes on **state presence**
+(`try_state::<VoxixKeysState>` ⇒ voxix-keys, else rdev) on every
+implementation; `unregister_shortcut_unchecked` routed on **`effective`**,
+which `effective_keyboard_implementation` pins to `Tauri` on every non-Wayland
+session, and the `Tauri` arm skipped voxix-keys. The comment there stated the
+assumption ("the Tauri plugin never holds modifier-only shortcuts; registration
+diverts them to rdev") — broken by `start_voxix_keys_recording`, which
+lazily `app.manage`s a `VoxixKeysState` on ANY backend. So on X11, after the
+first hotkey-capture session, `resume_all_shortcuts` registers `alt` into
+voxix-keys and no later `suspend_all_shortcuts` can ever remove it: the hotkey
+fires mid-capture forever. Fix: unregister now routes through the SAME
+predicate as register (state presence), with the Tauri arm kept as the
+fallback for anything registered there.
+
+### Changes (file:line, final tree — post-rustfmt, verified)
+`core/src/shortcut/mod.rs`
+- :80-116 `BackendOwner` + `modifier_backend(modifier_only, has_state,
+  effective)` — the routing decision extracted into a pure fn (the task's
+  "extract into a pure helper" option). Its modifier-only rule is a
+  transcription of register's own branch, in the same order.
+- :544-547 register: doc-comment only ("this is the reference route; change
+  them together"). Logic untouched — it was never the buggy side.
+- :599-632 unregister, Linux arm: `match modifier_backend(...)` replaces the
+  `match effective` + `Tauri => Ok(())` skip. `VoxixKeys` ⇒
+  `voxix_keys::unregister_shortcut`; `Rdev` ⇒ `Ok(())` (rdev already cleared
+  by-id above, unchanged). Promoted `info!` "shortcut routing: unregister
+  '<id>' (<raw>) from <owner>" so the now-reachable X11 path is a one-line
+  log read (BUG1's convention).
+- :634-653 unregister, non-Linux arm: the ORIGINAL block **byte-identical**
+  (verified by `diff` against HEAD), only gated
+  `#[cfg(not(target_os = "linux"))]`.
+
+`core/src/shortcut/voxix_keys.rs`
+- :81 `HotkeyMaps` → `pub(super)` (was private); :118 `remove` → `pub(super)`
+  (production op, so the parent test exercises the real id-keyed unregister).
+- :134/:140 `len`/`is_empty` test accessors → `pub(super)`.
+- :153-172 `record_for_test` (`#[cfg(test)]`, fn at :160): mints the next
+  sequential `HotkeyId` via the type's serde `Deserialize` (its `u32` is
+  crate-private to `voxix-keys`), like the module's own `id(n)` helper.
+- :175-178 `dispatches` (`#[cfg(test)]`).
+- :1895-2042 tests (4, all `#[cfg(target_os = "linux")]`):
+  `a2_modifier_only_routes_to_voxix_keys_symmetrically_on_x11` (the A2
+  scenario on the decision; derives `modifier_only` from the real `"alt"`),
+  `a2_modifier_only_without_state_routes_to_rdev_symmetrically` (rdev
+  fallback preserved for both `effective` values),
+  `a2_printable_binding_keeps_effective_implementation_routing` (printable +
+  Tauri impl ⇒ Tauri even with a capture state; all 4 combos),
+  `a2_unregister_leaves_no_live_modifier_listener_in_any_backend` (the
+  consequence on the real `HotkeyMaps`: the old decision leaves `alt` live
+  and dispatchable in voxix-keys; the fix empties every backend).
+
+### Deltas from the task spec (+why)
+1. Register is NOT routed through `modifier_backend`. Tried it: it forced a
+   dummy `effective` argument, an `expect()` panic path and a nested match to
+   fit a 3-way helper onto register's 2-way body — a clarity/safety
+   regression on correct code for zero gain. Register stays the reference
+   route; symmetry is enforced by the helper being its transcription PLUS the
+   test asserting the decision is identical for both sides.
+2. `HotkeyMaps` needed a `pub(super)` seam (struct + `remove`) for the
+   "assert the backend map is empty" test the task suggested. Crate-internal,
+   parent-only visibility; the two new fns are `#[cfg(test)]`.
+3. Cross-target check of the non-Linux arm could NOT be compiled: both
+   installed non-Linux targets abort in dependency build scripts
+   (`objc2-exception-helper` needs Apple headers; `ring` needs MSVC) before
+   `voxix` is reached. Fell back to a mechanical proof instead: the cfg-gated
+   block `diff`s byte-identical to HEAD's original (output in the report).
+
+### Gates (verbatim)
+Red→green: with the pre-A2 decision temporarily restored in
+`modifier_backend`, `a2_` filter → `test result: FAILED. 1 passed; 3 failed`
+(all `left: Tauri`, incl. the `HotkeyMaps` consequence test — "must not stay
+live"); with the fix → `test result: ok. 4 passed; 0 failed`.
+Isolated worktree (`36ebcf0` + only my 2 files, `CARGO_TARGET_DIR` = shared
+`core/target`, no second 22 GB build): lib **395 passed; 0 failed**
+(391 baseline, re-measured, + 4), main 0, integration service_inproc 1 /
+service_m1 13 / service_m2 11 / service_m3 18 / service_m5 5, doctests 0.
+`cargo check -p voxix --lib`: **18 warnings** = baseline, 0 in my files.
+`cargo build`: Finished. `rustfmt --check --edition 2021` clean on both files
+(all reflow confined to my new lines). `bunx tsc --noEmit` exit 0, `bun run
+lint` exit 0 (no UI touched). Shared tree (another agent's live churn
+overlaid, see Coordination): lib 412 passed / 0 failed, integration
+1/13/11/18/5 green — the +17 over 395 is their uncommitted `settings.rs` /
+`commands/*` work, not mine.
+
+### Unit-tested vs owed live check
+Unit-tested: the routing decision for all 6 (modifier_only, state,
+effective) combinations that matter, and the user-visible consequence on the
+real `HotkeyMaps` (live + dispatchable listener ⇒ removed). Owed to the user
+(X11, fresh settings with `transcribe = alt`, the new build):
+```
+1. Open Settings → Hotkeys → click the Transcribe field → press Escape.
+   (creates the lazy VoxixKeysState; log: "shortcut capture: re-register
+    'transcribe' (alt)" then "voxix-keys: registered 'alt' for 'transcribe'")
+2. Click the Transcribe field AGAIN → EXPECT: pressing Alt does NOT start a
+   recording while the field is in capture mode.
+3. grep voxix.log for "shortcut routing: unregister 'transcribe' (alt) from
+    VoxixKeys" followed by "voxix-keys: unregistered 'alt' for 'transcribe'".
+    On the old build the second line never appears after the first capture.
+```
+Note: the installed app (pids 2437579 / 2437668) is the OLD binary — never
+restarted or signalled, per the rules.
+
+### Coordination notes
+Another agent was editing 11 files in `core/src` (`settings.rs` +230,
+`lib.rs` +194, `commands/*`, `service/*`, `runtime_context.rs`,
+`managers/history.rs`) in the same tree throughout — it was transiently
+uncompilable (`E0433 marker` in `settings.rs`) and made one shared-tree run
+flake (401/1, harness-reported; a flaky-run re-check across 6 runs showed no
+test failure, the cause was their mid-edit compile break, never in
+`shortcut/`). Gated deterministically in the isolated worktree above. Their
+`_PROGRESS.md` edit (109 lines at ~:1618) is disjoint from this block; this
+commit stages only this block via a partial (`--cached`) apply so their text
+stays in the working tree. Worktree `/tmp/opencode/a2-gate` removed after
+gating.
+
 ## C1+D2 fix agent log
 
 Scope: the two release-blocking silent-failure bugs from

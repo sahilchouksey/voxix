@@ -196,7 +196,20 @@ fn paste_via_clipboard(
     // global modifier state when handling the key, so a sub-100ms setting
     // risks a dropped chord. macOS/Windows keep the user's exact setting.
     #[cfg(target_os = "linux")]
-    std::thread::sleep(Duration::from_millis(paste_delay_ms.max(100)));
+    {
+        // X11: wait out the user's still-held shortcut modifiers first (hex's
+        // warn-and-proceed semantics, src/linux/paste.rs:948-977). Wayland
+        // has no server modifier mask reachable here and keeps the floor.
+        if !is_wayland() {
+            match wait_modifiers_released(std::time::Instant::now() + MODIFIER_WAIT_LIMIT) {
+                WaitOutcome::Released => {}
+                WaitOutcome::TimedOut => {
+                    log::warn!("modifiers still read as held after 2s; pasting anyway")
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(paste_delay_ms.max(100)));
+    }
     #[cfg(not(target_os = "linux"))]
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
@@ -294,6 +307,96 @@ fn paste_via_clipboard(
         PasteOutcome::Delivered => {}
     }
     chord_result
+}
+
+/// Cap on how long the pre-chord modifier wait may run (hex
+/// MODIFIER_WAIT_LIMIT, src/linux/paste.rs:47): XWayland's modifier state
+/// goes stale while a Wayland window has focus and only a later key event
+/// clears it, so the wait must never hold a paste hostage (hex #733).
+#[cfg(target_os = "linux")]
+const MODIFIER_WAIT_LIMIT: Duration = Duration::from_secs(2);
+
+/// How the pre-chord modifier wait concluded.
+#[cfg(target_os = "linux")]
+enum WaitOutcome {
+    /// The server reports no held paste modifiers.
+    Released,
+    /// Modifiers still read as held at the deadline; the caller pastes
+    /// anyway (hex's warn-and-proceed semantics).
+    TimedOut,
+}
+
+/// Pure decision: how a poll result and elapsed deadline resolve to a wait
+/// outcome. Modifiers released → done; still held past the deadline →
+/// `TimedOut` (paste proceeds anyway); still held within the window → keep
+/// waiting (`None`, the caller's loop sleeps and re-polls).
+#[cfg(target_os = "linux")]
+fn wait_outcome(modifiers_held: bool, deadline_passed: bool) -> Option<WaitOutcome> {
+    if !modifiers_held {
+        return Some(WaitOutcome::Released);
+    }
+    if deadline_passed {
+        return Some(WaitOutcome::TimedOut);
+    }
+    None
+}
+
+/// Polls the X11 server until no paste modifier (Shift/Ctrl/Alt/Super) is
+/// still held, or the deadline passes. Reads the pointer/button mask of the
+/// root we run on via query_pointer — compositor-agnostic (hex
+/// src/linux/paste.rs:884-899, :948-977). Multi-root (Zaphod) setups only
+/// poll our own root: modifiers held on another root go unseen, which
+/// degrades to pasting after the poll — silent-safe, capped by the deadline.
+#[cfg(target_os = "linux")]
+fn wait_modifiers_released(deadline: std::time::Instant) -> WaitOutcome {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    // Shift | Control | Mod1 (Alt) | Mod4 (Super) — the paste chords' held
+    // modifiers, exactly hex's mask (src/linux/paste.rs:884-899). The X11
+    // modifier bits are fixed by the protocol (KeyButMask SHIFT=1<<0,
+    // CONTROL=1<<2, MOD1=1<<3, MOD4=1<<6).
+    const PASTE_MODIFIERS: u16 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 6;
+
+    let connection = match x11rb::connect(None) {
+        Ok((connection, _screen)) => connection,
+        Err(e) => {
+            log::debug!("modifier-release wait unavailable (no X11 connection: {e}); pasting after the hold floor");
+            return WaitOutcome::Released;
+        }
+    };
+    let root = connection
+        .setup()
+        .roots
+        .first()
+        .map(|screen| screen.root)
+        .expect("X11 setup always has at least one root");
+
+    loop {
+        match connection.query_pointer(root) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => {
+                    let held = u32::from(reply.mask) & u32::from(PASTE_MODIFIERS) != 0;
+                    if let Some(outcome) = wait_outcome(held, std::time::Instant::now() >= deadline)
+                    {
+                        return outcome;
+                    }
+                }
+                Err(e) => {
+                    log::debug!("modifier mask query failed ({e}); pasting after the hold floor");
+                    return WaitOutcome::Released;
+                }
+            },
+            Err(e) => {
+                log::debug!("query_pointer request failed ({e}); pasting after the hold floor");
+                return WaitOutcome::Released;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return WaitOutcome::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Sends the paste chord: native Linux tools first, enigo as fallback.
@@ -1556,6 +1659,59 @@ mod tests {
             !text.contains("No paste-chord tool"),
             "must not claim the tool is missing: {text}"
         );
+    }
+
+    // ==================================================================
+    // Pre-chord modifier wait (hex #733 pattern): pure decision pieces
+    // ==================================================================
+
+    /// Modifiers released before the deadline end the wait at once.
+    #[test]
+    fn modifier_wait_ends_when_modifiers_released() {
+        assert!(matches!(
+            wait_outcome(false, false),
+            Some(WaitOutcome::Released)
+        ));
+        // Released wins even at the deadline: the last poll freed them.
+        assert!(matches!(
+            wait_outcome(false, true),
+            Some(WaitOutcome::Released)
+        ));
+    }
+
+    /// Modifiers still held past the deadline produce the warn-and-proceed
+    /// outcome, never a failed paste (hex's warn-and-proceed semantics).
+    #[test]
+    fn modifier_wait_times_out_when_still_held_past_deadline() {
+        assert!(matches!(
+            wait_outcome(true, true),
+            Some(WaitOutcome::TimedOut)
+        ));
+    }
+
+    /// Modifiers held within the window keep the poll running.
+    #[test]
+    fn modifier_wait_keeps_polling_while_held_within_window() {
+        assert!(wait_outcome(true, false).is_none());
+    }
+
+    /// The X11 poll no-ops (releases the wait immediately) where there is no
+    /// X server to ask, and must never hang or panic without a display.
+    /// Runs under ENV_TEST_LOCK because x11rb reads DISPLAY at connect time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn modifier_wait_poll_fails_safe_without_x11() {
+        use crate::utils::ENV_TEST_LOCK;
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let saved_display = std::env::var("DISPLAY").ok();
+        std::env::remove_var("DISPLAY");
+        let outcome =
+            wait_modifiers_released(std::time::Instant::now() + Duration::from_millis(50));
+        match saved_display {
+            Some(d) => std::env::set_var("DISPLAY", d),
+            None => {}
+        }
+        assert!(matches!(outcome, WaitOutcome::Released));
     }
 
     // ==================================================================

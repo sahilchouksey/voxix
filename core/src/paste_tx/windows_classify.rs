@@ -1,4 +1,4 @@
-//! Foreground-window classification for paste decisions (pure; hex
+//! Foreground-window classification for paste decisions (pure; the reference
 //! src/windows/paste.rs:122-161 Foreground::read + src/dictation/
 //! paste_target.rs:20-46 is_shell_target).
 //!
@@ -6,26 +6,26 @@
 //! unit tests. Every classifier is table-driven and total: unknown stems and
 //! classes fall through to `Normal`, which keeps today's behavior.
 
-/// How the foreground window classifies for a paste (hex's
+/// How the foreground window classifies for a paste (reference
 /// Foreground::is_shell + REMOTE_DESKTOP_STEMS + PLAIN_PASTE_STEMS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PasteTarget {
     /// Desktop / taskbar / taskbar flyout owned by Explorer: a paste chord
-    /// would be lost (hex :344-363 — copy-only instead, transcript stays).
+    /// would be lost (the reference :344-363 — copy-only instead, transcript stays).
     Shell,
     /// Remote-desktop client (mstsc/msrdc): the remote reads the clipboard
-    /// asynchronously, so pre-paste delay and restore wait stretch (hex
+    /// asynchronously, so pre-paste delay and restore wait stretch (reference
     /// :22-28 consts).
     RemoteDesktop,
     /// Java app (javaw/java, e.g. Minecraft): takes only plain Ctrl+V —
-    /// Ctrl+Shift+V is ignored (hex :50-56).
+    /// Ctrl+Shift+V is ignored (the reference :50-56).
     JavaApp,
     /// Anything else: paste as today.
     Normal,
 }
 
 /// The shell's desktop, taskbar, and taskbar-flyout window classes
-/// (classification tables from hex, src/dictation/paste_target.rs:8-14).
+/// (classification tables from the reference, src/dictation/paste_target.rs:8-14).
 const SHELL_CLASSES: [&str; 5] = [
     "Progman",
     "WorkerW",
@@ -35,15 +35,15 @@ const SHELL_CLASSES: [&str; 5] = [
 ];
 
 /// Remote-desktop clients whose clipboard round-trip is asynchronous
-/// (hex REMOTE_DESKTOP_STEMS, src/windows/paste.rs:22-24).
+/// (the reference REMOTE_DESKTOP_STEMS, src/windows/paste.rs:22-24).
 const REMOTE_DESKTOP_STEMS: [&str; 2] = ["mstsc", "msrdc"];
 
 /// Java runtimes whose GLFW/LWJGL windows ignore Ctrl+Shift+V
-/// (hex PLAIN_PASTE_STEMS, src/windows/paste.rs:50-52).
+/// (the reference PLAIN_PASTE_STEMS, src/windows/paste.rs:50-52).
 const PLAIN_PASTE_STEMS: [&str; 2] = ["javaw", "java"];
 
 /// Whether `class` is one of the shell's desktop/taskbar/flyout classes
-/// (hex is_shell_class).
+/// (the reference is_shell_class).
 fn is_shell_class(class: &str) -> bool {
     SHELL_CLASSES
         .iter()
@@ -51,7 +51,7 @@ fn is_shell_class(class: &str) -> bool {
 }
 
 /// Whether `class` is one of Windows' text edit controls — the only thing
-/// the desktop's rename box is (hex is_edit_class).
+/// the desktop's rename box is (the reference is_edit_class).
 fn is_edit_class(class: &str) -> bool {
     class.eq_ignore_ascii_case("edit") || class.to_ascii_lowercase().starts_with("richedit")
 }
@@ -60,7 +60,7 @@ fn is_edit_class(class: &str) -> bool {
 /// window at all, or the desktop / a taskbar / a taskbar flyout Explorer
 /// owns. A rename box on the desktop still takes a paste (focus is an edit
 /// class), and an Explorer file window (`CabinetWClass`) always does — ported
-/// verbatim from hex is_shell_target (src/dictation/paste_target.rs:20-33).
+/// verbatim from the reference is_shell_target (src/dictation/paste_target.rs:20-33).
 fn is_shell_target(
     class: Option<&str>,
     process_stem: Option<&str>,
@@ -76,7 +76,7 @@ fn is_shell_target(
 
 /// Classifies the foreground for a paste decision. Inputs come from
 /// GetForegroundWindow + GetClassNameW + the process path's file stem + the
-/// focused window's class (hex Foreground::read, src/windows/paste.rs:130-149).
+/// focused window's class (the reference Foreground::read, src/windows/paste.rs:130-149).
 pub(crate) fn classify_foreground(
     window_class: Option<&str>,
     process_stem: Option<&str>,
@@ -104,7 +104,7 @@ pub(crate) fn classify_foreground(
 
 /// Whether the paste chord should carry Shift for terminal paste semantics:
 /// java apps take only plain Ctrl+V, so terminal paste is suppressed there
-/// (hex paste_with_shift_into, src/windows/paste.rs:54-56).
+/// (the reference paste_with_shift_into, src/windows/paste.rs:54-56).
 pub(crate) fn paste_wants_shift(target: &PasteTarget, terminal_paste: bool) -> bool {
     match target {
         PasteTarget::JavaApp => false,
@@ -142,7 +142,7 @@ pub(crate) fn adjust_legacy_paste(
         }
         PasteTarget::RemoteDesktop => {
             // The remote fetches the clipboard only when it pastes; give the
-            // write a head start (hex REMOTE_DESKTOP_PASTE_DELAY, :25-28).
+            // write a head start (the reference REMOTE_DESKTOP_PASTE_DELAY, :25-28).
             (paste_method, paste_delay_ms.max(400))
         }
         PasteTarget::JavaApp => {
@@ -216,7 +216,7 @@ mod tests {
             );
         }
         // Case-insensitive (with a real window class — None means no
-        // foreground window, which is shell by hex's rule).
+        // foreground window, which is shell by reference rule).
         assert_eq!(
             classify_foreground(Some("TscShellContainerClass"), Some("MSTSC"), None),
             PasteTarget::RemoteDesktop

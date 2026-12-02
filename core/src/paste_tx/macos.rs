@@ -260,7 +260,7 @@ fn spawn_waiter(pending: Arc<Mutex<MacPending>>, app_handle: AppHandle) {
 const SECURE_INPUT_TYPED_PASTE_REFUSED: &str = "Secure Input is active; voxix will not type per character into the frontmost app. The transcription stays available through the regular paste path.";
 
 /// The frontmost application's bundle identifier, as a paste reads it before
-/// choosing an insertion path the app can accept (hex frontmost_bundle_id,
+/// choosing an insertion path the app can accept (the reference frontmost_bundle_id,
 /// src/dictation/context.rs:557-564).
 fn frontmost_bundle_id() -> Option<String> {
     objc2_app_kit::NSWorkspace::sharedWorkspace()
@@ -268,10 +268,10 @@ fn frontmost_bundle_id() -> Option<String> {
         .and_then(|app| app.bundleIdentifier().map(|id| id.to_string()))
 }
 
-/// Types `text` per character at hex's pacing (PACED_TYPING_GAP 4ms between
+/// Types `text` per character at reference pacing (PACED_TYPING_GAP 4ms between
 /// groups, lead-in 50ms — src/keyboard.rs:39-44), asking `frontmost_still`
 /// before each character and stopping the moment the frontmost app changes
-/// (hex type_into_frontmost, src/paste/macos.rs:333-356): keys the user
+/// (the reference type_into_frontmost, src/paste/macos.rs:333-356): keys the user
 /// meant for another app must never land there. Uses enigo's Unicode text
 /// entry, which is layout-independent. Stops on the first per-key error.
 fn type_text_paced(text: &str, enigo: &mut enigo::Enigo) -> Result<(), String> {
@@ -322,7 +322,7 @@ pub(super) fn run(
     auto_submit_key: AutoSubmitKey,
     clipboard_handling: ClipboardHandling,
 ) -> Result<(), String> {
-    // App-specific delivery (hex typing_for_frontmost ordering,
+    // App-specific delivery (the reference typing_for_frontmost ordering,
     // src/paste/macos.rs:296-311): the frontmost bundle decides BEFORE the
     // clipboard is touched, so a remote-desktop client never gets a
     // clipboard write that could race its async forward.

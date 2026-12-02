@@ -39,7 +39,7 @@ pub(crate) const ENIGO_UNAVAILABLE: &str = "Enigo is not initialized";
 /// macOS keystroke-posting refusal, raised BEFORE anything touches the
 /// clipboard: macOS 27.3+ silently drops ⌘V from a process without the
 /// posting grant, which would otherwise look like a paste that landed while
-/// the clipboard was already clobbered (hex POST_EVENT_REFUSED ordering,
+/// the clipboard was already clobbered (refuse-before-clipboard ordering,
 /// src/paste/macos.rs:276-283, :44-52). The transcript never reaches the
 /// pasteboard, so the refusal says exactly that. Emitted with the
 /// "refused:" tag so the UI shows it sticky (item 11).
@@ -89,11 +89,11 @@ fn paste_via_clipboard_failed_with_chord_error(err: &str) -> bool {
         .any(|prefix| err.starts_with(prefix))
 }
 
-/// Whether the saved clipboard should be written back now. Hex semantics
+/// Whether the saved clipboard should be written back now. Reference semantics
 /// (src/paste/clipboard_restore.rs:20-27): restore only if the clipboard
 /// still holds what we pasted; if the user copied something during the
 /// window, stand down and leave their copy. With nothing saved (empty or
-/// unreadable pre-paste clipboard) there is nothing to restore — hex's
+/// unreadable pre-paste clipboard) there is nothing to restore — reference
 /// NothingToRestore — so the transcript stays for a manual Ctrl+V; only the
 /// untrusted-read fallback in the caller restores (clears) unconditionally.
 fn should_restore_clipboard(
@@ -113,9 +113,9 @@ fn read_back_trusted(current: &Result<String, ()>) -> bool {
     matches!(current, Ok(text) if !text.is_empty())
 }
 
-/// Refusal decision for the macOS paste pre-flight (hex
+/// Refusal decision for the macOS paste pre-flight (reference
 /// ensure_keystroke_access pattern, src/paste/macos.rs:276-283 + :517-523):/// only an explicit Denied refuses. NotDetermined must never block — a stale
-/// or missing read would otherwise gate every paste; hex applies the same
+/// or missing read would otherwise gate every paste; the reference applies the same
 /// rule (below the 27.3 split nothing changes). Granted passes. Returns the
 /// refusal text when the paste must not touch the clipboard.
 #[cfg(target_os = "macos")]
@@ -130,7 +130,7 @@ fn keystroke_preflight_refusal(
 }
 
 /// Actionable failure text: the transcript is on the clipboard, the chord
-/// didn't land, say both (hex copied_only, src/linux/paste.rs:336-350).
+/// didn't land, say both (transcript-preserved semantics).
 fn chord_failure_message(paste_method: &PasteMethod, err: &str) -> String {
     // ENIGO_UNAVAILABLE keeps its existing special shape: actions.rs:973
     // maps it to the macOS-flavored accessibility copy and must keep
@@ -143,8 +143,8 @@ fn chord_failure_message(paste_method: &PasteMethod, err: &str) -> String {
         PasteMethod::ShiftInsert => "Shift+Insert",
         _ => "Ctrl+V",
     };
-    // Install hint for wtype-chord failures, hex's copied_only shape adapted
-    // to voxix's tool set: hex names the RemoteDesktop portal + wtype; voxix
+    // Install hint for wtype-chord failures, reference copied_only shape adapted
+    // to voxix's tool set: the reference names portal + wtype; voxix
     // covers the same delivery space with dotool/ydotool as the uinput
     // alternatives (and kwtype on KDE has no chord support).
     let install_hint = "install wtype (wlroots compositors) or dotool/ydotool with the input group";
@@ -260,7 +260,7 @@ fn paste_via_clipboard(
     };
 
     // Windows: the transcript write replaces the plain arboard write with
-    // the exclusion-marked raw write (hex #851, item 8) — Win+V history and
+    // the exclusion-marked raw write (Win+V exclusion, item 8) — Win+V history and
     // cloud sync must not record the transcription. Failure degrades to the
     // arboard write (the paste itself still proceeds; only the exclusion
     // marking is lost).
@@ -308,7 +308,7 @@ fn paste_via_clipboard(
     // risks a dropped chord. macOS/Windows keep the user's exact setting.
     #[cfg(target_os = "linux")]
     {
-        // X11: wait out the user's still-held shortcut modifiers first (hex's
+        // X11: wait out the user's still-held shortcut modifiers first (reference
         // warn-and-proceed semantics, src/linux/paste.rs:948-977). Wayland
         // has no server modifier mask reachable here and keeps the floor.
         if !is_wayland() {
@@ -326,7 +326,7 @@ fn paste_via_clipboard(
 
     // Send paste key combo. The chord result is captured, NOT propagated with
     // `?`: the clipboard handling below depends on it either way. On any
-    // chord failure the transcription must stay on the clipboard (hex
+    // chord failure the transcription must stay on the clipboard (reference
     // copied_only semantics, src/linux/paste.rs:336-350 + state.clear_pending()
     // at :679-682): a restore would clobber the only copy of the user's
     // words. The error is returned immediately; no restore runs.
@@ -354,7 +354,7 @@ fn paste_via_clipboard(
     let after_delay = paste_delay_after_ms;
     std::thread::sleep(Duration::from_millis(after_delay));
 
-    // Read-back guard (hex restore-guard pattern, src/paste/clipboard_restore.rs:
+    // Read-back guard (the reference restore-guard pattern, src/paste/clipboard_restore.rs:
     // 20-27): restore only if the clipboard still holds our paste. If the user
     // copied something between the write and now, their copy wins — restoring
     // would clobber it. When no read-back is available, fall back to the
@@ -461,10 +461,10 @@ fn paste_via_clipboard(
     chord_result
 }
 
-/// Cap on how long the pre-chord modifier wait may run (hex
+/// Cap on how long the pre-chord modifier wait may run (reference
 /// MODIFIER_WAIT_LIMIT, src/linux/paste.rs:47): XWayland's modifier state
 /// goes stale while a Wayland window has focus and only a later key event
-/// clears it, so the wait must never hold a paste hostage (hex #733).
+/// clears it, so the wait must never hold a paste hostage (the reference #733).
 #[cfg(target_os = "linux")]
 const MODIFIER_WAIT_LIMIT: Duration = Duration::from_secs(2);
 
@@ -474,7 +474,7 @@ enum WaitOutcome {
     /// The server reports no held paste modifiers.
     Released,
     /// Modifiers still read as held at the deadline; the caller pastes
-    /// anyway (hex's warn-and-proceed semantics).
+    /// anyway (reference warn-and-proceed semantics).
     TimedOut,
 }
 
@@ -495,7 +495,7 @@ fn wait_outcome(modifiers_held: bool, deadline_passed: bool) -> Option<WaitOutco
 
 /// Polls the X11 server until no paste modifier (Shift/Ctrl/Alt/Super) is
 /// still held, or the deadline passes. Reads the pointer/button mask of the
-/// root we run on via query_pointer — compositor-agnostic (hex
+/// root we run on via query_pointer — compositor-agnostic (reference
 /// src/linux/paste.rs:884-899, :948-977). Multi-root (Zaphod) setups only
 /// poll our own root: modifiers held on another root go unseen, which
 /// degrades to pasting after the poll — silent-safe, capped by the deadline.
@@ -505,7 +505,7 @@ fn wait_modifiers_released(deadline: std::time::Instant) -> WaitOutcome {
     use x11rb::protocol::xproto::ConnectionExt;
 
     // Shift | Control | Mod1 (Alt) | Mod4 (Super) — the paste chords' held
-    // modifiers, exactly hex's mask (src/linux/paste.rs:884-899). The X11
+    // modifiers, exactly reference mask (src/linux/paste.rs:884-899). The X11
     // modifier bits are fixed by the protocol (KeyButMask SHIFT=1<<0,
     // CONTROL=1<<2, MOD1=1<<3, MOD4=1<<6).
     const PASTE_MODIFIERS: u16 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 6;
@@ -1120,17 +1120,17 @@ const EVDEV_KEY_V: usize = 47;
 #[cfg(target_os = "linux")]
 const EVDEV_KEY_INSERT: usize = 110;
 
-/// wtype args for a paste chord, with hex's keymap padding (hex #444, #28;
-/// classification and shape from hex's `chord_keys`, src/linux/paste.rs:909-946):
+/// wtype args for a paste chord, with reference keymap padding (#444, #28;
+/// classification and shape from reference `chord_keys`, src/linux/paste.rs:909-946):
 /// wtype numbers its keymap in order of first use from evdev code 1, so a
 /// bare `-k v` sends evdev 1 (Escape) and Hyprland reads Ctrl+Shift+Escape
 /// through its layout. Releasing one placeholder keysym per evdev code
 /// below the target key (U2460..) puts the key on its real evdev code; a
 /// trailing VoidSymbol press keeps GTK3's reverse keymap lookup working
-/// (hex #28 — GTK 3 skips the final keycode in its reverse lookup).
+/// (the reference #28 — GTK 3 skips the final keycode in its reverse lookup).
 /// Covers all three wtype chord methods: CtrlV (evdev 47), CtrlShiftV (47),
 /// ShiftInsert (Insert, evdev 110) — padding depth derives from the key's
-/// evdev code, matching hex's `chord_keys`. hex has no Insert chord, so the
+/// evdev code, matching reference `chord_keys`. the reference has no Insert chord, so the
 /// ShiftInsert padding (110 placeholders) is a voxix extension of the same fix.
 /// Modifiers are released explicitly (-m) so a stuck modifier cannot survive
 /// an abnormal wtype exit.
@@ -1487,12 +1487,12 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             settings.typing_tool,
         ),
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
-            // macOS pre-flight (hex ensure_keystroke_access ordering,
+            // macOS pre-flight (the reference ensure_keystroke_access ordering,
             // src/paste/macos.rs:281): refuse BEFORE the clipboard is
             // touched, so a posting-permission refusal never leaves the
             // transcript on the pasteboard nor clobbers the user's content.
             // Only an explicit Denied refuses; NotDetermined passes (a stale
-            // preflight must not block, hex :517-523).
+            // preflight must not block, the reference :517-523).
             #[cfg(target_os = "macos")]
             if let Some(refusal) = keystroke_preflight_refusal(
                 crate::macos_permissions::macos_permission_status().event_posting,
@@ -1575,7 +1575,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
     }
 
     // Any chord failure leaves the transcript on the clipboard (item 3); map
-    // the error to hex's copied_only message so the user knows the words are
+    // the error to reference copied_only message so the user knows the words are
     // one Ctrl+V away (kept verbatim for the ENIGO_UNAVAILABLE sentinel,
     // which actions.rs maps to its own accessibility copy).
     let paste_result = paste_result.map_err(|e| {
@@ -1649,7 +1649,7 @@ mod tests {
 
     #[test]
     fn restore_is_skipped_when_clipboard_no_longer_holds_our_paste() {
-        // Hex semantics (clipboard_restore.rs:20-27): restore only if the
+        // Reference semantics (clipboard_restore.rs:20-27): restore only if the
         // clipboard still holds what we pasted; a user copy made during the
         // window must win.
         let saved = "original".to_string();
@@ -1663,7 +1663,7 @@ mod tests {
             "our paste",
             Some(&saved)
         ));
-        // Nothing saved (clipboard was empty/unreadable pre-paste): hex's
+        // Nothing saved (clipboard was empty/unreadable pre-paste): reference
         // NothingToRestore — nothing to put back, so the transcript stays.
         assert!(!should_restore_clipboard(
             Some("our paste"),
@@ -1682,7 +1682,7 @@ mod tests {
     }
 
     /// Image-only restore: the clipboard held no text pre-paste (a
-    /// screenshot), so there is nothing to restore — hex's
+    /// screenshot), so there is nothing to restore — reference
     /// NothingToRestore. The transcript stays on the clipboard either way;
     /// only an untrusted read-back falls back to the unconditional
     /// restore/clear in the caller.
@@ -1950,11 +1950,11 @@ mod tests {
     }
 
     // ==================================================================
-    // macOS keystroke pre-flight trichotomy (hex ensure_keystroke_access)
+    // macOS keystroke pre-flight trichotomy (the reference ensure_keystroke_access)
     // ==================================================================
 
     /// Only an explicit Denied refuses; a stale NotDetermined must never
-    /// block a paste (hex :517-523) and Granted passes.
+    /// block a paste (the reference :517-523) and Granted passes.
     #[cfg(target_os = "macos")]
     #[test]
     fn keystroke_preflight_refuses_only_on_denied() {
@@ -1968,7 +1968,7 @@ mod tests {
     }
 
     /// The refusal text must say the clipboard was never touched — the whole
-    /// point of refusing before the write (hex's ordering, :281).
+    /// point of refusing before the write (reference ordering, :281).
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_refusal_names_settings_and_says_clipboard_untouched() {
@@ -1977,7 +1977,7 @@ mod tests {
     }
 
     // ==================================================================
-    // Pre-chord modifier wait (hex #733 pattern): pure decision pieces
+    // Pre-chord modifier wait (the reference #733 pattern): pure decision pieces
     // ==================================================================
 
     /// Modifiers released before the deadline end the wait at once.
@@ -1995,7 +1995,7 @@ mod tests {
     }
 
     /// Modifiers still held past the deadline produce the warn-and-proceed
-    /// outcome, never a failed paste (hex's warn-and-proceed semantics).
+    /// outcome, never a failed paste (reference warn-and-proceed semantics).
     #[test]
     fn modifier_wait_times_out_when_still_held_past_deadline() {
         assert!(matches!(
@@ -2030,11 +2030,11 @@ mod tests {
     }
 
     // ==================================================================
-    // wtype chord args: hex's keymap padding (hex #444, #28)
+    // wtype chord args: reference keymap padding (#444, #28)
     // ==================================================================
 
     /// The placeholder keysyms U2460.. must put the target key on its real
-    /// evdev code: one placeholder per evdev code below the key (hex pads
+    /// evdev code: one placeholder per evdev code below the key (the reference pads
     /// `0..evdev-1` placeholders for `chord_keys`).
     #[test]
     fn wtype_args_pad_one_placeholder_per_evdev_code_below_the_key() {
@@ -2053,7 +2053,7 @@ mod tests {
     }
 
     /// ShiftInsert's Insert key sits on evdev 110, so the padding must go
-    /// deeper than Ctrl+V's (110-1 placeholders — a voxix extension of hex's
+    /// deeper than Ctrl+V's (110-1 placeholders — a voxix extension of reference
     /// fix, which has no Insert chord).
     #[test]
     fn wtype_args_shift_insert_pads_to_insert_evdev_code() {
@@ -2071,7 +2071,7 @@ mod tests {
 
     /// The chord args carry press (-M) and release (-m) modifiers in reverse
     /// order around `-k`, and end with the GTK3-reverse-lookup VoidSymbol
-    /// press (hex #28).
+    /// press (the reference #28).
     #[test]
     fn wtype_args_shape_press_release_and_voidsymbol_tail() {
         let args = wtype_chord_args(&PasteMethod::CtrlV).expect("CtrlV must be supported");

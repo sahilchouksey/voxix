@@ -296,13 +296,13 @@ mod tests {
         assert!(matches!(evaluate(&s, Instant::now()), WaitDecision::Finish));
     }
 
-    /// The Windows exclusion-atom table (hex #851): the three registered
+    /// The Windows exclusion-atom table (the reference #851): the three registered
     /// format names and their DWORD values, as the FFI write and the
     /// publish step both lay them down. The FFI body cannot run on a Linux
     /// host (no user32/kernel32); this documents the construction that both
     /// EXCLUSION_FORMATS (windows.rs, cfg-gated) and publish_formats use.
     #[test]
-    fn windows_exclusion_formats_match_hex_chain() {
+    fn windows_exclusion_formats_match_reference_chain() {
         let formats = [
             ("ExcludeClipboardContentFromMonitorProcessing", 1u32),
             ("CanIncludeInClipboardHistory", 0u32),

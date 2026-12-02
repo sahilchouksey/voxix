@@ -172,4 +172,6 @@ voxix is MIT licensed. See [LICENSE](LICENSE).
 
 ## Primary references (Handy & Hex)
 
-While building voxix, the primary reference implementations were **Handy** and **Hex**. At the time of voxix development, Hex was Mac-only — I built this for myself initially, locally, to use it on Linux; now I have ported it for macOS, Linux, and Windows (though it has not yet been fully tested).
+While building voxix, the primary reference implementations were **Handy** and **Hex**. At the time of voxix development, Hex was Mac-only — I built this for myself initially, locally, to use it on Linux; now I have ported it for macOS, Linux, and Windows.
+
+> **Note:** Windows is not tested. The build targets it, but no Windows testing has been done — expect rough edges there.

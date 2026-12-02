@@ -688,7 +688,9 @@ fn find_tailscale_bin() -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        candidates.push(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+        candidates.push(PathBuf::from(
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ));
         candidates.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
         candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
     }
@@ -763,12 +765,13 @@ pub fn service_get_tailscale_info() -> TailscaleInfo {
 
     let me = &json["Self"];
     // First IPv4 address from TailscaleIPs array (CGNAT 100.x.y.z)
-    let ip = me["TailscaleIPs"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find_map(|v| v.as_str().filter(|s| s.starts_with("100.") || s.contains('.')).map(|s| s.to_string()))
-        });
+    let ip = me["TailscaleIPs"].as_array().and_then(|arr| {
+        arr.iter().find_map(|v| {
+            v.as_str()
+                .filter(|s| s.starts_with("100.") || s.contains('.'))
+                .map(|s| s.to_string())
+        })
+    });
     // MagicDNS hostname — trim trailing dot
     let dns = me["DNSName"]
         .as_str()
@@ -777,9 +780,5 @@ pub fn service_get_tailscale_info() -> TailscaleInfo {
 
     let available = ip.is_some() || dns.is_some();
 
-    TailscaleInfo {
-        available,
-        ip,
-        dns,
-    }
+    TailscaleInfo { available, ip, dns }
 }

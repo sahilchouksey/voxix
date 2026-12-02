@@ -134,6 +134,58 @@ const MiniPlayer = ({
 const isImageUrl = (s: string): boolean =>
   s.startsWith("http") || s.startsWith("data:image");
 
+const MAX_ICON_DATA_URL = 262144;
+const ICON_MAX_DIMENSIONS = [128, 96, 64, 48];
+
+type DecodedImage = ImageBitmap | HTMLImageElement;
+
+const decodeImageFile = async (file: File): Promise<DecodedImage> => {
+  if (typeof createImageBitmap === "function") {
+    return createImageBitmap(file);
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Could not read that image"));
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+};
+
+const imageFileToDataUrl = async (file: File): Promise<string> => {
+  if (!file.type.startsWith("image/")) {
+    throw new Error("Choose an image file");
+  }
+  const source = await decodeImageFile(file);
+  try {
+    const aspect = source.width / source.height;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas is unavailable");
+    for (const maxDim of ICON_MAX_DIMENSIONS) {
+      const width =
+        aspect >= 1 ? maxDim : Math.max(1, Math.round(maxDim * aspect));
+      const height =
+        aspect >= 1 ? Math.max(1, Math.round(maxDim / aspect)) : maxDim;
+      canvas.width = width;
+      canvas.height = height;
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(source, 0, 0, width, height);
+      const dataUrl = canvas.toDataURL("image/png");
+      if (dataUrl.length <= MAX_ICON_DATA_URL) return dataUrl;
+    }
+    throw new Error("Image is too large even after resizing");
+  } finally {
+    if (typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap) {
+      source.close();
+    }
+  }
+};
+
 type ClientIconEditorState = { label: string; initial: string | null };
 
 const ClientIconEditor = ({
@@ -145,14 +197,33 @@ const ClientIconEditor = ({
   onClose: () => void;
   onSaved: () => void;
 }) => {
+  const { t } = useTranslation();
   const initialIsImage = initial ? isImageUrl(initial) : false;
   const [mode, setMode] = useState<"text" | "image">(
     initialIsImage ? "image" : "text",
   );
   const [value, setValue] = useState(initial ?? "");
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEscape(true, onClose);
+
+  const uploadImage = async (file: File) => {
+    setUploading(true);
+    try {
+      const dataUrl = await imageFileToDataUrl(file);
+      setMode("image");
+      setValue(dataUrl);
+    } catch (e) {
+      toast.error("Could not use that image", {
+        id: `client-icon-upload-${label}`,
+        description: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const trimmed = value.trim();
   const canSave = mode === "text" ? trimmed.length > 0 : isImageUrl(trimmed);
@@ -217,11 +288,22 @@ const ClientIconEditor = ({
         onClick={(ev) => ev.stopPropagation()}
       >
         <div style={{ fontSize: "var(--text-base)", fontWeight: 600 }}>
-          Client icon
+          {t("Client icon")}
         </div>
         <div className="voxix-cap">
-          Shown next to every entry from <strong>{label}</strong>.
+          {t("Shown next to every entry from {{label}}.", { label })}
         </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void uploadImage(file);
+          }}
+        />
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <span
             style={{
@@ -238,6 +320,15 @@ const ClientIconEditor = ({
               fontSize: 18,
             }}
             aria-hidden="true"
+            onDragOver={(e) => {
+              if (mode === "image") e.preventDefault();
+            }}
+            onDrop={(e) => {
+              if (mode !== "image") return;
+              e.preventDefault();
+              const file = e.dataTransfer.files?.[0];
+              if (file) void uploadImage(file);
+            }}
           >
             {trimmed ? (
               isImageUrl(trimmed) ? (
@@ -255,7 +346,7 @@ const ClientIconEditor = ({
               )
             ) : (
               <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
-                none
+                {t("none")}
               </span>
             )}
           </span>
@@ -275,7 +366,7 @@ const ClientIconEditor = ({
           placeholder={
             mode === "text" ? "🖥 or PC" : "https://… or data:image/…"
           }
-          maxLength={mode === "text" ? 64 : 262144}
+          maxLength={mode === "text" ? 64 : MAX_ICON_DATA_URL}
           autoFocus
           aria-label={
             mode === "text" ? "Emoji or short text" : "Image URL or data URI"
@@ -284,8 +375,21 @@ const ClientIconEditor = ({
         <div className="voxix-cap">
           {mode === "text"
             ? "Use an emoji or a few characters."
-            : "Paste an image URL or a data:image URI."}
+            : "Paste an image URL or a data:image URI, or upload a file."}
         </div>
+        {mode === "image" && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Btn
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploading || saving}
+            >
+              {uploading ? "Reading…" : "Upload image"}
+            </Btn>
+            <span className="voxix-cap" style={{ margin: 0 }}>
+              {t("PNG, JPG, GIF, or WebP from your computer.")}
+            </span>
+          </div>
+        )}
         <div
           style={{
             display: "flex",
@@ -294,16 +398,16 @@ const ClientIconEditor = ({
             marginTop: 2,
           }}
         >
-          <Btn onClick={onClose}>Cancel</Btn>
+          <Btn onClick={onClose}>{t("Cancel")}</Btn>
           <Btn onClick={() => void save(null)} disabled={saving || !initial}>
-            Reset
+            {t("Reset")}
           </Btn>
           <Btn
             variant="primary"
             onClick={() => void save(trimmed)}
             disabled={saving || !canSave}
           >
-            Save
+            {t("Save")}
           </Btn>
         </div>
       </div>
@@ -716,8 +820,16 @@ const Card = ({
             type="button"
             className="voxix-cap"
             onClick={() => onEditClientIcon(entry)}
-            title={`Set icon for ${entry.client_label}`}
-            aria-label={`Set icon for ${entry.client_label}`}
+            title={
+              entry.client_icon
+                ? `${entry.client_label} — click to change icon`
+                : `Set icon for ${entry.client_label}`
+            }
+            aria-label={
+              entry.client_icon
+                ? `${entry.client_label} — change icon`
+                : `Set icon for ${entry.client_label}`
+            }
             style={{
               display: "inline-flex",
               alignItems: "center",
@@ -743,8 +855,8 @@ const Card = ({
                   src={entry.client_icon}
                   alt=""
                   style={{
-                    width: 12,
-                    height: 12,
+                    width: 14,
+                    height: 14,
                     borderRadius: 2,
                     objectFit: "cover",
                   }}
@@ -752,8 +864,9 @@ const Card = ({
               ) : (
                 <span aria-hidden="true">{entry.client_icon}</span>
               )
-            ) : null}
-            {entry.client_label}
+            ) : (
+              <span>{entry.client_label}</span>
+            )}
           </button>
         )}
         <div style={{ flex: 1 }} />

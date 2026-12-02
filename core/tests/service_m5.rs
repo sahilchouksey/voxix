@@ -48,6 +48,7 @@ fn in_process_config(resume_window_ms: u64) -> ServiceConfig {
         max_sessions: 4,
         max_audio_seconds: 1800,
         opus_enabled: false,
+        bind_is_default: false,
         session_resume_window_ms: resume_window_ms,
     }
 }

@@ -19,9 +19,9 @@ syncThemeFromSettings();
 // Initialize i18n
 import "./i18n";
 
-// Initialize model store (loads models and sets up event listeners)
-import { useModelStore } from "./stores/modelStore";
-useModelStore.getState().initialize();
+// Model-store bootstrap is owned by `VoxixApp`'s readiness gate, which runs
+// the single idempotent `initialize()` so catalog/selection settle exactly
+// once and no tabs render before readiness.
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

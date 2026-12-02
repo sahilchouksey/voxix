@@ -147,7 +147,7 @@ Community contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md); 
 
 ## Acknowledgements
 
-The primary reference implementations while building VoxiX were **Handy** and **Hex**. Hex was Mac-only at the time; VoxiX started as a local Linux build for personal use and grew into a cross-platform port for macOS, Linux, and Windows.
+VoxiX started as a local Linux build for personal use and grew into a cross-platform dictation tool for macOS, Linux, and Windows.
 
 ## License
 

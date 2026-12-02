@@ -573,6 +573,28 @@ impl ShortcutAction for TranscribeAction {
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
 
+        // This is the earliest common interactive boundary for hotkeys,
+        // signals, and forwarded CLI toggles. Reject before permissions, model
+        // kickoff, VAD, tray state, overlay state, or microphone capture.
+        if let Err(detail) = crate::model_readiness::validate_selected_model_ready(app) {
+            warn!(
+                "TranscribeAction::start blocked because no usable model is selected (binding: {})",
+                binding_id
+            );
+            let _ = app.emit(
+                "recording-error",
+                RecordingErrorEvent {
+                    error_type: "model_not_ready".to_string(),
+                    detail: Some(detail),
+                },
+            );
+            // Refresh the blocking frontend gate after an external file delete,
+            // then reveal it even when the app was started hidden.
+            let _ = app.emit("models-updated", ());
+            crate::show_main_window(app);
+            return;
+        }
+
         // Without macOS microphone permission the recorder silently captures
         // zero samples, so bail out before any UI/state switches with an
         // actionable pill instead.

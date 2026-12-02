@@ -490,7 +490,7 @@ const VoxixMain = ({
     const unPaste = listen<string>("paste-error", (e) => {
       // Backend tags (clipboard.rs/actions.rs item 11): "refused:" = a
       // permission refusal — sticky (duration: Infinity) so the reason the
-      // words never landed is always visible (hex live_text refusal
+      // words never landed is always visible (the always-surfaced refusal
       // semantics); "kept:" = the transcript survived on the clipboard —
       // warning-grade; plain = the historical shape.
       const payload = typeof e.payload === "string" ? e.payload : "";

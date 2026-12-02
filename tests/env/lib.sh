@@ -16,7 +16,7 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 
 # Pids that must never be touched (user's live voxix app + daemon, Hyprland).
-_VOXX_PROTECTED_PIDS=(2216561 2216682)
+_VOXX_PROTECTED_PIDS=(2437668 2437579)
 
 TESTENV_ROOT="${TESTENV_ROOT:-/tmp/opencode/testenv/work}"
 mkdir -p "$TESTENV_ROOT"

@@ -1618,6 +1618,115 @@ eslint/tsc/bun test (57 pass) + check:translations (23 languages) clean.
 Running voxix processes untouched (GUI 577509, daemon 577610 at session
 start; never signalled, never pasted into).
 
+## BUG2 fix agent log (2026-12-02)
+
+Fix spec: `_BUG2_model_not_downloaded_trace.md` §6, executed as fixes
+#1–#4 + the row-H invariant. Root cause: `ModelInfo.is_downloaded` is a
+per-process cache of a filesystem fact; the GUI's download task writes the
+GUI registry only, the daemon's registry is built once at startup and was
+never refreshed, so `ensure_model_loaded` → `load_model` refused a model
+that was on disk ("model load failed: Model not downloaded").
+
+Commits (branch `dev`, on top of 5d67804):
+- c5d37f8 `fix(models): re-derive download status at the daemon load funnel (BUG2)`
+- 2afe041 `fix(actions): skip GUI model load for non-streaming dictations (BUG2 hardening)`
+
+Changes (file:line, committed tree):
+- `core/src/service/engine.rs:419` fix #1 — `self.refresh_model_status();`
+  in `ManagersEngine::ensure_model_loaded`, before the `needs_load`
+  computation, with the trace's comment (:415-418). Single funnel for
+  batch / WS start / prepare / select.
+- `core/src/service/models.rs:259` fix #2 — refresh at the top of
+  `download_model`, before the `is_downloaded`/`is_downloading` branches
+  (row D). `:376` — refresh at the top of `put_selected` (row C).
+- `core/src/managers/model.rs:1113-1125` — row-H invariant documented on
+  `refresh_download_status_and_reconcile_selection`. Call sites verified:
+  `with_context` (:688→:692) and `rescan_models` (:792→:793) each run
+  `update_download_status()` on the line before the reconcile;
+  `model_readiness.rs:48` goes through the ordered wrapper. All compliant,
+  no code change needed.
+- `core/src/actions.rs:634-636` fix #4 — `initiate_model_load()` gated on
+  `model_supports_streaming`; `selected_model_info` lookup moved above it
+  (:620-626); VAD preload kept unconditional (:637-642).
+- Tests: `model.rs:2384`
+  `update_download_status_recovers_model_installed_after_startup`,
+  `model.rs:2421` `reconcile_keeps_selection_once_artifact_appears`
+  (also proves the hazard: reconciling on the stale registry clears the
+  selection, then the ordered pair preserves it), shared layout helper
+  `seed_hf_cache_artifact` (:2362). Funnel test `engine.rs:1170`
+  `ensure_model_loaded_sees_artifact_installed_after_startup` — new
+  `#[cfg(test)] mod tests` in engine.rs (none existed); builds a real
+  `ModelManager::with_context` + `TranscriptionManager::with_context` +
+  `ManagersEngine` over a temp `RuntimeContext`, exactly as
+  `service/mod.rs:114-132` does, using the real Cohere catalog id. The M-suite
+  runs entirely on `TestEngine`, so engine.rs was the only harness that
+  exercises `ManagersEngine`.
+
+Red/green (funnel test, run before fix #1 was applied):
+  RED   : `assertion left != right failed` left/right both
+          "model load failed: Model not downloaded" → `test result: FAILED.
+          2 passed; 1 failed`
+  GREEN : with fix #1 → `test result: ok. 3 passed; 0 failed`. The gate is
+          provably passed: stderr shows `gguf_init_from_reader: invalid magic
+          characters: 'gguf'` — the stub blob reaches the native decoder, i.e.
+          the `is_downloaded` gate at transcription.rs:511 was cleared.
+
+Final gates (verbatim, on the exact committed tree = HEAD + staged patch,
+built against the warm target/): `cargo test -p voxix --no-fail-fast` =
+355 passed lib (352 baseline + 3 additions), 0 failed; integration
+1/13/11/16/5, 0 failed. `cargo check -p voxix --lib` → "generated 18
+warnings" (0 new; the only warning located in a touched file is the
+pre-existing `unused import: Ordering` at actions.rs:22, byte-identical at
+5d67804). `cargo build` → Finished. `rustfmt --check` on the 4 touched
+files → clean. `voxix-keys` → 83 + 6, 0 failed, unchanged. No UI touched:
+tsc/lint unchanged by construction.
+
+Shared-tree notes for the orchestrator: BUG1 (`shortcut/*`) and BUG3
+(`actions.rs`/`batch.rs`/`history.rs`/`inproc.rs`/`state.rs`/`api.rs`/
+`tests/service_m3.rs`) were editing concurrently. `actions.rs` ended up a
+shared dirty file (my fix #4 hunks @@-612/@@-628 + BUG3's four hunks
+@@-849/-862/-934/-1029); I staged only my two hunks via
+`git apply --cached` of a filtered patch, so BUG3's work is untouched and
+still unstaged in the working tree. Transient test failures seen in
+`shortcut::linux_hotkey_sink` and `shortcut::voxix_keys` mid-run were
+BUG1's in-flight edits, not BUG2's — they passed on re-run. The full shared
+tree at one point read 384 lib / 1/13/11/18/5 (the +29 lib and +2 m3 are
+BUG1/BUG3's additions).
+
+Process rules kept: voxix never killed/restarted (GUI 2437579, daemon
+2437668 alive at start and end); no synthetic input, no compositor
+commands, no settings writes; no reset/checkout/stash/restore/clean on the
+repo (one `git checkout -- .` I reached for inside my own scratch worktree
+was correctly denied by the permission layer and not retried).
+
+Unit-tested vs live-check split — proven by unit tests: the flag re-derives
+from disk at the funnel; the stale-registry reconcile hazard; the HF-cache
+layout is what the resolver needs. NOT live-verified (the installed `.deb`
+is the pre-fix binary and must not be restarted by this agent) — the
+trace §6 live checklist, owed to the user after a rebuilt `.deb`:
+1. Fresh install, start app (daemon autostarts with an empty `hf_cache`),
+   download the Cohere Q5_K_M model, select it.
+2. `journal`/`voxix.log`: confirm `auto-start: daemon ready` precedes
+   `HF model … downloaded` (reproduces the ordering).
+3. Dictate (non-streaming model). Expect `Transcription completed` and a
+   row in `state/service_history.db` (`sqlite3 … 'select count(*) from
+   service_history'` ≥ 1). Before the fix this count is 0 and the toast
+   reads `model load failed: Model not downloaded`.
+4. Hit Retry from History on a deliberately-failed entry → same path →
+   succeeds.
+5. Raise the log level and confirm the daemon line `service::batch …
+   engine failure` is absent.
+
+Caveats carried forward (not fixed, flagged by the trace as optional /
+separable): `model_select` (engine.rs ~:692) still reads `is_downloaded`
+*before* it reaches `ensure_model_loaded`, so `PUT /v1/models/selected`
+covers it only because fix #2 now refreshes at the handler top; a direct
+`model_select` caller on a stale registry would still hit `model_not_ready`.
+`model_ready` (row F) and `get_model_path` ordering (row L) left as-is per
+the spec's "optional". Fix #4 is a behaviour change worth a live glance:
+non-streaming dictations no longer log `Loaded whisper model` from the GUI
+process — that line now appears only from the daemon.
+
 ## BUG3 fix agent log (2026-12-02)
 
 Fix spec: `_BUG3_history_duplicates_trace.md` §5 (F1–F5), executed as
@@ -2354,3 +2463,191 @@ tests once before the redirect; not the real store. Safe to delete.
   still `warn!`s on failure (callers at `engine.rs` proceed).
 - **D3-adjacent:** `model_select` revert can leave the persisted selection
   ahead if both the load and the revert-read fail; logged, not surfaced.
+
+## Wave-3 fix agent log (BUG1 F1/F2/F3 · BUG3 B1/B2 + H1/H2 · C1D2 F1/F2) — 2026-12-02
+
+Commits (attribution hex): `a4051d9` fix(shortcut) · `be1ab16` fix(service) ·
+`957f766` fix(history). Specs: `_REVIEW_bug1_a2.md`, `_REVIEW_bug3.md`,
+`_REVIEW_crawler_dedupe_data.md`, `_REVIEW_c1d2.md`. Files owned and touched:
+`linux_hotkey_sink.rs`, `managers/history.rs`, `lib.rs`, `audio_record.rs`,
+`batch.rs`, `service/mod.rs`, `commands/service.rs`, `tests/service_m3.rs`.
+NOT touched: `shortcut/mod.rs`, `settings.rs` (verified via `git status`).
+Live pids 2437579/2437668 never signalled; no synthetic input; no settings writes.
+
+### (1) Changes (file:line at the post-fix HEAD)
+**Fix 1 — `core/src/shortcut/linux_hotkey_sink.rs`**
+- F3 `:3208-3209` → `old_spec`/`new_spec` ← `self.ensure_spec(raw)` (probed
+  Code mode) instead of `sink_spec(raw)` (Keysym). `ensure_spec` already
+  returns `Ok(None)` when `!applies()`, so the dropped `.filter` is preserved.
+- F2 step-3 arm `:3256-3264`: `release_locked(&new.id)` removed (resolved via
+  `bindings_by_id[new.id]` = OLD key → unbound+rebound the old sink, R1). Only
+  `drop_sink_reference(new_spec.key, new.id)` remains (by key).
+- F2 step-3 `Err(e3)` arm `:3296-3318`: was `error!` only. Now `active.remove`,
+  `blocked.insert`, bookkeeping re-inserted, and the error no longer claims
+  "the previous shortcut was restored" (R6).
+- F1 step-4 arm `:3317-3385`: `release_locked(&new.id)` removed; `let _ =` →
+  bound `restore_err`; `Ok` → bookkeeping as before; `Err(e3)` → `error!`,
+  `active.remove`, `blocked.insert`, recompute, safety error with
+  `RegistrationFailed` that names both failures and never claims a restore.
+  Old sink still re-ensured via `ensure_key_locked` (not unbind).
+- Doc comment `:3190-3199` rewritten (the old "only newly created ownership
+  is released" was false for both arms — review §"what the deltas got wrong").
+- Fake: `FakeRegs.fail_register_after: Option<usize>` +
+  `fail_register_after(n)`/`restore_register()`. `Some(0)` fails next register,
+  `Some(n>0)` succeeds + decrements, `None` unaffected.
+
+**Fix 2 — `core/src/managers/history.rs`, `core/src/service/audio_record.rs`, `core/src/service/batch.rs`, `core/src/lib.rs`**
+- `history.rs:66-85` `DedupeRow` + `DedupeOutcome {removed, orphan_wavs}`.
+- `history.rs:184-211` `same_name_duplicate_rows(rows) -> Vec<i64>` — pure
+  keeper rule: per `file_name` group >1, keep lowest-id row with non-empty
+  `transcription_text`, else lowest id.
+- `history.rs:359-486` `dedupe_failed_duplicates` rewritten: (a) same-name
+  sweep over EVERY row first, no WAV dependency, never deletes a file;
+  (b) nano-GLOB guard removed — fingerprint pass runs iff any failed row
+  survives pass 1; (c) all DELETEs in one `unchecked_transaction`, orphan
+  WAVs returned not unlinked; (d) `kept_files` now spans ALL rows (review M2).
+- `history.rs:314-347` `init_database`: emits events, `to_latest`, THEN
+  unlinks `orphan_wavs` — only after migration 9 commits (B1(c)).
+- `history.rs:60-64` `UNIQUE_FILE_NAME_VERSION` → `pub(crate)`.
+- `audio_record.rs:120-152` daemon stamps `PRAGMA user_version = 8` in the
+  same `execute_batch` as its `CREATE TABLE` (a table can never exist unstamped).
+- `audio_record.rs:235-290` H2: INSERT gains `ON CONFLICT(file_name) DO NOTHING`
+  + explicit `SELECT id` resolve. Appended only when `has_file_name_index()`
+  (pre-v9 DBs reject the conflict target at prepare time — crawler P4).
+- `batch.rs:379-394` H1: `X-Recording-Name` honoured only when
+  `history_mode == Gui`; `Service` → `None` → `persist_wav` runs.
+
+**Fix 3 — `core/src/service/mod.rs`, `core/src/lib.rs`, `core/src/commands/service.rs`**
+- `mod.rs:362-418` `forwarded_level(line) -> Level` (parses `[ts][ts][target][LEVEL]`,
+  requires bracket-structured head, else `Debug`), `rust_log_has_no_level_directive(spec)`,
+  `log_forwarded_daemon_line(prefix, line)` (shared by both pumps).
+- `mod.rs:497-507` F1: after a successful `try_parse`, `eprintln!` a warning
+  when the spec has no level directive.
+- `lib.rs:587-596` + `commands/service.rs:456-467` F2: both pumps call
+  `log_forwarded_daemon_line` instead of `log::debug!`.
+
+### (2) Deltas + why
+- **Chose `ensure_spec` over a dual-lookup read-site patch (F3).** The review
+  offered either; the write site is the one that was wrong, and every read site
+  already dual-looks-up. One line ×2 at the source beats three readers.
+- **Kept `bindings_by_id[T]=K_old` on a failed restore (F1).** The review's R3
+  lists it as part of the bad state, but the harm was `active={T}` with
+  `registrar=[]`. The sink IS still tracked and exact; only the listener is
+  gone. Keeping the mapping lets `resume_binding → ensure_locked` take the
+  fast path. Healing is asserted in R3/R6 (resume → exactly one listener).
+- **Step-3 `Err(e3)` returns `RegistrationFailed`, not `ApplyFailed`.** The
+  success arm keeps `ApplyFailed` (the unregister error). The failure arm's
+  defining event is "could not re-register", so the code matches the message.
+- **Transaction for DELETEs, not dedupe+migration in one txn (B1(c)).**
+  `rusqlite_migration::to_latest` owns its own transaction; nesting is not
+  possible. The review's stated minimum — "do not delete WAVs until migration 9
+  commits" — is implemented exactly: rows in one txn, files after `to_latest`.
+- **Stamp = 8 (`UNIQUE_FILE_NAME_VERSION - 1`), not column-guarded M2–M5.**
+  Read both D2 sections; the daemon stamp is 2 lines and the constant already
+  existed. Wave-2's log listed the column-guard as "owed"; this closes D2 by
+  the smaller change. Coupling is documented at the constant.
+- **H2 probes for the index instead of always upserting.** Crawler P4 proved
+  `ON CONFLICT(file_name)` is a prepare-time error on a v8 DB; the daemon
+  writes to v8 DBs by construction (its own stamp). `has_file_name_index()`
+  picks the valid statement.
+- **`target=level` filters do NOT trigger the RUST_LOG warning.** `RUST_LOG=
+  service::batch=debug` is a deliberate scope, not the typo-trap; only a spec
+  with no level anywhere (`eror`, `service`) warns. Test pins both.
+- **T1–T5 asserted the keysym-shaped `sink_key()` against `bindings_by_id`.**
+  That was the F3 defect baked into the tests. They now use `code_sink_key()`.
+  `sink_key()` is still used where the *compositor* is classified (cross-form
+  resolution makes that shape-correct).
+- **Existing `daemon_first_schema_is_not_treated_as_corruption` was asserting
+  the failure.** Split into (a) `…migrates_to_latest_and_keeps_rows` (P5, the
+  fix) and (b) `…at_version_zero_is_not_treated_as_corruption` (an unstamped
+  table is still never corruption — the B1 classifier guard is preserved).
+- **Fake limitation recorded (review checklist 6).** The fake's `fail_unregister`
+  returns `Err` without mutating, unlike production `do_unregister`. R6
+  therefore cannot assert "no listener survives" mid-test; it asserts the
+  post-fix bookkeeping and the heal, which is what the review specifies.
+
+### (3) Gates (verbatim, post-fix HEAD `957f766`)
+```
+cargo test -p voxix
+  unittests src/lib.rs       test result: ok. 434 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  unittests src/main.rs      test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  tests/service_inproc.rs    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  tests/service_m1.rs        test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  tests/service_m2.rs        test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  tests/service_m3.rs        test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out   (18 + 1 H1)
+  tests/service_m5.rs        test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  Doc-tests voxix_app_lib    test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  → 434 lib = 413 baseline + 21 (Fix1 6, Fix2 13, Fix3 2); integration 49 = 48 + 1
+cargo check -p voxix --lib   warning: `voxix` (lib) generated 17 warnings   (baseline 17, 0 new)
+cargo build                    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.88s
+rustfmt --check (8 touched files)   all exit 0
+```
+Warning audit: the 17 map to the same pre-existing sites as the review's run.
+The one in `history.rs` is `toggle_saved_status` never-used (untouched). The
+pre-existing "unused mut" at old `history.rs:1340` is gone (my test rewrite).
+
+**Red before fix (verbatim, production code untouched, tests only added):**
+```
+Fix 1  test result: FAILED. 1 passed; 5 failed   (the 1 = R15 shutdown test, see note)
+  R1   left: ["SUPER, code:61", "SUPER, period"]   right: ["SUPER, code:60"]
+  R6   the message must not claim a restore that failed: …the previous shortcut was restored.
+  R3   an id with no listener must not be active (I3)
+  R1b  left: ["SUPER, code:61", "SUPER, period"]   right: ["SUPER, code:60"]   (step-4 arm)
+  R13  left: SinkKey { key:"slash", keycode: 0 }    right: SinkKey { key:"slash", keycode: 61 }
+Fix 2  test result: FAILED. 0 passed; 7 failed
+  all 7: Error code 2067: A UNIQUE constraint failed / UNIQUE constraint failed: transcription_history.file_name
+  P5   left: 0  right: 8   "the daemon must stamp user_version on the table it creates"
+  H2   (plain INSERT → ConstraintViolation, logged, id lost — covered by the green assertion below)
+Fix 3  error[E0425]: cannot find function `forwarded_level` / `rust_log_has_no_level_directive`
+  H1   assertion failed: the WAV must be persisted: []
+```
+**Green after fix:**
+```
+shortcut::            test result: ok. 92 passed; 0 failed   (86 baseline + 6)
+history + lib init + audio_record   test result: ok. 38 passed; 0 failed
+service::stderr_logger_tests        test result: ok. 5 passed; 0 failed   (3 + 2)
+tests/service_m3.rs                 test result: ok. 19 passed; 0 failed  (18 + 1)
+```
+Note on R15: `transaction_sink_is_removed_at_shutdown` was green pre-fix too.
+A scratch probe confirmed the review's R13 state exactly (`desired={slash/0:
+Owned, slash/61: External}`, post-unregister `unbinds=[]`, orphan entry, bind
+still live). Shutdown *does* later sweep the orphan as Owned in the fake; the
+practical leak is the orphan-after-unregister window, which R13 asserts. The
+shutdown test is kept as a forward guard with an honest doc comment.
+
+### (4) Tested vs owed-live-check
+**Tested:** every invariant above through production code paths
+(`change_binding_transaction`, `resume_binding`, `unregister_checked`,
+`shutdown`, `dedupe_failed_duplicates` → real `MIGRATIONS` chain, real SQLite,
+real `save_gui_history_entry`, real axum router for H1).
+**Owed live checks (not run — pids are the installed app; never restarted):**
+1. **BUG1 (stands, extended per F3):** rebuilt GUI → set `super+/` → first
+   press works; log order `unregistered 'alt'` → `registered 'super+/'`. Then
+   open the recorder a **second** time, quit Voxix, confirm
+   `hyprctl binds | grep -i -e slash -e 'code:61'` is empty.
+2. **BUG3:** rebuilt GUI → History shows 3 rows (was 13), `recordings/` holds
+   3 WAVs; one failed dictation → 1 row; Retry → still 1 row, no new WAV.
+   Log should show `Collapsed N duplicate history rows`.
+3. **S3 daemon-first:** on a fresh data dir, one SDK request before the GUI
+   ever starts → GUI starts and History shows that row (unit-pinned via P5;
+   the dialog-free startup is not live-verified).
+4. **C1D2:** restart on the new build → `grep -c "\[ERROR\]" voxix.log` after
+   a daemon engine failure shows the forwarded line tagged ERROR (not DEBUG)
+   at Log Level Info. Negative: `RUST_LOG=eror voxix serve …` prints the
+   warning on stderr.
+
+### Owed / out of scope (recorded, not done)
+- **F4–F7 (BUG1 review, LOW):** `modifier_backend` half-wired; `?` on rdev
+  unregister; A2 test asserts helper against itself; F7 untracked-bind-on-
+  verify-failure in `ensure_key_locked` (`:2401-2460`). None touch this wave.
+- **Sway transaction coverage:** zero sway tests of the transaction (review
+  gap 5). F3's fix is driver-agnostic (`ensure_spec` handles sway → Code).
+- **D3** (successful old-binary retries not collapsed), **D6** (hf_cache
+  cross-process download), **D7** (GUI `busy_timeout=0` — 1 line in
+  `get_connection`/`init_database`), **H3** (same-second GUI naming), **M1**
+  (cancel/history TOCTOU), D8/D9 — per both crawlers' priority lists.
+- **Fake mutation fidelity (review gap 7):** a fake whose `fail_unregister`
+  clears the maps before returning `Err` would let R6 assert the mid-test
+  "no listener" state. Left as-is; the post-fix assertions cover the spec.
+- **`_REVIEW_bug2.md`** appeared untracked during this run — not read (not in
+  my brief); wave-3 scope was the three reports named in the prompt.

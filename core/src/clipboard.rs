@@ -858,21 +858,57 @@ fn wait_for_x11_clipboard_text(expected: &str, timeout_ms: u64) -> bool {
     }
 }
 
-/// Send a key combination (e.g., Ctrl+V) via wtype on Wayland.
+/// The evdev codes of the keys the paste chords press: `KEY_V` for Ctrl+V /
+/// Ctrl+Shift+V and `KEY_INSERT` for Shift+Insert.
+#[cfg(target_os = "linux")]
+const EVDEV_KEY_V: usize = 47;
+#[cfg(target_os = "linux")]
+const EVDEV_KEY_INSERT: usize = 110;
+
+/// wtype args for a paste chord, with hex's keymap padding (hex #444, #28;
+/// classification and shape from hex's `chord_keys`, src/linux/paste.rs:909-946):
+/// wtype numbers its keymap in order of first use from evdev code 1, so a
+/// bare `-k v` sends evdev 1 (Escape) and Hyprland reads Ctrl+Shift+Escape
+/// through its layout. Releasing one placeholder keysym per evdev code
+/// below the target key (U2460..) puts the key on its real evdev code; a
+/// trailing VoidSymbol press keeps GTK3's reverse keymap lookup working
+/// (hex #28 — GTK 3 skips the final keycode in its reverse lookup).
+/// Covers all three wtype chord methods: CtrlV (evdev 47), CtrlShiftV (47),
+/// ShiftInsert (Insert, evdev 110) — padding depth derives from the key's
+/// evdev code, matching hex's `chord_keys`. hex has no Insert chord, so the
+/// ShiftInsert padding (110 placeholders) is a voxix extension of the same fix.
 /// Modifiers are released explicitly (-m) so a stuck modifier cannot survive
 /// an abnormal wtype exit.
 #[cfg(target_os = "linux")]
-fn send_key_combo_via_wtype(paste_method: &PasteMethod) -> Result<(), String> {
-    let args: Vec<&str> = match paste_method {
-        PasteMethod::CtrlV => vec!["-M", "ctrl", "-k", "v", "-m", "ctrl"],
-        PasteMethod::ShiftInsert => vec!["-M", "shift", "-k", "Insert", "-m", "shift"],
-        PasteMethod::CtrlShiftV => {
-            vec![
-                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
-            ]
-        }
+fn wtype_chord_args(paste_method: &PasteMethod) -> Result<Vec<String>, String> {
+    let (key, evdev, modifiers): (&str, usize, &[&str]) = match paste_method {
+        PasteMethod::CtrlV => ("v", EVDEV_KEY_V, &["ctrl"]),
+        PasteMethod::ShiftInsert => ("Insert", EVDEV_KEY_INSERT, &["shift"]),
+        PasteMethod::CtrlShiftV => ("v", EVDEV_KEY_V, &["ctrl", "shift"]),
         _ => return Err("Unsupported paste method".into()),
     };
+
+    let mut args: Vec<String> = (0..evdev - 1)
+        .flat_map(|index| ["-p".to_owned(), format!("U{:04X}", 0x2460 + index)])
+        .collect();
+    for modifier in modifiers {
+        args.extend(["-M".to_owned(), (*modifier).to_owned()]);
+    }
+    args.extend(["-k".to_owned(), key.to_owned()]);
+    // Releases in reverse of the presses.
+    for modifier in modifiers.iter().rev() {
+        args.extend(["-m".to_owned(), (*modifier).to_owned()]);
+    }
+    // GTK 3's reverse keymap lookup skips the final keycode. Keep the key
+    // before a neutral VoidSymbol release so its shortcut remains discoverable.
+    args.extend(["-p".to_owned(), "VoidSymbol".to_owned()]);
+    Ok(args)
+}
+
+/// Send a key combination (e.g., Ctrl+V) via wtype on Wayland.
+#[cfg(target_os = "linux")]
+fn send_key_combo_via_wtype(paste_method: &PasteMethod) -> Result<(), String> {
+    let args = wtype_chord_args(paste_method)?;
 
     let output = Command::new("wtype")
         .args(&args)
@@ -1520,5 +1556,99 @@ mod tests {
             !text.contains("No paste-chord tool"),
             "must not claim the tool is missing: {text}"
         );
+    }
+
+    // ==================================================================
+    // wtype chord args: hex's keymap padding (hex #444, #28)
+    // ==================================================================
+
+    /// The placeholder keysyms U2460.. must put the target key on its real
+    /// evdev code: one placeholder per evdev code below the key (hex pads
+    /// `0..evdev-1` placeholders for `chord_keys`).
+    #[test]
+    fn wtype_args_pad_one_placeholder_per_evdev_code_below_the_key() {
+        // Ctrl+V: evdev 47 → 46 placeholders (U2460..U248D), then the chord.
+        let args = wtype_chord_args(&PasteMethod::CtrlV).expect("CtrlV must be supported");
+        let placeholders: Vec<&String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(a, b)| a.as_str() == "-p" && b.as_str() != "VoidSymbol")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(placeholders.len(), EVDEV_KEY_V - 1);
+        assert_eq!(placeholders[0].as_str(), "U2460");
+        // Last placeholder is U2460 + 45 = U248D.
+        assert_eq!(placeholders[placeholders.len() - 1].as_str(), "U248D");
+    }
+
+    /// ShiftInsert's Insert key sits on evdev 110, so the padding must go
+    /// deeper than Ctrl+V's (110-1 placeholders — a voxix extension of hex's
+    /// fix, which has no Insert chord).
+    #[test]
+    fn wtype_args_shift_insert_pads_to_insert_evdev_code() {
+        let args =
+            wtype_chord_args(&PasteMethod::ShiftInsert).expect("ShiftInsert must be supported");
+        let placeholder_count = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(a, b)| a.as_str() == "-p" && b.as_str() != "VoidSymbol")
+            .count();
+        assert_eq!(placeholder_count, EVDEV_KEY_INSERT - 1);
+        // The chord itself is Shift+Insert.
+        assert!(args.contains(&"Insert".to_string()));
+    }
+
+    /// The chord args carry press (-M) and release (-m) modifiers in reverse
+    /// order around `-k`, and end with the GTK3-reverse-lookup VoidSymbol
+    /// press (hex #28).
+    #[test]
+    fn wtype_args_shape_press_release_and_voidsymbol_tail() {
+        let args = wtype_chord_args(&PasteMethod::CtrlV).expect("CtrlV must be supported");
+        // The chord occupies the six entries before the VoidSymbol tail.
+        let tail: Vec<&str> = args[args.len() - 8..args.len() - 2]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(tail, vec!["-M", "ctrl", "-k", "v", "-m", "ctrl"]);
+        // The very last two args are the VoidSymbol press.
+        assert_eq!(args[args.len() - 2..], ["-p", "VoidSymbol"]);
+    }
+
+    /// Ctrl+Shift+V presses ctrl and shift and releases them in reverse
+    /// (shift first, then ctrl), matching the old bare-args release order.
+    #[test]
+    fn wtype_args_ctrl_shift_v_releases_modifiers_in_reverse() {
+        let args =
+            wtype_chord_args(&PasteMethod::CtrlShiftV).expect("CtrlShiftV must be supported");
+        // From the key press to the end (excluding the VoidSymbol tail), the
+        // releases run shift, then ctrl (reverse of the press order).
+        let key_pos = args.iter().position(|a| a == "v").unwrap();
+        let press_pos = args[..key_pos].iter().rposition(|a| a == "-k").unwrap();
+        let presses: Vec<&str> = args[press_pos - 4..press_pos]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(presses, vec!["-M", "ctrl", "-M", "shift"]);
+        let releases: Vec<&str> = args[key_pos + 1..args.len() - 2]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(releases, vec!["-m", "shift", "-m", "ctrl"]);
+    }
+
+    /// Direct/None/ExternalScript never touch the chord path; the pure arg
+    /// builder must refuse them exactly as before.
+    #[test]
+    fn wtype_args_reject_unsupported_methods() {
+        for method in [
+            PasteMethod::Direct,
+            PasteMethod::None,
+            PasteMethod::ExternalScript,
+        ] {
+            assert_eq!(
+                wtype_chord_args(&method).expect_err("must be unsupported"),
+                "Unsupported paste method"
+            );
+        }
     }
 }

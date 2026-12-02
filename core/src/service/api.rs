@@ -394,6 +394,10 @@ pub struct BatchJobStatus {
     pub result: Option<BatchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<BatchJobError>,
+    /// `transcription_history.id` the service wrote for this job, if any
+    /// (`X-History-Mode: service`). Absent when the caller owns the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_entry_id: Option<i64>,
 }
 
 /// Successful batch result.

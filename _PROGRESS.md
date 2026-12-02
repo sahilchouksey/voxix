@@ -1617,3 +1617,151 @@ clean on touched files; macOS harnesses 0 errors; Windows harness 0 errors;
 eslint/tsc/bun test (57 pass) + check:translations (23 languages) clean.
 Running voxix processes untouched (GUI 577509, daemon 577610 at session
 start; never signalled, never pasted into).
+
+## BUG3 fix agent log (2026-12-02)
+
+Fix spec: `_BUG3_history_duplicates_trace.md` §5 (F1–F5), executed as
+written except where noted under "Deltas from the trace" below. Root cause:
+two independent writers into the same `history.db` `transcription_history`
+table for every GUI dictation — the GUI (`actions.rs`) and the daemon
+(`batch.rs` settle hook → `audio_record.rs`) — with no shared identity, so
+a failed dictation produced 2 rows and *every* Retry click appended another
+row + WAV copy. Target model enforced: one row per recording; the GUI is
+the only writer for GUI requests; the daemon never writes a row for them;
+retry mutates the existing row and never inserts.
+
+Commits (branch `dev`, on top of 2afe041):
+- `fix(history): one row per recording — GUI-only writer, daemon idempotency (BUG3)`
+- (RC4 daemon logger — see "RC4 collision": landed in the BUG2 agent's
+  working tree, not in a BUG3 commit.)
+
+Changes (file:line, committed tree):
+- `core/src/service/api.rs:400` — `BatchJobStatus.history_entry_id:
+  Option<i64>` (`skip_serializing_if`, additive — SDK clients see no change).
+- `core/src/service/state.rs:88` — same field on `BatchJob`.
+- `core/src/service/batch.rs:31-60` — `HistoryMode {Gui, Service}`,
+  `history_mode_from()` (`X-History-Mode`, default `Service`), and
+  `safe_wav_name()` (bare `voxix-*.wav` basename only: no separators, no
+  `..`, ≤128 bytes). Pure, unit-tested.
+- `core/src/service/batch.rs:373-384` — read `X-History-Mode` +
+  `X-Recording-Name` (name accepted only if `safe_wav_name`).
+- `core/src/service/batch.rs:408` (F1 / RC5) — WAV persist skipped when the
+  caller names its recording; the GUI already wrote the identical bytes.
+- `core/src/service/batch.rs:515-558` (F1) — history row written only when
+  `history_mode == Service` and the job is still processing (cancel keeps
+  its skip). Terminal state + `history_entry_id` are published in ONE lock
+  acquisition so a poller that sees a terminal state always sees the id.
+- `core/src/service/batch.rs:616` — `get_transcription` reports the id.
+- `core/src/service/audio_record.rs:95,165` — `save_gui_history_entry`
+  returns the new row id (`Result<i64, String>`).
+- `core/src/service/inproc.rs:76-101,176,185` (F2) — `HistoryOwner`;
+  `transcribe_batch(app, samples, recording_name)` (dictation) and
+  `retranscribe_entry(app, samples)` (retry) both send `X-History-Mode:
+  gui`; only dictation sends `X-Recording-Name`.
+- `core/src/actions.rs:864,939,1034` (RC3) — batch fallback passes the
+  GUI's `file_name`; `from_daemon` removed entirely (decl :847, set :857,
+  read :931 at HEAD) so the success and failure branches are symmetric: the
+  GUI writes the single row for both outcomes.
+- `core/src/commands/history.rs:100` (F2) — retry calls
+  `retranscribe_entry`; the daemon writes no row and no WAV for it.
+- `core/src/managers/history.rs:52-62` (F3) — migration 9:
+  `CREATE UNIQUE INDEX transcription_history_file_name_uq ON
+  transcription_history(file_name)`.
+- `core/src/managers/history.rs:66-160` (§5.4) — pure dedupe:
+  `FailedRow`, `WavFingerprint {len, sha256(first 4 KiB)}`,
+  `has_nano_suffix`, `fingerprint_wav`, `duplicate_failed_rows`.
+- `core/src/managers/history.rs:261,303` (§5.4) — one-time
+  `dedupe_failed_duplicates` runs in `init_database` BEFORE `to_latest`
+  whenever `user_version < 9`; deletes duplicate failed rows + their orphan
+  WAVs, emits `HistoryUpdatePayload::Deleted` per row. No-op (one indexed
+  read) once no nano-suffixed rows remain; no-op when the table is absent.
+- `core/src/managers/history.rs:469,517-542` (F3) — `save_entry` goes
+  through `insert_or_get_id`: `INSERT … ON CONFLICT(file_name) DO NOTHING`
+  then resolve the existing id when `changes()==0`.
+
+Tests (in-memory sqlite / tempdir; the invariant is named in each):
+- lib `service::batch` (3): `safe_wav_name_accepts_bare_voxix_wav`,
+  `safe_wav_name_rejects_traversal_and_garbage`,
+  `history_mode_defaults_to_service_and_parses_gui`.
+- lib `service::audio_record` (2): `…_returns_row_id` (ids 1,2),
+  `…_refuses_legacy_schema` (`missing column`, DB untouched).
+- lib `managers::history` (+11): `has_nano_suffix_…`,
+  `duplicate_failed_rows_keeps_plain_name_over_nano_suffix` (the user's
+  exact 8-row shape → delete [1,3,4,5,6,8], keep {2,7}),
+  `…_leaves_unique_rows_untouched`, `…_keeps_unreadable_rows`,
+  `…_keeps_lowest_id_when_every_name_is_suffixed`,
+  `unique_file_name_index_rejects_second_insert`,
+  `insert_or_get_id_is_idempotent`,
+  `two_failure_paths_for_one_recording_yield_one_row` (red on HEAD, green
+  after F3 — the schema-level regression guard),
+  `dedupe_failed_duplicates_collapses_the_user_db_and_removes_orphan_wavs`
+  (8 rows/8 WAVs → 2 rows/2 WAVs, survivors = GUI rows; second pass no-op),
+  `dedupe_failed_duplicates_is_noop_without_the_table_or_without_service_rows`,
+  `migrations_reach_unique_index_version`.
+- integration `tests/service_m3.rs` (2, real Axum router + TestEngine):
+  `batch_gui_mode_writes_no_history_row_and_no_wav` (X-History-Mode: gui →
+  no history.db is even created, no recordings/*.wav, no history_entry_id),
+  `batch_service_mode_writes_exactly_one_row_and_returns_its_id` (default →
+  exactly 1 row, id reported in the status, 1 WAV).
+
+Deltas from the trace (and why):
+1. `REQUIRED_COLUMNS` in `audio_record.rs` was 9 entries at HEAD — it did
+   NOT contain `client_label`/`client_icon` (trace §5.1 says it did), so the
+   `ALTER TABLE ADD COLUMN` loop at :129-137 was the only thing that added
+   them for a legacy DB and was not dead code. I added both to
+   `REQUIRED_COLUMNS` (→ 11) and then deleted the loop: a legacy DB is now
+   refused cleanly (`missing column`, trace test #10 requires exactly that)
+   instead of being migrated by the daemon (trace S3's deterministic fix).
+2. The trace's SQL migration (§5.3 "too clever — do not ship it") was not
+   shipped; all legacy dedupe is the Rust §5.4 rule, as instructed.
+3. Daemon-level "failed job writes no row under gui mode" is not driven
+   end-to-end: `TestEngine::batch_transcribe` cannot be made to fail. The
+   failure branch is covered at the schema level
+   (`two_failure_paths_for_one_recording_yield_one_row`).
+4. F5 (frontend secondary sort) not done — trace marks it optional and moot
+   after F3. No UI file touched, so tsc/lint do not apply.
+5. The brief said "X-Entry-Id header or DTO field"; the trace specifies
+   X-History-Mode + X-Recording-Name and deliberately sends no id on retry
+   (§5.2). Followed the trace.
+
+Migration / cleanup behaviour (verified against a COPY of the live DB):
+The user's DB had grown to 10 rows / 10 WAVs / 3 recordings (rows 9+10
+appeared at 16:08 from the still-running old binary, same signature).
+Running the real `dedupe_failed_duplicates` + `MIGRATIONS` against that copy:
+user_version 8 → 9 (unique index created cleanly), removed rows
+[1,3,4,5,6,8,9] + their WAVs, kept [2,7,10] (the GUI-named rows), 10 WAVs →
+3, second pass no-op. The real DB was never written to.
+
+RC4 collision: the BUG2 agent independently implemented the daemon logger in
+`core/src/service/mod.rs` (their `StderrLogger` + `build_daemon_filter` +
+`init_daemon_logger`, reading the GUI's Log Level setting) while I had a
+`ServeLogger` + `voxix-serve.log` in the same file. To leave one owner, I
+withdrew my implementation in full; RC4 is theirs. BUG2's `main.rs` edit
+carries a duplicated comment line (2 identical `// The daemon's log backend
+writes to stderr…` lines) — not touched, flagged for them.
+
+Gates (verbatim): `cargo test -p voxix` — lib 388 passed (355 baseline + 33:
+26 BUG3 + 7 from the other agents' overlaid files), integration
+service_inproc 1 / service_m1 13 / service_m2 11 / service_m3 18 (16 + 2) /
+service_m5 5, doctests 0, 0 failed. `cargo test -p voxix-keys` 83 + 6, 0
+failed. `cargo check -p voxix`: 18 lib warnings at pristine HEAD, 18 with my
+tree (verified by full rebuild of both in the same isolated target; the one
+extra in the shared working tree is BUG1's new `voxix_keys.rs` code).
+`cargo build -p voxix` success. `rustfmt --check` clean on every touched
+file. Pre-existing: `service::engine::tests::ensure_model_loaded_sees_
+artifact_installed_after_startup` (BUG2's file) flaked once in the baseline
+run (order-dependent), passed on every rerun.
+
+Unit-tested vs live-check: everything above is unit/integration-tested on
+in-memory SQLite, tempdirs, and a copy of the live DB. NOT live-checked: the
+running voxix (pids 2437579 / 2437668, `/usr/bin/voxix` from the deb) is the
+OLD binary and was never restarted or signalled, per the rules — the user's
+next launch of the rebuilt binary is what runs migration 9 and the cleanup
+on the real DB. Owed live check: start the rebuilt GUI → History shows 3
+rows (was 10), `recordings/` holds 3 WAVs, one failed dictation → 1 row,
+Retry → still 1 row, no new WAV.
+
+Environment notes: `/tmp` is a 16 GB tmpfs at 100 % (14 GB is BUG2's
+worktree); tests were run with `TMPDIR` on the home filesystem. Scratch
+under `~/.cache/opencode-bug3/` (gate tree, rehearsal DB copy) — safe to
+delete.

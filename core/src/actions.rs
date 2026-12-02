@@ -849,11 +849,6 @@ impl ShortcutAction for TranscribeAction {
                     // running, finalize it and use its text (all audio was already
                     // fed to the stream); otherwise batch-transcribe the samples.
                     let transcription_time = Instant::now();
-                    // Track whether the daemon committed its own history row.
-                    // The streaming path runs in-process (daemon unaware), so the
-                    // GUI must write the row; the batch fallback routes through
-                    // the daemon, which already writes its own row.
-                    let mut from_daemon = false;
                     let transcription_result = match tm.finalize_stream() {
                         // A finalized stream with usable text wins. An empty result
                         // (no active stream, produced nothing, or a finalize error
@@ -862,9 +857,12 @@ impl ShortcutAction for TranscribeAction {
                         // surfaced instead — the worker may still hold the engine,
                         // so a batch fallback would contend with it.
                         Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
+                        // The service is told which recording this is (and that
+                        // the GUI owns the history row), so it writes neither a
+                        // row nor a second WAV copy for it.
                         Ok(_) => {
-                            from_daemon = true;
-                            crate::service::inproc::transcribe_batch(&ah, &samples).await
+                            crate::service::inproc::transcribe_batch(&ah, &samples, &file_name)
+                                .await
                         }
                         Err(err) => Err(err.to_string()),
                     };
@@ -934,10 +932,11 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
-                            // Save to history if WAV was saved and save_history is
-                            // enabled. The daemon batch path already writes its own
-                            // row, so skip the GUI write there to avoid duplicates.
-                            if wav_saved && get_settings(&ah).save_history && !from_daemon {
+                            // One row per recording, written here by the GUI for
+                            // both outcomes (I1, I2). The service is told
+                            // X-History-Mode: gui and never writes a row for this
+                            // request.
+                            if wav_saved && get_settings(&ah).save_history {
                                 if let Err(err) = hm.save_entry(
                                     file_name,
                                     processed.final_text.clone(),
@@ -1029,11 +1028,9 @@ impl ShortcutAction for TranscribeAction {
                             error!("Transcription failed: {}", err);
                             // Save the entry with empty text so the audio is
                             // kept and the user can retry from History; the
-                            // toast carries the id for a one-tap retry.
-                            // NOTE: on the daemon batch path this can duplicate the
-                            // daemon's row — kept deliberately: the Retry toast needs
-                            // a GUI-side entry_id, and the edge (batch fallback that
-                            // then errors) is rare and acceptable.
+                            // toast carries the id for a one-tap retry. The GUI
+                            // is the only writer of this row on every path, so
+                            // this is the single row the recording gets.
                             let mut failed_entry_id: Option<i64> = None;
                             if wav_saved && get_settings(&ah).save_history {
                                 if let Ok(entry) = hm.save_entry(

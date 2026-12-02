@@ -69,7 +69,41 @@ fn service_base_candidates(primary: &str) -> Vec<String> {
     }
 }
 
-pub async fn transcribe_batch(app: &AppHandle, samples: &[f32]) -> Result<String, String> {
+/// History ownership sent to the service. `Gui` = the caller writes the
+/// `transcription_history` row and the service must not (dictation + retry).
+/// `Service` = the service owns the row (SDK/phone clients).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryOwner {
+    Gui,
+    Service,
+}
+
+/// Dictation hot path: the GUI owns the history row and tells the service
+/// which recording it is for, so the service never writes a row or a WAV
+/// copy for it (I2, I5). `recording_name` is the file the GUI already saved.
+pub async fn transcribe_batch(
+    app: &AppHandle,
+    samples: &[f32],
+    recording_name: &str,
+) -> Result<String, String> {
+    transcribe_batch_ex(app, samples, HistoryOwner::Gui, Some(recording_name)).await
+}
+
+/// Retry path: identical to the dictation path, except no recording name is
+/// sent. The service is told `X-History-Mode: gui` and so writes neither a
+/// row nor a file; the existing entry is updated in place on success (I3).
+/// Omitting the name keeps a retry from being attributed to the original
+/// file by the service.
+pub async fn retranscribe_entry(app: &AppHandle, samples: &[f32]) -> Result<String, String> {
+    transcribe_batch_ex(app, samples, HistoryOwner::Gui, None).await
+}
+
+async fn transcribe_batch_ex(
+    app: &AppHandle,
+    samples: &[f32],
+    owner: HistoryOwner,
+    recording_name: Option<&str>,
+) -> Result<String, String> {
     let (base, plaintext) = {
         let state = app.state::<GuiClientState>();
         let slot = state
@@ -95,7 +129,7 @@ pub async fn transcribe_batch(app: &AppHandle, samples: &[f32]) -> Result<String
 
     let mut last_err = "voxix service is not reachable".to_string();
     for base in service_base_candidates(&base) {
-        match transcribe_via(&client, &base, &plaintext, &wav).await {
+        match transcribe_via(&client, &base, &plaintext, &wav, owner, recording_name).await {
             Ok(t) => return Ok(t),
             Err((is_connect, msg)) => {
                 // Only fall back on connection-level failures (e.g. the port
@@ -118,6 +152,8 @@ async fn transcribe_via(
     base: &str,
     plaintext: &str,
     wav: &[u8],
+    owner: HistoryOwner,
+    recording_name: Option<&str>,
 ) -> Result<String, (bool, String)> {
     let connect = |e: reqwest::Error| -> (bool, String) {
         if e.is_connect() {
@@ -134,6 +170,19 @@ async fn transcribe_via(
         .post(format!("{base}/v1/transcriptions"))
         .bearer_auth(&plaintext)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        // The GUI writes its own history row (success or failure), so the
+        // service must not write a second one for the same recording.
+        .header(
+            "X-History-Mode",
+            match owner {
+                HistoryOwner::Gui => "gui",
+                HistoryOwner::Service => "service",
+            },
+        )
+        // Naming the recording tells the service the audio is already on
+        // disk under that name, so it skips its own copy. An empty value is
+        // rejected by the service's name check and means "no name".
+        .header("X-Recording-Name", recording_name.unwrap_or(""))
         // Deliberately no X-Client-Label/X-Client-Icon: transcripts recorded
         // in this GUI belong to this GUI, so its own History page shows no
         // client chip for them. Only external clients are labelled.

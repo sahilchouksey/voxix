@@ -399,9 +399,7 @@ export const ServiceTab = () => {
       </Group>
 
       {/* ── Engine ── */}
-      {(status?.active_model_id ||
-        status?.backend ||
-        status?.capabilities) && (
+      {(status?.active_model_id || status?.backend || status?.capabilities) && (
         <Group
           title={t("serviceTab.engine.groupTitle")}
           icon={<CpuIcon size={14} />}
@@ -483,9 +481,7 @@ export const ServiceTab = () => {
               title={t("serviceTab.connection.baseUrl")}
               stack
               control={
-                <div
-                  style={{ display: "flex", alignItems: "center", gap: 8 }}
-                >
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <code
                     style={{
                       ...MONO,
@@ -534,8 +530,12 @@ export const ServiceTab = () => {
                     <Segmented
                       options={[
                         { value: "local", label: "Local" },
-                        ...(tailscale.ip ? [{ value: "ip", label: "Tailscale IP" }] : []),
-                        ...(tailscale.dns ? [{ value: "dns", label: "MagicDNS" }] : []),
+                        ...(tailscale.ip
+                          ? [{ value: "ip", label: "Tailscale IP" }]
+                          : []),
+                        ...(tailscale.dns
+                          ? [{ value: "dns", label: "MagicDNS" }]
+                          : []),
                       ]}
                       value={hostMode}
                       onChange={(v) => setHostMode(v as HostMode)}
@@ -547,9 +547,7 @@ export const ServiceTab = () => {
               }
               stack
               control={
-                <div
-                  style={{ display: "flex", alignItems: "center", gap: 8 }}
-                >
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <code
                     style={{
                       ...MONO,
@@ -603,9 +601,7 @@ export const ServiceTab = () => {
             <Row
               title={t("serviceTab.fingerprint.label")}
               control={
-                <div
-                  style={{ display: "flex", alignItems: "center", gap: 8 }}
-                >
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span className="voxix-cap" style={MONO}>
                     {showFingerprint
                       ? discovery.token_fingerprint
@@ -646,9 +642,7 @@ export const ServiceTab = () => {
             serviceToken ? (
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span className="voxix-cap" style={MONO}>
-                  {showServiceToken
-                    ? serviceToken
-                    : "••••••••••••••••••••"}
+                  {showServiceToken ? serviceToken : "••••••••••••••••••••"}
                 </span>
                 <button
                   type="button"

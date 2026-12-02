@@ -51,16 +51,18 @@ export const useServiceStore = create<ServiceStore>()((set, get) => ({
   refresh: async () => {
     set({ loading: true });
     try {
-      const [discoverRes, probeRes, tokenRes, tailscaleRes] = await Promise.all([
-        commands.serviceDiscover(),
-        commands.serviceProbe(),
-        commands.serviceGetGuiToken(),
-        commands.serviceGetTailscaleInfo().catch(() => ({ ip: null, dns: null, available: false })),
-      ]);
-      const discovery =
-        discoverRes.status === "ok" ? discoverRes.data : null;
-      const serviceToken =
-        tokenRes.status === "ok" ? tokenRes.data : null;
+      const [discoverRes, probeRes, tokenRes, tailscaleRes] = await Promise.all(
+        [
+          commands.serviceDiscover(),
+          commands.serviceProbe(),
+          commands.serviceGetGuiToken(),
+          commands
+            .serviceGetTailscaleInfo()
+            .catch(() => ({ ip: null, dns: null, available: false })),
+        ],
+      );
+      const discovery = discoverRes.status === "ok" ? discoverRes.data : null;
+      const serviceToken = tokenRes.status === "ok" ? tokenRes.data : null;
       const connectionUrl =
         discovery?.port != null && serviceToken
           ? `http://127.0.0.1:${discovery.port}?api_key=${serviceToken}`

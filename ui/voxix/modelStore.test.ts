@@ -279,8 +279,9 @@ describe("installAndSelectModel", () => {
       // `download: "error"` returns a message; force an empty one instead.
       download: "ok",
     });
-    (commands as unknown as { downloadModel: () => Promise<unknown> }).downloadModel =
-      async () => ({ status: "error", error: "" });
+    (
+      commands as unknown as { downloadModel: () => Promise<unknown> }
+    ).downloadModel = async () => ({ status: "error", error: "" });
 
     const result = await useModelStore
       .getState()

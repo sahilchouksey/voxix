@@ -31,11 +31,11 @@
 
 Binary releases are built on every release in GitHub Actions — see the [releases page](https://github.com/sahilchouksey/voxix/releases).
 
-| Platform | Downloads |
-| --- | --- |
-| macOS (Apple Silicon / Intel) | `.dmg` |
-| Linux x86_64 / arm64 | `.deb`, `.rpm`, `.AppImage` |
-| Windows x64 / arm64 | `.msi`, NSIS `.exe` |
+| Platform                      | Downloads                   |
+| ----------------------------- | --------------------------- |
+| macOS (Apple Silicon / Intel) | `.dmg`                      |
+| Linux x86_64 / arm64          | `.deb`, `.rpm`, `.AppImage` |
+| Windows x64 / arm64           | `.msi`, NSIS `.exe`         |
 
 <details>
 <summary>Verify downloads (SHA-256, minisign, build provenance)</summary>
@@ -47,6 +47,7 @@ sha256sum -c SHA256SUMS                      # Linux (shasum -a 256 on macOS)
 minisign -Vm <file> -p packaging/minisign.pub
 gh attestation verify <file> --repo sahilchouksey/voxix
 ```
+
 </details>
 
 <details>
@@ -77,17 +78,17 @@ Platform-specific build prerequisites are described in [BUILD.md](BUILD.md).
 
 Honest status, from the [hotkey + paste compatibility research](_RESEARCH_hotkey_compat_matrix.md) — "consume" means the hotkey is suppressed so it never reaches the focused app:
 
-| Environment | Register hotkey | Consume hotkey | Status |
-| --- | --- | --- | --- |
-| Linux X11 (GNOME, KDE, XFCE, tiling WMs) | ✅ | ✅ | Works |
-| Hyprland (Wayland) | ✅ | ✅ runtime `bind` + health reconcile | Works |
-| KDE Plasma Wayland | ✅ portal / KGlobalAccel | ✅ | Works |
-| GNOME Wayland 48+ | ✅ portal (one-time consent) | ✅ | Works (banner guidance pending) |
-| GNOME Wayland &lt;48 | — | — | Fail-closed banner |
-| sway / niri / river / labwc / COSMIC | ✅ passive evdev trigger | Compositor bind suggested; not applied | Banner + config guidance |
-| macOS 13+ (Intel & Apple Silicon) | ✅ CGEventTap | ✅ (+ Secure Input shadow fallback) | Works |
-| Windows 10/11 (x64, ARM) | ✅ LL hooks / RegisterHotKey | ✅ | Works (untested on real hardware) |
-| Gamescope / Steam Deck | — | — | Roadmap |
+| Environment                              | Register hotkey              | Consume hotkey                         | Status                            |
+| ---------------------------------------- | ---------------------------- | -------------------------------------- | --------------------------------- |
+| Linux X11 (GNOME, KDE, XFCE, tiling WMs) | ✅                           | ✅                                     | Works                             |
+| Hyprland (Wayland)                       | ✅                           | ✅ runtime `bind` + health reconcile   | Works                             |
+| KDE Plasma Wayland                       | ✅ portal / KGlobalAccel     | ✅                                     | Works                             |
+| GNOME Wayland 48+                        | ✅ portal (one-time consent) | ✅                                     | Works (banner guidance pending)   |
+| GNOME Wayland &lt;48                     | —                            | —                                      | Fail-closed banner                |
+| sway / niri / river / labwc / COSMIC     | ✅ passive evdev trigger     | Compositor bind suggested; not applied | Banner + config guidance          |
+| macOS 13+ (Intel & Apple Silicon)        | ✅ CGEventTap                | ✅ (+ Secure Input shadow fallback)    | Works                             |
+| Windows 10/11 (x64, ARM)                 | ✅ LL hooks / RegisterHotKey | ✅                                     | Works (untested on real hardware) |
+| Gamescope / Steam Deck                   | —                            | —                                      | Roadmap                           |
 
 Linux text delivery defaults to **Direct** typing (`wtype` / `dotool` / `ydotool` / `kwtype`); GNOME and KDE Wayland need an external typing tool installed — VoxiX warns rather than failing silently.
 
@@ -104,21 +105,22 @@ voxix --list-models            # catalog + local models
 <details>
 <summary>All CLI flags</summary>
 
-| Flag | Description |
-| --- | --- |
-| `--start-hidden` | Launch without showing the main window |
-| `--no-tray` | Disable the system tray icon |
+| Flag                     | Description                                   |
+| ------------------------ | --------------------------------------------- |
+| `--start-hidden`         | Launch without showing the main window        |
+| `--no-tray`              | Disable the system tray icon                  |
 | `--toggle-transcription` | Toggle recording on/off on a running instance |
-| `--toggle-post-process` | Toggle transcription with post-processing |
-| `--cancel` | Cancel the current operation |
-| `--debug` | Verbose (trace) logging |
-| `--transcribe-file FILE` | Transcribe a WAV file headlessly and exit |
-| `--list-models` | List available models and exit |
-| `--list-devices` | List transcription compute devices and exit |
-| `--json` | Machine-readable JSON for headless commands |
-| `--help` | Show all flags |
+| `--toggle-post-process`  | Toggle transcription with post-processing     |
+| `--cancel`               | Cancel the current operation                  |
+| `--debug`                | Verbose (trace) logging                       |
+| `--transcribe-file FILE` | Transcribe a WAV file headlessly and exit     |
+| `--list-models`          | List available models and exit                |
+| `--list-devices`         | List transcription compute devices and exit   |
+| `--json`                 | Machine-readable JSON for headless commands   |
+| `--help`                 | Show all flags                                |
 
 On Unix, `SIGUSR2` toggles plain recording and `SIGUSR1` toggles post-processing (macOS only — WebKitGTK owns `SIGUSR1` on Linux).
+
 </details>
 
 ## FAQ

@@ -1,10 +1,4 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast, Toaster } from "sonner";
 import { commands } from "@/bindings";
@@ -490,13 +484,14 @@ const VoxixMain = ({
     const unPaste = listen<string>("paste-error", (e) => {
       // Backend tags (clipboard.rs/actions.rs item 11): "refused:" = a
       // permission refusal — sticky (duration: Infinity) so the reason the
-      // words never landed is always visible (hex live_text refusal
+      // words never landed is always visible (the always-surfaced refusal
       // semantics); "kept:" = the transcript survived on the clipboard —
       // warning-grade; plain = the historical shape.
       const payload = typeof e.payload === "string" ? e.payload : "";
       const refused = payload.startsWith("refused:");
       const kept = payload.startsWith("kept:");
-      const text = refused || kept ? payload.slice(payload.indexOf(":") + 1) : payload;
+      const text =
+        refused || kept ? payload.slice(payload.indexOf(":") + 1) : payload;
       const description =
         text.trim().length > 0
           ? text

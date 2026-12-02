@@ -657,11 +657,7 @@ const Footer = ({
 }) => {
   const { t } = useTranslation();
   const note = <FooterNote t={t} />;
-  return index === undefined ? (
-    note
-  ) : (
-    <Reveal index={index}>{note}</Reveal>
-  );
+  return index === undefined ? note : <Reveal index={index}>{note}</Reveal>;
 };
 
 /** Choose view: footer note rides the last stagger slot. */
@@ -732,7 +728,9 @@ const HeroIntro = ({
    */
   const parkedRef = useRef<HTMLDivElement>(null);
   /** Slot rect captured at dock time; the twin is pinned to it in px. */
-  const slotRef = useRef<{ left: number; top: number; size: number } | null>(null);
+  const slotRef = useRef<{ left: number; top: number; size: number } | null>(
+    null,
+  );
   // Imperative phase mirror: same tick as the machine, but writable during
   // the measure-and-start effect without scheduling a re-render.
   const phaseRef = useRef<IntroPhase>("draw");
@@ -850,7 +848,10 @@ const HeroIntro = ({
           const twin = parkedRef.current;
           if (twin) twin.style.visibility = "visible";
         };
-        const parkTimer = window.setTimeout(park, Math.max(0, scaled(INTRO_TIMING.morphMs) - 17));
+        const parkTimer = window.setTimeout(
+          park,
+          Math.max(0, scaled(INTRO_TIMING.morphMs) - 17),
+        );
         timers.current.park = parkTimer;
         hero.addEventListener(
           "transitionend",
@@ -859,10 +860,7 @@ const HeroIntro = ({
           },
           { signal: events.signal },
         );
-        watchdog = window.setTimeout(
-          finish,
-          scaled(INTRO_TIMING.morphMs) + 80,
-        );
+        watchdog = window.setTimeout(finish, scaled(INTRO_TIMING.morphMs) + 80);
         timers.current.morph = watchdog;
         timers.current.morphEnd = finish;
       });
@@ -885,7 +883,10 @@ const HeroIntro = ({
     // dissolves into the identical slot render. The hero fade waits for
     // this beat — timers chain, nothing overlaps.
     onDocked();
-    const t = window.setTimeout(() => step("panelShown"), scaled(INTRO_TIMING.panelMs));
+    const t = window.setTimeout(
+      () => step("panelShown"),
+      scaled(INTRO_TIMING.panelMs),
+    );
     return () => window.clearTimeout(t);
   }, [phase, step, onDocked]);
 
@@ -1015,7 +1016,9 @@ const Reveal = ({
       data-reveal={reveal === "armed" ? "armed" : undefined}
       ref={ref}
       style={
-        reveal === "armed" ? { opacity: 0, transform: "translateY(10px)" } : undefined
+        reveal === "armed"
+          ? { opacity: 0, transform: "translateY(10px)" }
+          : undefined
       }
     >
       {children}
@@ -1110,8 +1113,10 @@ const Shell = ({
   const [intro, setIntro] = useState<"run" | "settling" | null>(() =>
     // Reduced motion or already played: skip the intro entirely, the settled
     // UI renders immediately (still flagged, so it never replays).
-    introSkip(prefersReducedMotion(), localStorage.getItem(INTRO_KEY) !== null) ||
-    noBrand
+    introSkip(
+      prefersReducedMotion(),
+      localStorage.getItem(INTRO_KEY) !== null,
+    ) || noBrand
       ? null
       : "run",
   );
@@ -1215,10 +1220,10 @@ const Shell = ({
           data-alive={!noBrand && alive ? "true" : undefined}
         >
           <RevealCtx.Provider value={reveal}>
-          <RevealRegisterCtx.Provider value={registerReveal}>
-            {!noBrand && <Brand />}
-            {children}
-          </RevealRegisterCtx.Provider>
+            <RevealRegisterCtx.Provider value={registerReveal}>
+              {!noBrand && <Brand />}
+              {children}
+            </RevealRegisterCtx.Provider>
           </RevealCtx.Provider>
         </section>
       </main>

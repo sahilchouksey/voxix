@@ -65,9 +65,9 @@ test("grid render: one cell per painted map cell, stroke pens, swap layer", () =
   expect(markup).toContain("voxix-vxgrid-final");
   // The final SVG mounts UNDER the mosaic (DOM order = z-order): on formed
   // it is uncovered by fading the mosaic alone — never a two-way crossfade.
-  expect(markup.indexOf("voxix-vxgrid-final") < markup.indexOf("voxix-vxgrid-cells")).toBe(
-    true,
-  );
+  expect(
+    markup.indexOf("voxix-vxgrid-final") < markup.indexOf("voxix-vxgrid-cells"),
+  ).toBe(true);
   // Two pen tips — one per letter, both drawing concurrently.
   expect(markup.match(/voxix-vxgrid-tip\b/g)?.length ?? 0).toBe(2);
   // The drawing is pure geometry (stroke order): seed does not change it.
@@ -88,7 +88,9 @@ test("VX_STROKES tile the painted map exactly (every cell, once, pen-ordered)", 
   }
   const painted = vxCellMap(VX_GRID).flatMap((on, i) => (on ? [i] : []));
   expect(seen.size).toBe(painted.length);
-  expect([...seen].sort((a, b) => a - b)).toEqual([...painted].sort((a, b) => a - b));
+  expect([...seen].sort((a, b) => a - b)).toEqual(
+    [...painted].sort((a, b) => a - b),
+  );
 });
 
 test("reduced motion renders the final logo immediately", () => {

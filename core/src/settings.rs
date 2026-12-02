@@ -483,8 +483,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Accidental-tap floor for the double-tap lock. `0.0` by default: a natural
+/// double tap is ~70-120ms per tap, so a 0.2s default made both taps of every
+/// double tap ineligible (discarded silently, no lock and no transcription).
+/// The floor only gates modifier-only bindings (see
+/// `transcription_coordinator::tap_settings`); modifier-only users who want
+/// it can raise it in Settings.
 fn default_minimum_key_time() -> f64 {
-    0.2
+    0.0
 }
 
 fn default_word_removal_patterns() -> Vec<String> {
@@ -1502,6 +1508,22 @@ mod tests {
         assert!(!settings.audio_feedback);
         // Bindings default to empty; the load path merges the real defaults in.
         assert!(settings.bindings.is_empty());
+    }
+
+    /// The double-tap lock must work out of the box for a printable chord:
+    /// a natural double tap is ~70-120ms per tap, so a 0.2s floor made every
+    /// tap ineligible. Fresh installs get `0.0`; the floor is modifier-only
+    /// in the coordinator regardless. Existing stores keep their stored
+    /// value (no schema bump — the default only fills a missing key).
+    #[test]
+    fn minimum_key_time_defaults_to_zero() {
+        assert_eq!(get_default_settings().minimum_key_time, 0.0);
+        let from_empty: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(from_empty.minimum_key_time, 0.0);
+        // A stored value is never rewritten by the default.
+        let stored: AppSettings =
+            serde_json::from_value(serde_json::json!({ "minimum_key_time": 0.2 })).unwrap();
+        assert_eq!(stored.minimum_key_time, 0.2);
     }
 
     /// Frozen snapshot of a real v0.9.0-era settings store, as written to

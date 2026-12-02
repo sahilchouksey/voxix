@@ -192,6 +192,12 @@
     },
     "voxixApp": {
       "voxix": "voxix"
+    },
+    "paste": {
+      "refusedTitle": "Paste blocked by macOS permissions",
+      "keptTitle": "Transcription kept on clipboard",
+      "failedTitle": "Paste failed",
+      "failedDescription": "Could not paste the transcription into the active app."
     }
   }
 }

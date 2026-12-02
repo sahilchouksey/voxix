@@ -3187,12 +3187,15 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// would find the new mapping and unbind the sink the new listener just
     /// started using.
     ///
-    /// Steps 2–4 failure: only newly created ownership is released and the
-    /// old listener is restored and re-verified. Old-unregister failure:
-    /// the new sink reference is released and the old registration
-    /// re-verified. Persistence/cleanup failure: the working new state is
-    /// retained, the outcome is `Degraded`, and one targeted reconcile is
-    /// scheduled.
+    /// Steps 2–4 failure: only the NEW sink reference is released (by key —
+    /// the id still maps to the old key until step 5) and the old listener
+    /// is restored and re-verified. If that restore itself fails the id is
+    /// removed from `active` and marked `blocked` — nothing is held, and the
+    /// returned error never claims the old shortcut is back. Old-unregister
+    /// failure: the new sink reference is released and the old registration
+    /// re-verified without touching the old sink. Persistence/cleanup
+    /// failure: the working new state is retained, the outcome is
+    /// `Degraded`, and one targeted reconcile is scheduled.
     pub fn change_binding_transaction(
         &self,
         old: &ShortcutBinding,
@@ -3202,11 +3205,18 @@ impl<R: Runtime> HotkeySinkManager<R> {
         let old_raw = old.current_binding.as_str();
         let new_raw = new.current_binding.as_str();
 
-        // Resolve both specs up front. `Ok(None)` means the key shape needs
-        // no sink at all; `Err` means unmappable (backend validation catches
-        // invalid strings upstream, so this is treated as "no sink" too).
-        let old_spec = sink_spec(old_raw).ok().flatten().filter(|_| self.applies());
-        let new_spec = sink_spec(new_raw).ok().flatten().filter(|_| self.applies());
+        // Resolve both specs up front, in the session's PROBED bind mode
+        // (`ensure_spec`, like every other ensure path) — never the bare
+        // keysym `sink_spec`. In Code mode the two give different
+        // `SinkKey`s for one key, so speccing keysym here stored a
+        // keysym-shaped entry that the next `resume`/`reconcile` (Code
+        // mode) could not find, adopted a second entry as External, and
+        // left an orphan nothing could release (BUG1 review F3).
+        // `Ok(None)` means the key shape needs no sink at all; `Err` means
+        // unmappable (backend validation catches invalid strings upstream,
+        // so this is treated as "no sink" too).
+        let old_spec = self.ensure_spec(old_raw).ok().flatten();
+        let new_spec = self.ensure_spec(new_raw).ok().flatten();
 
         // Same effective key: both strings map to the same canonical sink
         // (including both needing no sink). The sink work is a no-op — only
@@ -3253,14 +3263,15 @@ impl<R: Runtime> HotkeySinkManager<R> {
                     "hotkey sink: old listener unregister failed during change of '{}': {e}; rolling back",
                     new.id
                 );
-                // Nothing new exists yet; only release the new sink reference
-                // that step 2 may have created (by id AND by key: ensure ran
-                // with `record_binding` skipped but `desired` references it).
+                // Nothing new exists on the backend; only the NEW sink
+                // reference step 2 may have created is released, and BY
+                // KEY: `bindings_by_id[new.id]` still holds the OLD key
+                // (step 2 ran with `record_binding = false`), so a by-id
+                // `release_locked` here resolved to the old key and
+                // unbound + rebound the old sink on every failure (BUG1
+                // review F2/R1). The old sink is left untouched.
                 if let Some(new_spec) = &new_spec {
-                    self.release_locked(&mut state, &new.id);
                     self.drop_sink_reference(&mut state, &new_spec.key, &new.id);
-                } else {
-                    self.release_locked(&mut state, &new.id);
                 }
                 // Re-verify + re-register the old listener: a failed unregister
                 // may have torn it down on the backend side.
@@ -3294,7 +3305,38 @@ impl<R: Runtime> HotkeySinkManager<R> {
                         recompute_initialized(&mut state);
                     }
                     Err(e3) => {
-                        error!("hotkey sink: restoring the old binding failed: {e3:?}");
+                        // The old listener is NOT back (production
+                        // `do_unregister` clears its maps before failing,
+                        // so nothing is held). State must say so: the id
+                        // cannot be `active` (I3), and it is marked
+                        // `blocked` so a capture-session resume or a
+                        // settings retry re-registers it through the
+                        // checked path (BUG1 review F2/R6).
+                        error!("hotkey sink: restoring the old binding '{}' failed after a failed unregister: {e3:?}; marking it blocked", old.id);
+                        state.active.remove(&old.id);
+                        state.blocked.insert(old.id.clone());
+                        match &old_spec {
+                            Some(old_spec) => {
+                                state
+                                    .bindings_by_id
+                                    .insert(old.id.clone(), old_spec.key.clone());
+                            }
+                            None => {
+                                state.bindings_by_id.remove(&old.id);
+                            }
+                        }
+                        state.raw_by_id.insert(old.id.clone(), old_raw.to_string());
+                        recompute_initialized(&mut state);
+                        return Err(SinkError::Safety(HotkeySafetyError::new(
+                            HotkeySafetyCode::RegistrationFailed,
+                            &new.id,
+                            new_raw,
+                            format!(
+                                "Changing the shortcut failed while stopping the old listener ({e}), and the previous shortcut could not be re-registered ({}). It is currently disabled; re-apply it in Settings or capture it again to restore it.",
+                                e3.message()
+                            ),
+                            true,
+                        )));
                     }
                 }
                 return Err(SinkError::Safety(HotkeySafetyError::new(
@@ -3314,15 +3356,20 @@ impl<R: Runtime> HotkeySinkManager<R> {
                 .register(&self.app, new)
                 .map_err(|msg| self.backend_error(&state, &new.id, new_raw, msg))
             {
-                // Steps 2–4 failure: release only the new ownership and put the
-                // old listener back so the user's shortcut keeps working.
+                // Steps 2–4 failure: release only the new ownership and put
+                // the old listener back so the user's shortcut keeps
+                // working. Release the NEW reference BY KEY only — the id
+                // still maps to the OLD key here too (BUG1 review F2), so a
+                // by-id release would unbind the old sink the restore is
+                // about to rely on.
                 if let Some(new_spec) = &new_spec {
-                    self.release_locked(&mut state, &new.id);
                     self.drop_sink_reference(&mut state, &new_spec.key, &new.id);
-                } else {
-                    self.release_locked(&mut state, &new.id);
                 }
-                let _ = match &old_spec {
+                // The old sink must be RE-ENSURED (not unbound): step 3
+                // removed the old listener, and a successful step 2 may have
+                // left the old key's state stale. `ensure_key_locked` is a
+                // no-op when the old sink is still tracked and exact.
+                let restore_err = match &old_spec {
                     Some(old_spec) => self
                         .ensure_key_locked(&mut state, old_spec, old_raw, &old.id, false)
                         .and_then(|_| {
@@ -3335,19 +3382,59 @@ impl<R: Runtime> HotkeySinkManager<R> {
                         .register(&self.app, old)
                         .map_err(|msg| self.backend_error(&state, &old.id, old_raw, msg)),
                 };
-                match &old_spec {
-                    Some(old_spec) => {
-                        state
-                            .bindings_by_id
-                            .insert(old.id.clone(), old_spec.key.clone());
+                match restore_err {
+                    Ok(()) => {
+                        match &old_spec {
+                            Some(old_spec) => {
+                                state
+                                    .bindings_by_id
+                                    .insert(old.id.clone(), old_spec.key.clone());
+                            }
+                            None => {
+                                state.bindings_by_id.remove(&old.id);
+                            }
+                        }
+                        state.raw_by_id.insert(old.id.clone(), old_raw.to_string());
+                        state.active.insert(old.id.clone());
+                        recompute_initialized(&mut state);
                     }
-                    None => {
-                        state.bindings_by_id.remove(&old.id);
+                    Err(e3) => {
+                        // THE BUG1-review F1 BLOCK: step 3 already removed
+                        // the old listener and the restore did not bring it
+                        // back, so NOTHING is held. The old code discarded
+                        // this result and still inserted `active`, which
+                        // manufactured the unrecoverable dead-listener state
+                        // (`resume_binding` short-circuits on `active`;
+                        // reconcile only targets non-exact sinks). State
+                        // must say the id is not live and is blocked.
+                        error!("hotkey sink: restoring the old binding '{}' failed after the new listener could not be registered: {e3:?}; marking it blocked", old.id);
+                        state.active.remove(&old.id);
+                        state.blocked.insert(old.id.clone());
+                        match &old_spec {
+                            Some(old_spec) => {
+                                state
+                                    .bindings_by_id
+                                    .insert(old.id.clone(), old_spec.key.clone());
+                            }
+                            None => {
+                                state.bindings_by_id.remove(&old.id);
+                            }
+                        }
+                        state.raw_by_id.insert(old.id.clone(), old_raw.to_string());
+                        recompute_initialized(&mut state);
+                        return Err(SinkError::Safety(HotkeySafetyError::new(
+                            HotkeySafetyCode::RegistrationFailed,
+                            &new.id,
+                            new_raw,
+                            format!(
+                                "Registering the new shortcut failed ({}), and the previous shortcut could not be re-registered ({}). It is currently disabled; re-apply it in Settings or capture it again to restore it.",
+                                e.message(),
+                                e3.message()
+                            ),
+                            true,
+                        )));
                     }
                 }
-                state.raw_by_id.insert(old.id.clone(), old_raw.to_string());
-                state.active.insert(old.id.clone());
-                recompute_initialized(&mut state);
                 return Err(e);
             }
         }
@@ -4768,6 +4855,14 @@ mod tests {
         fail_register: bool,
         fail_unregister: bool,
         fail_register_once: bool,
+        /// When `Some(n)`, the next `n` `register` calls succeed and every
+        /// one after that fails (a backend that goes down mid-transaction
+        /// and stays down). Lets a test let the transaction's step-4
+        /// register fail AND the rollback's restore register fail: the
+        /// fake's other failure modes return `Err` before mutating, whereas
+        /// production `do_unregister` clears the maps first, so this is the
+        /// only way to produce "listener gone AND restore failed".
+        fail_register_after: Option<usize>,
     }
 
     impl FakeRegistrar {
@@ -4807,6 +4902,16 @@ mod tests {
         fn fail_register_once(&self) {
             self.inner.lock().unwrap().fail_register_once = true;
         }
+        /// Let `n` more `register` calls succeed, then fail every one after
+        /// (a backend that goes down mid-transaction and stays down). The
+        /// failing calls mutate nothing, matching the other failure modes.
+        fn fail_register_after(&self, n: usize) {
+            self.inner.lock().unwrap().fail_register_after = Some(n);
+        }
+        /// Bring `register` back up after `fail_register_after`.
+        fn restore_register(&self) {
+            self.inner.lock().unwrap().fail_register_after = None;
+        }
     }
 
     impl ShortcutRegistrar<tauri::test::MockRuntime> for FakeRegistrar {
@@ -4822,6 +4927,12 @@ mod tests {
             if inner.fail_register_once {
                 inner.fail_register_once = false;
                 return Err("mock register failure (once)".to_string());
+            }
+            if let Some(n) = inner.fail_register_after {
+                if n == 0 {
+                    return Err("mock register failure (backend down)".to_string());
+                }
+                inner.fail_register_after = Some(n - 1);
             }
             // Same-id re-register replaces the stale entry (the checked path
             // guarantees at most one listener per id).
@@ -5131,6 +5242,16 @@ mod tests {
         HyprlandBind::from_parsed(&parsed).expect("map").sink_key()
     }
 
+    /// The probed-mode (Code) unbind argument for a raw binding, e.g.
+    /// `SUPER, code:61` — the exact string the manager hands `hyprctl
+    /// unbind` on Hyprland < 0.56 (the fake's default version).
+    fn code_unbind_arg(raw: &str) -> String {
+        sink_spec_with_mode(raw, SinkBindMode::Code)
+            .expect("spec")
+            .expect("printable")
+            .unbind_arg
+    }
+
     /// Assert the manager bookkeeping for `id` points at `raw` with a sink
     /// key of `sink` (or no sink for a modifier-only raw), and that the id is
     /// active.
@@ -5146,6 +5267,20 @@ mod tests {
             ),
         }
         assert!(state.active.contains(id), "'{id}' must be active");
+    }
+
+    /// `assert_manager_maps_to` for the probed Code-mode key of a printable
+    /// raw binding (what every ensure path stores on Hyprland < 0.56).
+    fn assert_manager_maps_to_code_key(manager: &TestManager, id: &str, raw: &str) {
+        assert_manager_maps_to(manager, id, raw, Some(code_sink_key(raw)));
+    }
+
+    /// The probed-mode (Code) `SinkKey` for a raw binding.
+    fn code_sink_key(raw: &str) -> SinkKey {
+        sink_spec_with_mode(raw, SinkBindMode::Code)
+            .expect("spec")
+            .expect("printable")
+            .key
     }
 
     // ------------------------------------------------------------------
@@ -5173,10 +5308,9 @@ mod tests {
         // BOTH sinks exist in the compositor (the old one stays until
         // verified-unreferenced, then it is removed; the new one must remain).
         let binds = h.control.list_binds().expect("fake query");
-        let new_parsed = ParsedBinding::parse("super+.").expect("parse");
-        let new_key = HyprlandBind::from_parsed(&new_parsed)
-            .expect("map")
-            .sink_key();
+        // The manager stores the probed-mode (Code) key; the compositor
+        // classification resolves the keysym-shaped key to the same key.
+        let new_key = code_sink_key("super+.");
         assert_eq!(
             classify_binds(&binds, &new_key),
             BindClassification::Exact,
@@ -5261,7 +5395,7 @@ mod tests {
             !h.registrar.has_raw("alt"),
             "the old modifier-only listener is gone"
         );
-        assert_manager_maps_to(&h.manager, id, "super+/", Some(sink_key("super+/")));
+        assert_manager_maps_to(&h.manager, id, "super+/", Some(code_sink_key("super+/")));
 
         let binds = h.control.list_binds().expect("fake query");
         assert_eq!(
@@ -5286,7 +5420,7 @@ mod tests {
             );
             let references_remaining: usize = state
                 .desired
-                .get(&sink_key("super+/"))
+                .get(&code_sink_key("super+/"))
                 .map(|d| d.references.iter().filter(|r| *r == id).count())
                 .unwrap_or(0);
             assert_eq!(references_remaining, 0, "the id's reference is dropped");
@@ -5362,7 +5496,7 @@ mod tests {
             &h.manager,
             "transcribe",
             "super+,",
-            Some(sink_key("super+,")),
+            Some(code_sink_key("super+,")),
         );
 
         let binds = h.control.list_binds().expect("fake query");
@@ -5387,7 +5521,7 @@ mod tests {
         let old = binding("transcribe", "super+/");
         h.manager.register_checked(&old).expect("initial");
         let binds = h.control.list_binds().expect("fake query");
-        let old_key = sink_key("super+/");
+        let old_key = code_sink_key("super+/");
         assert_eq!(classify_binds(&binds, &old_key), BindClassification::Exact);
 
         // Force the step-3 old-unregister to fail (now the FIRST backend call
@@ -5437,7 +5571,7 @@ mod tests {
         let h = Harness::hyprland_no_monitor();
         let old = binding("transcribe", "super+/");
         h.manager.register_checked(&old).expect("initial");
-        let old_key = sink_key("super+/");
+        let old_key = code_sink_key("super+/");
 
         // The old unregister (step 3) succeeds; only the new register (step 4)
         // fails.
@@ -5482,6 +5616,359 @@ mod tests {
             );
             assert!(state.active.contains("transcribe"));
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Rollback honesty (BUG1 review F1/F2/F3). Every reproduction below is
+    // from `_REVIEW_bug1_a2.md`; each was red on the tree before the fix.
+    // ------------------------------------------------------------------
+
+    /// F2 / R1: a step-3 (old-unregister) failure must not touch the OLD
+    /// sink. Before the fix `release_locked(&new.id)` resolved through
+    /// `bindings_by_id[new.id]`, which still held the OLD key, so the old
+    /// sink was unbound and rebound on every failure — a window in which the
+    /// old hotkey typed into the focused app.
+    #[test]
+    fn rollback_on_old_unregister_failure_never_touches_the_old_sink() {
+        let h = Harness::hyprland_no_monitor();
+        let old = binding("transcribe", "super+/");
+        h.manager.register_checked(&old).expect("initial");
+        let old_key = code_sink_key("super+/");
+        let new_key = code_sink_key("super+.");
+        let binds_before = h.control.bind_calls().len();
+
+        h.registrar.fail_unregister(true);
+        let new = binding("transcribe", "super+.");
+        let err = h
+            .manager
+            .change_binding_transaction(&old, &new)
+            .expect_err("old-unregister failure must fail the transaction");
+        h.registrar.fail_unregister(false);
+
+        assert_eq!(
+            err.safety().expect("safety").code,
+            HotkeySafetyCode::ApplyFailed
+        );
+        // THE DEFECT (R1): `unbind ["SUPER, code:61", "SUPER, period"]`
+        // then `bind ["SUPER, slash"]` — the OLD sink torn down and rebuilt.
+        assert_eq!(
+            h.control.unbind_calls(),
+            vec![code_unbind_arg("super+.")],
+            "only the NEW reference's release may unbind, and by its own key"
+        );
+        assert_eq!(
+            h.control.bind_calls().len(),
+            binds_before + 1,
+            "only step 2 bound anything; the old sink was never rebound: {:?}",
+            h.control.bind_calls()
+        );
+        let binds = h.control.list_binds().expect("fake query");
+        assert_eq!(classify_binds(&binds, &old_key), BindClassification::Exact);
+        assert_eq!(
+            classify_binds(&binds, &new_key),
+            BindClassification::Missing,
+            "the new sink reference was released"
+        );
+        assert_eq!(
+            h.registrar.registered(),
+            vec![("transcribe".to_string(), "super+/".to_string())],
+            "the old listener is the only one"
+        );
+        assert_manager_maps_to(&h.manager, "transcribe", "super+/", Some(old_key));
+    }
+
+    /// F2 / R6: step-3 failure and the restore's `register(old)` also fails.
+    /// Production `do_unregister` clears the maps first, so the old listener
+    /// is gone. Before the fix `release_locked` had already removed the
+    /// mapping (`bindings_by_id={}`, `raw_by_id={}`), `active={T}` was left
+    /// as-is, an Owned `desired` entry pointed at nothing, and the message
+    /// claimed "the previous shortcut was restored".
+    #[test]
+    fn rollback_on_old_unregister_failure_with_failed_restore_is_state_honest() {
+        let h = Harness::hyprland_no_monitor();
+        let old = binding("transcribe", "super+/");
+        h.manager.register_checked(&old).expect("initial");
+        let old_key = code_sink_key("super+/");
+
+        // Unregister fails (step 3); the restore's `register(old)` fails too.
+        h.registrar.fail_unregister(true);
+        h.registrar.fail_register_after(0);
+        let new = binding("transcribe", "super+.");
+        let err = h
+            .manager
+            .change_binding_transaction(&old, &new)
+            .expect_err("old-unregister failure must fail the transaction");
+        h.registrar.fail_unregister(false);
+
+        let safety = err.safety().expect("safety");
+        // THE DEFECT: the message claimed a restore that did not happen.
+        assert!(
+            !safety.message.contains("was restored"),
+            "the message must not claim a restore that failed: {}",
+            safety.message
+        );
+        assert!(
+            safety.retryable,
+            "a re-attempt can heal it: {}",
+            safety.message
+        );
+
+        // I3 (active ⊆ held): nothing is held, so nothing may be active —
+        // and the bookkeeping still names the old binding so a retry can.
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(
+                !state.active.contains("transcribe"),
+                "an id with no listener must not be active"
+            );
+            assert!(
+                state.blocked.contains("transcribe"),
+                "the binding must be marked blocked so a retry can heal it"
+            );
+            assert_eq!(state.bindings_by_id.get("transcribe"), Some(&old_key));
+            assert_eq!(
+                state.raw_by_id.get("transcribe").map(String::as_str),
+                Some("super+/")
+            );
+            assert_eq!(state.desired.len(), 1, "no orphan desired entry");
+        }
+        let binds = h.control.list_binds().expect("fake query");
+        assert_eq!(classify_binds(&binds, &old_key), BindClassification::Exact);
+
+        // Healing: the capture flow's resume goes through the checked path
+        // (it does not short-circuit on `active`, which was cleared above)
+        // and the binding is live again with exactly ONE listener.
+        h.registrar.restore_register();
+        h.manager
+            .resume_binding(&old)
+            .expect("resume re-registers through the checked path");
+        assert_eq!(
+            h.registrar.registered(),
+            vec![("transcribe".to_string(), "super+/".to_string())]
+        );
+        assert_manager_maps_to(&h.manager, "transcribe", "super+/", Some(old_key));
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(!state.blocked.contains("transcribe"));
+        }
+    }
+
+    /// F1 / R3 — the BLOCK. Step 4 (new register) fails after step 3 has
+    /// already removed the old listener, and the restore's `register(old)`
+    /// fails too. Before the fix the restore was `let _ =` and the
+    /// bookkeeping ran unconditionally: `active={T}`, `bindings_by_id={T:
+    /// K_old}`, `registrar=[]` — the manager believed the binding was live
+    /// with a verified sink while NO listener existed, and nothing healed it
+    /// (`resume_binding` short-circuits on `active`, reconcile only targets
+    /// non-exact sinks).
+    #[test]
+    fn rollback_on_new_register_failure_with_failed_restore_is_state_honest() {
+        let h = Harness::hyprland_no_monitor();
+        let old = binding("transcribe", "super+/");
+        h.manager.register_checked(&old).expect("initial");
+        let old_key = code_sink_key("super+/");
+
+        // Step 3 succeeds (the old listener is gone), step 4 fails, and
+        // the restore's `register(old)` fails too.
+        h.registrar.fail_register_after(0);
+        let new = binding("transcribe", "super+.");
+        let err = h
+            .manager
+            .change_binding_transaction(&old, &new)
+            .expect_err("new-register failure must fail the transaction");
+
+        assert!(
+            h.registrar.registered().is_empty(),
+            "the backend has no listener (the restore failed)"
+        );
+        let safety = err.safety().expect("safety");
+        // THE DEFECT: `active={T}` with nothing held.
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(
+                !state.active.contains("transcribe"),
+                "an id with no listener must not be active (I3)"
+            );
+            assert!(
+                state.blocked.contains("transcribe"),
+                "the binding must be marked blocked"
+            );
+        }
+        assert!(
+            !safety.message.contains("was restored"),
+            "the message must not claim a restore that failed: {}",
+            safety.message
+        );
+        assert!(safety.retryable, "a re-attempt can heal it");
+
+        // The old sink is still tracked and exact; the new reference is gone.
+        let binds = h.control.list_binds().expect("fake query");
+        assert_eq!(classify_binds(&binds, &old_key), BindClassification::Exact);
+        assert_eq!(
+            classify_binds(&binds, &code_sink_key("super+.")),
+            BindClassification::Missing
+        );
+
+        // Healing: the capture flow's resume goes through the checked path
+        // (it no longer short-circuits on `active`) and the binding is live
+        // again with exactly one listener.
+        h.registrar.restore_register();
+        h.manager
+            .resume_binding(&old)
+            .expect("resume re-registers through the checked path");
+        assert_eq!(
+            h.registrar.registered(),
+            vec![("transcribe".to_string(), "super+/".to_string())]
+        );
+        assert_manager_maps_to(&h.manager, "transcribe", "super+/", Some(old_key));
+    }
+
+    /// F1 companion: the SAME step-4 failure with a restore that succeeds
+    /// must keep the old listener AND must not round-trip the old sink in
+    /// the compositor (F2 applies to this arm too: `release_locked(&new.id)`
+    /// unbound the old sink here as well, then `ensure_key_locked` rebound
+    /// it).
+    #[test]
+    fn rollback_on_new_register_failure_restores_without_touching_the_old_sink() {
+        let h = Harness::hyprland_no_monitor();
+        let old = binding("transcribe", "super+/");
+        h.manager.register_checked(&old).expect("initial");
+        let old_key = code_sink_key("super+/");
+        let binds_before = h.control.bind_calls().len();
+
+        h.registrar.fail_register_once();
+        let new = binding("transcribe", "super+.");
+        h.manager
+            .change_binding_transaction(&old, &new)
+            .expect_err("new-register failure must fail the transaction");
+
+        assert_eq!(
+            h.control.unbind_calls(),
+            vec![code_unbind_arg("super+.")],
+            "only the NEW reference's release may unbind, and by its own key: {:?}",
+            h.control.unbind_calls()
+        );
+        assert_eq!(
+            h.control.bind_calls().len(),
+            binds_before + 1,
+            "the old sink must not be rebound: {:?}",
+            h.control.bind_calls()
+        );
+        assert_eq!(
+            h.registrar.registered(),
+            vec![("transcribe".to_string(), "super+/".to_string())]
+        );
+        assert_manager_maps_to(&h.manager, "transcribe", "super+/", Some(old_key.clone()));
+        let binds = h.control.list_binds().expect("fake query");
+        assert_eq!(classify_binds(&binds, &old_key), BindClassification::Exact);
+    }
+
+    /// F3 / R13 + R15 — the user's exact flow on Hyprland 0.51.1 (the
+    /// fake's default, Code mode): startup `alt` → capture → change to
+    /// `super+/` → a SECOND capture session → unregister. Before the fix
+    /// the transaction specced in Keysym mode while every other ensure path
+    /// used the probed Code mode, so the same key had TWO `desired` entries
+    /// and the second was adopted External.
+    #[test]
+    fn transaction_specs_in_the_probed_mode_so_one_sink_per_key() {
+        let h = Harness::hyprland_no_monitor();
+        let id = "transcribe";
+        let old = binding(id, "alt");
+        h.manager.register_checked(&old).expect("initial");
+        h.manager.suspend_binding(id, &old);
+        h.manager.resume_binding(&old).expect("resume");
+
+        let new = binding(id, "super+/");
+        h.manager
+            .change_binding_transaction(&old, &new)
+            .expect("transaction must complete");
+
+        // The probed (Code) key is what the id maps to, and the compositor
+        // bind is the code form.
+        let code_key = code_sink_key("super+/");
+        let keysym_key = sink_key("super+/");
+        assert_ne!(code_key, keysym_key, "the two forms are distinct keys");
+        assert_manager_maps_to(&h.manager, id, "super+/", Some(code_key.clone()));
+        assert_eq!(
+            h.control.bind_calls(),
+            vec![format!("{}, exec, /bin/true", code_unbind_arg("super+/"))],
+            "the sink must be bound in the layout-independent code form"
+        );
+
+        // A second capture session (resume goes through the Code path).
+        h.manager.suspend_binding(id, &new);
+        h.manager.resume_binding(&new).expect("resume 2");
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert_eq!(
+                state.bindings_by_id.get(id),
+                Some(&code_key),
+                "after a second resume the id still maps to the code key"
+            );
+            // THE DEFECT: `desired={slash/0: Owned [T], slash/61: External [T]}`.
+            assert!(
+                !state.desired.contains_key(&keysym_key),
+                "no second (keysym) desired entry may exist for the same key: {:?}",
+                state.desired.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(state.desired.len(), 1, "exactly one sink per key");
+            assert!(matches!(
+                state.desired.get(&code_key).map(|d| &d.ownership),
+                Some(SinkOwnership::Owned { .. })
+            ));
+        }
+
+        // Unregister: the reference is dropped and the owned sink unbound
+        // (before the fix: `bindings_by_id={}`, `unbinds=[]`, an orphan
+        // `desired` entry nothing pointed at, bind still in the compositor).
+        h.manager
+            .unregister_checked(&new)
+            .expect("unregister after the change");
+        {
+            let state = h.manager.inner.lock().unwrap();
+            assert!(
+                state.bindings_by_id.is_empty() && state.desired.is_empty(),
+                "no orphan may survive: bindings={:?} desired={:?}",
+                state.bindings_by_id,
+                state.desired.keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            h.control.unbind_calls(),
+            vec![code_unbind_arg("super+/")],
+            "the code-form sink is unbound on unregister"
+        );
+        assert!(
+            h.control.list_binds().expect("fake query").is_empty(),
+            "nothing is left in the compositor"
+        );
+    }
+
+    /// F3 / R15 tail: the transaction, then a second capture session, then
+    /// `shutdown` must leave nothing behind. Before the fix the second
+    /// resume's Code-mode ensure adopted the keysym-shaped entry as
+    /// `External` ("never removed"), so the keysym bind outlived the process
+    /// and `super+/` stayed swallowed for every app after quitting Voxix.
+    #[test]
+    fn transaction_sink_is_removed_at_shutdown() {
+        let h = Harness::hyprland_no_monitor();
+        let id = "transcribe";
+        let old = binding(id, "alt");
+        h.manager.register_checked(&old).expect("initial");
+        let new = binding(id, "super+/");
+        h.manager
+            .change_binding_transaction(&old, &new)
+            .expect("transaction must complete");
+        // Second capture session.
+        h.manager.suspend_binding(id, &new);
+        h.manager.resume_binding(&new).expect("resume");
+
+        h.manager.shutdown();
+        assert!(
+            h.control.list_binds().expect("fake query").is_empty(),
+            "the sink must not outlive the process: {:?}",
+            h.control.list_binds().expect("fake query")
+        );
     }
 
     // ------------------------------------------------------------------

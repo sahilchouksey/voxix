@@ -1182,6 +1182,63 @@ async fn batch_gui_mode_writes_no_history_row_and_no_wav() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn batch_recording_name_without_gui_mode_is_ignored_and_the_wav_persisted() {
+    // BUG3 review H1 / crawler D5: X-Recording-Name is honoured ONLY when
+    // the caller also declares X-History-Mode: gui (the GUI is the only
+    // caller that has already saved the file). A client that sends the
+    // name without the mode gets the service contract: the WAV is
+    // persisted and the row points at a file the daemon really wrote.
+    let (state, _engine) = test_state();
+    let data_dir = state.config.data_dir.clone();
+    let addr = serve_router(state).await;
+    let base = format!("http://{addr}");
+    let http = http_client();
+
+    let response = req(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base}/v1/transcriptions"),
+    )
+    .header("content-type", "audio/wav")
+    .header("X-Recording-Name", "voxix-9999999999.wav")
+    .body(make_wav_pcm16(100))
+    .send()
+    .await
+    .expect("POST transcriptions");
+    assert_eq!(response.status(), 202);
+    let job_id = response.json::<serde_json::Value>().await.expect("json")["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let status = settle_job(&http, &base, &job_id).await;
+    assert_eq!(status["state"], serde_json::json!("completed"), "{status}");
+
+    // THE DEFECT: ROWS=[(1, "voxix-9999999999.wav", "")] with WAVS=[] —
+    // a History card whose audio was never kept.
+    let rows = gui_history_rows(&data_dir).expect("daemon created history.db");
+    assert_eq!(rows.len(), 1, "exactly one row: {rows:?}");
+    let wavs = wav_files(&data_dir);
+    assert_eq!(wavs.len(), 1, "the WAV must be persisted: {wavs:?}");
+    assert_eq!(
+        rows[0].1, wavs[0],
+        "the row must point at the file the daemon actually wrote"
+    );
+    assert_ne!(
+        rows[0].1, "voxix-9999999999.wav",
+        "the untrusted name must not become the row's file_name in service mode"
+    );
+    assert!(
+        data_dir.join("recordings").join(&rows[0].1).exists(),
+        "the row's audio exists on disk"
+    );
+    let entry_id = status["history_entry_id"]
+        .as_i64()
+        .expect("history_entry_id reported");
+    assert_eq!(rows[0].0, entry_id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn batch_service_mode_writes_exactly_one_row_and_returns_its_id() {
     // Invariant: a third-party client that sends no ownership header keeps
     // the legacy contract — the daemon writes exactly ONE row for the

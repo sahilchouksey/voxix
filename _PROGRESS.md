@@ -1766,6 +1766,160 @@ worktree); tests were run with `TMPDIR` on the home filesystem. Scratch
 under `~/.cache/opencode-bug3/` (gate tree, rehearsal DB copy) — safe to
 delete.
 
+## BUG1 fix agent log (2026-12-02)
+
+Spec: `_BUG1_hotkey_reset_trace.md` §6, executed as written except where
+noted under Deltas. Trace baseline `d6fa968`; `shortcut/` and `ui/` are
+byte-identical from there through `2afe041`, so every trace line number
+held.
+
+### Root cause fixed
+`change_binding_transaction` (`linux_hotkey_sink.rs`) registered the new
+listener and then unregistered by binding id. Both Linux backends are
+id-keyed (`voxix_keys.rs:299 do_unregister`, `rdev_backend.rs:163`), so
+step 4 deleted the listener step 3 had just added — the user's "first set
+does nothing". Fix: unregister old (step 3) BEFORE register new (step 4),
+rollback arms rewritten per the spec. Regression: `329350d` introduced the
+transaction; the pre-`329350d` `change_binding` used the correct order.
+
+### Second, pre-existing defect found by T2 (not in the trace)
+The trace's §2f table says the net `bindings_by_id` after change #1 is
+`{transcribe → SUPER+slash}`. It is not: step 5 inserts the new mapping,
+then its "old binding needed no sink" `else` arm removes `bindings_by_id
+[old.id]` — the same id — leaving it EMPTY. Independent of listener order;
+present in HEAD. Consequence: `release_locked` (keyed on `bindings_by_id`)
+could never release the `super+/` sink reference after the user's exact
+flow, and reconcile/health/shutdown could not see the binding (a Hyprland
+`configreloaded` would not re-create the sink). Fix: that `else` arm now
+only runs when `new_spec.is_none()` (`else if new_spec.is_none()`). T2
+asserts it via the production path (`unregister_checked` must find and
+clear the mapping and drop the id's reference).
+
+### Changes (file:line, final tree — post-rustfmt, verified)
+`core/src/shortcut/linux_hotkey_sink.rs`
+- :3168-3194 doc-comment: order 3↔4 swapped, failure text updated, BUG1 note.
+- :3235-3244 `old_key` capture moved ABOVE the listener steps (spec note).
+- :3246-3308 step 3 = unregister OLD, rollback: release new sink ref,
+  re-verify + re-register old, restore maps, `ApplyFailed` (recoverable).
+- :3310-3353 step 4 = register NEW, rollback: release new, re-register
+  old unconditionally, restore maps, return `RegistrationFailed`.
+- :3373-3382 step 5 `else if new_spec.is_none()` (second defect above).
+- :4754-4759 FakeRegistrar doc: id-keyed, like the Linux backends.
+- :4835-4851 `FakeRegistrar::unregister` drops by id (T0).
+- :4784 `has_raw` helper; :4807 `fail_register_once` (T5b).
+- :5128-5147 test helpers `sink_key`, `assert_manager_maps_to`.
+- :5164 `let mut new` → `let new` (pre-existing test-only warning; T1 file).
+- :5209 T1 exact-listener assertion.
+- :5221-5295 T2 `first_set_keeps_listener` (+ release-by-id check);
+  :5297 / :5302 the two ids (S1 coverage).
+- :5307-5341 T3 reverse direction. :5344-5382 T4 printable→printable.
+- :5385-5433 T5a old-unregister failure. :5436-5482 T5b new-register failure.
+
+`core/src/shortcut/voxix_keys.rs`
+- :61-147 `HotkeyMaps` (T6): owns both maps; `take_stale` (:90), `insert`
+  (:101, self-consistent: evicts the superseded reverse entry), `remove`
+  (:117, id-keyed, returns `(HotkeyId, raw)`), `lookup` (:124);
+  `len/is_empty/raw_of` are `#[cfg(test)]` accessors.
+- :264-305 manager thread uses `maps`; call sites switched.
+- :325-368 `do_register` via `maps.take_stale`/`insert`; :365 `info!`
+  "voxix-keys: registered '{raw}' for '{id}'".
+- :370-386 `do_unregister` via `maps.remove`; :385 `info!` "voxix-keys:
+  unregistered '{raw}' for '{id}'" (raw = what the backend HELD under the
+  id, captured before removal — this is the line that makes a future
+  id-keyed slip a one-line log read).
+- :776-786 `stop_voxix_keys_recording` comment corrected (frontend stops
+  BEFORE `change_binding`; resume re-registers the old raw).
+- :788-994 T6 unit tests (8): the documented invariant
+  "unregister(id) after register(id,new) removes new", double-register,
+  take_stale, per-id lookup, and both orders over 4 (old,new) pairs.
+
+### Deltas from the trace spec (+why)
+1. Spec §6 step-4 rollback block does not compile as written: it mixes
+   `Result<_, SinkError>` (`ensure_key_locked`) with `Result<(), String>`
+   (`registrar.register`) in the `and_then`/match arms. Applied the same
+   `.map_err(|msg| self.backend_error(...))` the spec's own step-3 block
+   uses. No semantic change.
+2. Step-5 `else if new_spec.is_none()` — not in the spec; required for
+   T2's own `bindings_by_id` assertion and for I3 (see above).
+3. Spec says the stale comment is at `mod.rs:699-701`; it is at
+   `voxix_keys.rs:699-701` (`stop_voxix_keys_recording` lives there;
+   `mod.rs:699-701` is unrelated code in the Complete arm). Fixed the
+   right one.
+4. `do_unregister` log: the spec's `'unregistered {raw}'` needs the raw,
+   which `do_unregister` was not handed; sourced from `hotkey_to_binding`
+   before removal. Also made the map removal precede the backend call so
+   a failed backend unregister still leaves the maps consistent with the
+   backend (the hotkey may be gone) — previously a failed unregister left
+   `binding_to_hotkey` pointing at a possibly-dead id.
+5. `HotkeyMaps::insert` evicts a superseded reverse entry even when the
+   caller skips `take_stale` (defensive; the manager thread always calls
+   `take_stale` first).
+6. T6 lives in the app crate (`voxix_keys.rs`), not `voxix-keys`: the
+   helper wraps the manager thread's maps, and `HotkeyId` is not
+   constructible outside the crate — tests mint ids via its
+   `#[serde(transparent)]` Deserialize, so they stay pure (no evdev).
+   `cargo test -p voxix-keys` is therefore unchanged (83+6).
+7. Baseline: true clean-HEAD lib count is 355, not 352 (the trace measured
+   before later commits landed). 355 + 13 mine = 368.
+
+### Gates (verbatim)
+Red→green (T0 first, transaction unfixed, then fixed):
+- RED, T0+T1 only: `test result: FAILED. 30 passed; 1 failed` —
+  `same_id_transaction_keeps_new_sink_bound ... FAILED`, `panicked at
+  linux_hotkey_sink.rs:5126:9: assertion failed: h.registrar.has(...)`.
+- RED, final tests against the buggy order (isolated tree, only the two
+  step blocks swapped back): `test result: FAILED. 31 passed; 5 failed` —
+  T2 ×2, T3, T4, T1 all `left: []` ("exactly one listener, for the NEW
+  raw, must survive the first set").
+- GREEN, final code: `test result: ok. 36 passed; 0 failed`.
+`cargo test -p voxix` (isolated worktree = `2afe041` + my 2 files): lib
+**368 passed; 0 failed** (355 + 13), integration service_inproc 1 /
+service_m1 13 / service_m2 11 / service_m3 16 / service_m5 5, doctests 0.
+Shared working tree with the other agents' uncommitted work overlaid:
+lib 391 passed, integration 1/13/11/18/5, 0 failed (the extras are
+BUG2/BUG3's `service/*` tests, not mine). `cargo test -p voxix-keys` 83
++ 6, 0 failed (unchanged). `cargo check -p voxix --lib`: **18 warnings**
+at HEAD, **18** with my tree, 0 in my files (an interim 19th —
+`len/is_empty/raw_of never used` — was fixed with `#[cfg(test)]`; the
+BUG3 log's "one extra is BUG1's" note refers to it). `cargo build`:
+Finished. `rustfmt --check --edition 2021` clean on both touched files
+(both were clean at HEAD, so no untouched-line churn). `bunx tsc
+--noEmit` and `bun run lint`: clean, unchanged (no UI touch).
+
+### Unit-tested vs owed live check
+Unit-tested: transaction order in all 4 directions × both user-facing ids,
+exact-listener state, manager maps (`raw_by_id`/`bindings_by_id`/`active`),
+sink release via the production path, both rollback arms, and the
+id-keyed maps contract (pure). Owed to the user (trace §6 live checklist,
+verbatim):
+```
+# fresh settings (transcribe = alt), start Voxix, then in Settings:
+1. Record Transcribe → press Super+/  → release.
+2. Immediately (no re-set) press Super+/ in any app.
+   EXPECT: recording starts on the FIRST press.
+3. tail -n 40 ~/.local/share/dev.xix3r.voxix/logs/voxix.log | grep -E "shortcut|hotkey"
+   EXPECT (with the info! promotion): "unregistered 'transcribe' for 'alt'" then
+         "registered 'transcribe' for 'super+/'", in THAT order, and no second
+         unregister after the register.
+4. Repeat with Transcribe → Alt (reverse direction) and with Ctrl+Shift+Space → Super+,
+   (post-process binding) — first press must work each time.
+```
+Negative check (old build): step 2 does nothing; step 3 shows only the
+sink "adopted as external" line and `changed to 'super+/'`. Note the
+installed app (pids 2437579 / 2437668) is the OLD binary — never
+restarted or signalled, per the rules.
+
+### Coordination notes
+Two other agents were editing `core/src/service/*`, `actions.rs`,
+`commands/history.rs`, `managers/history.rs`, `tests/service_m3.rs` in the
+same tree throughout; their tree was transiently uncompilable several
+times (never in `shortcut/`). To gate deterministically I used a detached
+worktree at `2afe041` + only my two files (now removed). `/tmp` is a 16 GB
+tmpfs — my isolated target briefly filled it; cleaned (13.8 GB via `cargo
+clean`), then re-used the shared `core/target`. Not done, by scope: the
+optional resume-skip optimisation; the hex-shaped `rebind` backend command
+(trace §7 follow-up); a listener-level health probe (S7).
+
 ## C1+D2 fix agent log
 
 Scope: the two release-blocking silent-failure bugs from

@@ -1543,3 +1543,77 @@ CI mac compile gate observation.
   key-spam rotates it in ~5 min. serve log: voxix-serve.log (different format/timestamps).
 - keyd was deployed earlier (leftalt=leftcontrol) but not running as of this entry.
 - Live pids at this entry: GUI 254879, daemon 196993, Vite 254034.
+
+## Hex paste adoption agent log (2026-12-02, resumed session)
+
+Completed the work the aborted implementer session began (it died from an
+internal error after ~73 messages with nothing committed; its step-0
+discovery — Shift+Insert typing uppercase V because `Key::Other(0x76)` was
+keysym 'v', not XK_Insert — landed separately as `805e397`, which this
+session acknowledges as step 0 and builds on).
+
+Executed `_PLAN_hex_paste_adoption.md` §4 steps 1–9 verbatim (9 commits,
+exact titles):
+
+1. `051304e` wtype keymap padding — `wtype_chord_args` (U2460.. placeholders
+   per evdev code below the key, VoidSymbol tail; CtrlV/CtrlShiftV pad to 47,
+   ShiftInsert to 110 as a voxix extension of hex's fix).
+2. `56cba00` modifier-release wait — X11 query_pointer poll (Shift|Ctrl|Mod1|
+   Mod4, 20ms interval, 2s cap warn-and-proceed), Wayland skip-with-debug
+   (voxix-keys has no held-state API; documented coordinated follow-up).
+   x11rb 0.13 added as a direct Linux dep (version enigo already pulls).
+3. `c2ddc04` copied_only semantics — every chord Err returns before restore;
+   `chord_failure_message` ("Copied to clipboard — press {shortcut}…");
+   ENIGO_UNAVAILABLE sentinel kept verbatim for actions.rs's accessibility
+   mapping. `should_restore_clipboard` re-purposed (signature change to the
+   read-back guard form, per plan §2.1).
+4. `5363a3e` external-change restore guard — read-back (xclip/xsel on X11,
+   arboard data-control on Wayland) after the unchanged after-delay floors;
+   stand-down + debug log on external copy; untrusted read falls back to
+   unconditional restore (silent-safe).
+5. `9c485b6` macOS pre-flight — `keystroke_preflight_refusal` refuses only on
+   explicit Denied BEFORE any clipboard touch; NotDetermined passes (hex
+   :517-523 rule). Backend emit tagging ("refused:"/"kept:") in actions.rs.
+6. `9b215d4` Windows foreground targeting — pure `windows_classify.rs`
+   (Shell/RemoteDesktop/JavaApp/Normal, tables from hex) wired into BOTH
+   paste paths: reliable path (shell no-chord + kept toast, RDP 400ms,
+   java CtrlShiftV→CtrlV, sequence re-check before injection, rejection flips
+   the transaction to keep-transcript via Mutex<bool> preserve flag), legacy
+   path (adjust_legacy_paste). Harness caught a real API drift
+   (QueryFullProcessImageNameW needs PROCESS_NAME_WIN32 + PWSTR in windows
+   0.61.3) — fixed before commit.
+7. `8c9b505` Windows history exclusion — `write_text_excluding_history`
+   (ExcludeClipboardContentFromMonitorProcessing=1 + CanIncludeInClipboard-
+   History=0 + CanUploadToCloudClipboard=0, hex #851 chain); legacy transcript
+   write replaced (arboard fallback), publish step sources the shared table.
+   Restore/snapshot writes stay unmarked.
+8. `e78e3e5` macOS paced typing — pure `macos_classify.rs` (RDP bundles →
+   Paced; Burst stubbed off pending a Chromium-race probe); NSWorkspace
+   frontmost read + per-char enigo typing with focus watch, multi-line and
+   Secure-Input refusals before any typing; clipboard untouched for RDP.
+9. `81fe9f4` UI semantics — paste-error listener classifies the backend tag:
+   refused → sticky toast, kept → warning-grade, plain → historical shape;
+   voxix.paste.* i18n keys in all 24 locales. VoxixApp.tsx + en locale are
+   shared-edit surfaces with the parallel UI agent: staged surgically via
+   git update-index against HEAD-derived blobs so the commit carries only
+   the paste hunks.
+
+Compile gates: full-core `--target aarch64-apple-darwin` still dies in
+objc2-exception-helper's ObjC build on this Linux host (pre-existing, needs
+a mac toolchain); the mac slices (steps 5, 8) were compile-checked 0-errors
+via standalone crate harnesses on that target (/tmp/opencode/macos-gate-step5,
+macos-gate-step8) — CI's macos-26 build remains the authoritative mac gate.
+Full-core `--target x86_64-pc-windows-msvc` dies in ring/ort-sys/
+transcribe-cpp-sys native builds (no MSVC/CMake on Linux; pre-existing);
+step 6/7 slices compile-checked 0-errors via a standalone harness on that
+target (/tmp/opencode/windows-gate-step6, exact windows-crate feature set
+from core/Cargo.toml). Zero Windows-side and zero macOS-side runtime
+verification — the live checks in plan §7 are owed to the user.
+
+Final gates (verbatim, tree at 81fe9f4): cargo test -p voxix = 352 lib +
+1/13/11/16/5 integration, 0 failed; voxix-keys 83+6, 0 failed; cargo check
+18 lib warnings (0 new), 0 errors; cargo build success; rustfmt --check
+clean on touched files; macOS harnesses 0 errors; Windows harness 0 errors;
+eslint/tsc/bun test (57 pass) + check:translations (23 languages) clean.
+Running voxix processes untouched (GUI 577509, daemon 577610 at session
+start; never signalled, never pasted into).

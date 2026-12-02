@@ -167,20 +167,45 @@ fn should_force_show_model_onboarding(app: &AppHandle) -> bool {
     }
 }
 
-/// Initialize the history manager, recovering from a corrupt history.db.
+/// Initialize the history manager, recovering from a *corrupt* history.db.
 ///
 /// `HistoryManager::new` opens (and migrates) the database; corruption makes
 /// it fail, and the previous behaviour was to `.expect(...)` inside setup,
 /// aborting the app on every launch. Instead: quarantine the corrupt files
 /// aside, retry once with a fresh database, and only if that also fails show
 /// a blocking dialog and exit cleanly — never unwind past setup.
+///
+/// Quarantine is reserved for genuine corruption (`SQLITE_CORRUPT` /
+/// `SQLITE_NOTADB`, see [`is_history_corruption`]). Any other failure — a
+/// migration error, a locked file, an I/O error — leaves the user's database
+/// exactly where it is and surfaces as a visible startup error. Treating a
+/// migration error as corruption silently renamed away the user's entire
+/// history (B1): the daemon could hand the GUI a full-schema table at
+/// `user_version=0`, the GUI's `ALTER TABLE … ADD COLUMN` failed with
+/// "duplicate column name", and the "recovery" destroyed the data it was
+/// meant to save.
 fn initialize_history_manager(app_handle: &AppHandle) -> Arc<HistoryManager> {
     match HistoryManager::new(app_handle) {
         Ok(manager) => Arc::new(manager),
         Err(first_err) => {
+            if !is_history_corruption(&first_err) {
+                fatal_history_error(
+                    app_handle,
+                    &format!(
+                        "voxix could not open or migrate its history database.\n\n\
+                         {}\n\n\
+                         The database was left untouched (it is not corrupt, so it \
+                         was not quarantined). Another voxix process may hold a \
+                         newer schema, or the file may be locked. See the log for \
+                         details.\n\n\
+                         The application will now exit.",
+                        first_err
+                    ),
+                );
+            }
             log::error!(
-                "Failed to initialize history manager: {first_err}. \
-                 Quarantining corrupt history database and retrying."
+                "History database is corrupt: {first_err}. \
+                 Quarantining it and retrying with a fresh database."
             );
             quarantine_history_db(app_handle);
             match HistoryManager::new(app_handle) {
@@ -192,18 +217,168 @@ fn initialize_history_manager(app_handle: &AppHandle) -> Arc<HistoryManager> {
                          After quarantining the corrupt database: {retry_err}\n\n\
                          The application will now exit."
                     );
-                    eprintln!("fatal: {message}");
-                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-                    let _ = app_handle
-                        .dialog()
-                        .message(&message)
-                        .title("voxix — History database error")
-                        .kind(MessageDialogKind::Error)
-                        .blocking_show();
-                    std::process::exit(1);
+                    fatal_history_error(app_handle, &message);
                 }
             }
         }
+    }
+}
+
+/// Show a blocking error dialog with `message`, log it, and exit. Shared by
+/// both non-recoverable history-database paths so neither unwinds past setup.
+fn fatal_history_error(app_handle: &AppHandle, message: &str) -> ! {
+    log::error!("fatal history database error: {message}");
+    eprintln!("fatal: {message}");
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    let _ = app_handle
+        .dialog()
+        .message(message)
+        .title("voxix — History database error")
+        .kind(MessageDialogKind::Error)
+        .blocking_show();
+    std::process::exit(1)
+}
+
+/// Whether a history-database open/migrate failure means the *file itself* is
+/// corrupt — `SQLITE_CORRUPT` (11) or `SQLITE_NOTADB` (26) — as opposed to a
+/// healthy file the schema of which this build cannot migrate.
+///
+/// Walks the whole error chain: `HistoryManager::new` wraps
+/// `rusqlite_migration::Error`, whose `source()` is the underlying
+/// `rusqlite::Error`, and either layer may carry the SQLite failure code. Only
+/// these two codes justify renaming away the user's data; everything in the
+/// `SQLITE_ERROR` family ("duplicate column name", "no such table"), busy,
+/// read-only, and I/O errors must propagate as a visible error instead.
+pub(crate) fn is_history_corruption(err: &anyhow::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(current) = source {
+        if let Some(rusqlite::Error::SqliteFailure(ffi, _)) =
+            current.downcast_ref::<rusqlite::Error>()
+        {
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) {
+                return true;
+            }
+        }
+        if let Some(rusqlite_migration::Error::RusqliteError { err, .. }) =
+            current.downcast_ref::<rusqlite_migration::Error>()
+        {
+            if let rusqlite::Error::SqliteFailure(ffi, _) = err {
+                if matches!(
+                    ffi.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                ) {
+                    return true;
+                }
+            }
+        }
+        source = current.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod history_init_tests {
+    use super::is_history_corruption;
+    use rusqlite_migration::Migrations;
+
+    /// Reproduce the GUI's own migration (`HistoryManager::init_database`) on
+    /// an existing file and return the error, if it fails.
+    fn run_gui_migrations(db: &std::path::Path) -> Result<(), anyhow::Error> {
+        let mut conn = rusqlite::Connection::open(db)?;
+        Migrations::new(crate::managers::history::MIGRATIONS.to_vec()).to_latest(&mut conn)?;
+        Ok(())
+    }
+
+    /// The documented daemon-first install (systemd unit up before the GUI
+    /// ever ran): the daemon creates the full 11-column table at
+    /// `user_version=0`. The GUI's migration then fails on "duplicate column".
+    /// Invariant (B1): that is a schema conflict, not corruption — the GUI
+    /// must raise it as a visible error and must NOT quarantine the file.
+    #[test]
+    fn daemon_first_schema_is_not_treated_as_corruption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        let conn = rusqlite::Connection::open(&db).expect("open");
+        // Exactly what `service::audio_record::save_gui_history_entry` creates.
+        crate::service::audio_record::save_gui_history_entry(
+            dir.path(),
+            "voxix-1.wav",
+            "hi",
+            None,
+            None,
+        )
+        .expect("daemon writes into a fresh db");
+        drop(conn);
+
+        let err = run_gui_migrations(&db).expect_err("daemon-first schema conflicts with M2");
+
+        assert!(
+            !is_history_corruption(&err),
+            "a migration error must never be classified as corruption: {err:#}"
+        );
+        // The message names the schema conflict so the user can act on it.
+        let text = format!("{err:#}");
+        assert!(text.contains("duplicate column name"), "{text}");
+        assert!(text.contains("ALTER TABLE transcription_history"), "{text}");
+    }
+
+    /// A genuinely corrupt file is still corruption: `SQLITE_NOTADB` for
+    /// garbage bytes (the exact bytes a truncated/interrupted write leaves).
+    #[test]
+    fn garbage_file_is_corruption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        std::fs::write(&db, b"this is not a database at all, just garbage bytes")
+            .expect("write garbage");
+
+        let err = run_gui_migrations(&db).expect_err("garbage is not a database");
+        assert!(
+            is_history_corruption(&err),
+            "SQLITE_NOTADB must still be classified as corruption: {err:#}"
+        );
+    }
+
+    /// An empty (zero-byte) file is what a fresh `Connection::open` leaves
+    /// before any DDL; SQLite treats it as a brand-new database. The GUI must
+    /// migrate it normally, so this is neither an error nor corruption.
+    #[test]
+    fn empty_file_migrates_cleanly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        std::fs::write(&db, b"").expect("write empty");
+        run_gui_migrations(&db).expect("an empty file is a valid new database");
+    }
+
+    /// Other SQLite failure codes must not be mistaken for corruption. Built
+    /// directly so the test pins the code→verdict mapping, independent of
+    /// whether a given failure can be reproduced on this host.
+    #[test]
+    fn only_corrupt_and_notadb_are_corruption() {
+        use rusqlite::{ffi::Error as FfiError, Error as SqliteError};
+        let corruption = |code| {
+            let e: anyhow::Error = SqliteError::SqliteFailure(FfiError::new(code), None).into();
+            is_history_corruption(&e)
+        };
+        assert!(corruption(rusqlite::ffi::SQLITE_CORRUPT));
+        assert!(corruption(rusqlite::ffi::SQLITE_NOTADB));
+        // SQLITE_ERROR (1): the "duplicate column name" family — the B1 case.
+        assert!(!corruption(rusqlite::ffi::SQLITE_ERROR));
+        assert!(!corruption(rusqlite::ffi::SQLITE_BUSY));
+        assert!(!corruption(rusqlite::ffi::SQLITE_READONLY));
+        assert!(!corruption(rusqlite::ffi::SQLITE_CANTOPEN));
+        assert!(!corruption(rusqlite::ffi::SQLITE_IOERR));
+    }
+
+    /// Non-SQLite errors (e.g. a plain I/O error wrapped by anyhow) are never
+    /// corruption.
+    #[test]
+    fn io_error_is_not_corruption() {
+        let e: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "x").into();
+        assert!(!is_history_corruption(&e));
     }
 }
 

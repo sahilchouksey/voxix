@@ -124,10 +124,8 @@ export const HotkeySinkSection = () => {
     ? `${info.distro_id}${info.distro_like ? ` (${info.distro_like})` : ""}`
     : null;
   const status = sinkStatus(info);
-  const needsManualSetup =
-    info.sink_kind !== "x11-native" && !info.sink_active;
-  const canManageHyprland =
-    info.sink_kind === "hyprland" && info.can_apply;
+  const needsManualSetup = info.sink_kind !== "x11-native" && !info.sink_active;
+  const canManageHyprland = info.sink_kind === "hyprland" && info.can_apply;
 
   const footer =
     info.sink_kind === "hyprland"

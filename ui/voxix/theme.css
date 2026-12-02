@@ -1574,7 +1574,6 @@ body,
   display: block;
 }
 
-
 /* Sole-hero rule: while the intro runs (draw + the whole dock flight) the
    panel is FULLY hidden — the VX is the only thing on screen. The shell
    drops data-intro-masked on the real end of the morph (transitionend), so
@@ -1762,7 +1761,6 @@ body,
   background: var(--border-soft);
   color: var(--text);
 }
-
 
 /* Narrower flow panels (downloading / verifying / failed / ready). */
 .voxix-onboarding-panel[data-flow="true"] {

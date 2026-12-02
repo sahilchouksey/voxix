@@ -20,9 +20,7 @@ export const Group = ({
         style={{ display: "flex", alignItems: "center", gap: 6 }}
       >
         {icon && (
-          <span
-            style={{ display: "inline-flex", color: "var(--text-dim)" }}
-          >
+          <span style={{ display: "inline-flex", color: "var(--text-dim)" }}>
             {icon}
           </span>
         )}
@@ -57,7 +55,10 @@ export const Row = ({
   stack?: boolean;
 }) =>
   stack ? (
-    <div className="voxix-row" style={{ flexDirection: "column", alignItems: "flex-start" }}>
+    <div
+      className="voxix-row"
+      style={{ flexDirection: "column", alignItems: "flex-start" }}
+    >
       {icon && <div className="voxix-icon-col">{icon}</div>}
       <div style={{ flex: 1, minWidth: 0, width: "100%" }}>
         <div
@@ -74,9 +75,7 @@ export const Row = ({
           </div>
         )}
       </div>
-      {control && (
-        <div style={{ width: "100%", marginTop: 6 }}>{control}</div>
-      )}
+      {control && <div style={{ width: "100%", marginTop: 6 }}>{control}</div>}
     </div>
   ) : (
     <div className="voxix-row">
@@ -104,13 +103,7 @@ export const StatGrid = ({ children }: { children: ReactNode }) => (
   <div className="voxix-stat-grid">{children}</div>
 );
 
-export const Stat = ({
-  label,
-  value,
-}: {
-  label: string;
-  value: ReactNode;
-}) => (
+export const Stat = ({ label, value }: { label: string; value: ReactNode }) => (
   <div className="voxix-stat">
     <div className="voxix-stat-value">{value}</div>
     <div className="voxix-stat-label">{label}</div>

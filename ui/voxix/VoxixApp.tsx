@@ -1,10 +1,4 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast, Toaster } from "sonner";
 import { commands } from "@/bindings";
@@ -496,7 +490,8 @@ const VoxixMain = ({
       const payload = typeof e.payload === "string" ? e.payload : "";
       const refused = payload.startsWith("refused:");
       const kept = payload.startsWith("kept:");
-      const text = refused || kept ? payload.slice(payload.indexOf(":") + 1) : payload;
+      const text =
+        refused || kept ? payload.slice(payload.indexOf(":") + 1) : payload;
       const description =
         text.trim().length > 0
           ? text

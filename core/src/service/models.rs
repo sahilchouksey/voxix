@@ -474,6 +474,13 @@ pub async fn prepare_model(State(state): State<Arc<ServiceState>>, model_id: Str
         );
     };
 
+    // Same per-process cache hazard as `put_selected` (BUG2 row C): the
+    // `is_downloaded` gate below must see an artifact the GUI installed after
+    // this process started, or an installed model gets a non-retryable
+    // `model_not_ready`. After the CAS so a refused `prepare-busy` pays no
+    // disk probe.
+    state.engine.refresh_model_status();
+
     let Some(info) = state.engine.model_info(&model_id) else {
         return error_response(
             StatusCode::NOT_FOUND,

@@ -252,6 +252,11 @@ pub async fn download_model(
     Path(id): Path<String>,
 ) -> Response {
     let id = crate::service::routes::decode_model_id(&id);
+    // `is_downloaded` is a per-process cache; the GUI may have installed this
+    // model after the daemon built its registry. Re-derive before branching so
+    // an installed model answers 200 `completed` instead of a spurious 202
+    // (BUG2 row D).
+    state.engine.refresh_model_status();
     let Some(info) = state.engine.model_info(&id) else {
         return error_response(
             StatusCode::NOT_FOUND,
@@ -364,6 +369,11 @@ pub async fn put_selected(
         }
     };
     let model_id = request.model_id;
+
+    // Same per-process cache hazard as `download_model` (BUG2 row C): the
+    // `is_downloaded` gate below must see an artifact the GUI installed after
+    // this process started, or an installed model gets a false 409.
+    state.engine.refresh_model_status();
 
     // 409 during inference (§5: "409 during inference").
     if state.inference.available_permits() == 0 {

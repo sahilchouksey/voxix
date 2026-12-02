@@ -36,6 +36,15 @@ fn lock_enigo(state: &EnigoState) -> Result<std::sync::MutexGuard<'_, Enigo>, St
 /// this to keep the transcription on the clipboard instead of restoring over it.
 pub(crate) const ENIGO_UNAVAILABLE: &str = "Enigo is not initialized";
 
+/// macOS keystroke-posting refusal, raised BEFORE anything touches the
+/// clipboard: macOS 27.3+ silently drops ⌘V from a process without the
+/// posting grant, which would otherwise look like a paste that landed while
+/// the clipboard was already clobbered (hex POST_EVENT_REFUSED ordering,
+/// src/paste/macos.rs:276-283, :44-52). The transcript never reaches the
+/// pasteboard, so the refusal says exactly that. Emitted with the
+/// "refused:" tag so the UI shows it sticky (item 11).
+pub(crate) const MACOS_POST_EVENT_REFUSED: &str = "macOS isn't letting voxix paste. Grant voxix the keystroke-posting permission in System Settings → Privacy & Security, then restart voxix. The transcription was not copied to the clipboard.";
+
 /// Makes sure the managed Enigo state exists. The frontend initializes Enigo
 /// once at mount; if that failed (e.g. the Accessibility permission had not been
 /// granted yet) a later grant would otherwise only take effect after an app
@@ -102,6 +111,22 @@ fn should_restore_clipboard(
 /// restore in the common no-external-change case (plan §2.1, item 4).
 fn read_back_trusted(current: &Result<String, ()>) -> bool {
     matches!(current, Ok(text) if !text.is_empty())
+}
+
+/// Refusal decision for the macOS paste pre-flight (hex
+/// ensure_keystroke_access pattern, src/paste/macos.rs:276-283 + :517-523):/// only an explicit Denied refuses. NotDetermined must never block — a stale
+/// or missing read would otherwise gate every paste; hex applies the same
+/// rule (below the 27.3 split nothing changes). Granted passes. Returns the
+/// refusal text when the paste must not touch the clipboard.
+#[cfg(target_os = "macos")]
+fn keystroke_preflight_refusal(
+    event_posting: crate::macos_permissions::MacosGrant,
+) -> Option<String> {
+    match event_posting {
+        crate::macos_permissions::MacosGrant::Denied => Some(MACOS_POST_EVENT_REFUSED.to_string()),
+        crate::macos_permissions::MacosGrant::Granted => None,
+        crate::macos_permissions::MacosGrant::NotDetermined => None,
+    }
 }
 
 /// Actionable failure text: the transcript is on the clipboard, the chord
@@ -234,7 +259,22 @@ fn paste_via_clipboard(
         result
     };
 
-    #[cfg(not(target_os = "linux"))]
+    // Windows: the transcript write replaces the plain arboard write with
+    // the exclusion-marked raw write (hex #851, item 8) — Win+V history and
+    // cloud sync must not record the transcription. Failure degrades to the
+    // arboard write (the paste itself still proceeds; only the exclusion
+    // marking is lost).
+    #[cfg(target_os = "windows")]
+    let write_result = unsafe {
+        crate::paste_tx::windows::write_text_excluding_history(text).or_else(|e| {
+            log::warn!("Exclusion-marked transcript write failed ({e}); writing unmarked");
+            clipboard
+                .write_text(text)
+                .map_err(|we| format!("Failed to write to clipboard: {we}"))
+        })
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let write_result = clipboard
         .write_text(text)
         .map_err(|e| format!("Failed to write to clipboard: {}", e));
@@ -1447,6 +1487,18 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
             settings.typing_tool,
         ),
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
+            // macOS pre-flight (hex ensure_keystroke_access ordering,
+            // src/paste/macos.rs:281): refuse BEFORE the clipboard is
+            // touched, so a posting-permission refusal never leaves the
+            // transcript on the pasteboard nor clobbers the user's content.
+            // Only an explicit Denied refuses; NotDetermined passes (a stale
+            // preflight must not block, hex :517-523).
+            #[cfg(target_os = "macos")]
+            if let Some(refusal) = keystroke_preflight_refusal(
+                crate::macos_permissions::macos_permission_status().event_posting,
+            ) {
+                return Err(refusal);
+            }
             // Debug-gated receipt-sequenced paste (#502): restore the clipboard
             // after the target actually reads the transcript, not on a timer.
             // On success it fully handles the paste (including auto-submit and
@@ -1484,6 +1536,18 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                     }
                 }
             }
+            // Windows legacy path: apply the same foreground rules as the
+            // reliable path (cfg-gated; classification is pure and tested on
+            // every OS). Shell → no chord, transcript stays; RDP → longer
+            // pre-paste delay.
+            #[cfg(target_os = "windows")]
+            let (paste_method, paste_delay_ms) =
+                crate::paste_tx::windows_classify::adjust_legacy_paste(
+                    &app_handle,
+                    paste_method,
+                    paste_delay_ms,
+                    &text,
+                );
             paste_via_clipboard(
                 &text,
                 &app_handle,
@@ -1883,6 +1947,33 @@ mod tests {
             !text.contains("No paste-chord tool"),
             "must not claim the tool is missing: {text}"
         );
+    }
+
+    // ==================================================================
+    // macOS keystroke pre-flight trichotomy (hex ensure_keystroke_access)
+    // ==================================================================
+
+    /// Only an explicit Denied refuses; a stale NotDetermined must never
+    /// block a paste (hex :517-523) and Granted passes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keystroke_preflight_refuses_only_on_denied() {
+        use crate::macos_permissions::MacosGrant;
+        assert_eq!(
+            keystroke_preflight_refusal(MacosGrant::Denied),
+            Some(MACOS_POST_EVENT_REFUSED.to_string())
+        );
+        assert_eq!(keystroke_preflight_refusal(MacosGrant::Granted), None);
+        assert_eq!(keystroke_preflight_refusal(MacosGrant::NotDetermined), None);
+    }
+
+    /// The refusal text must say the clipboard was never touched — the whole
+    /// point of refusing before the write (hex's ordering, :281).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_refusal_names_settings_and_says_clipboard_untouched() {
+        assert!(MACOS_POST_EVENT_REFUSED.contains("Privacy & Security"));
+        assert!(MACOS_POST_EVENT_REFUSED.contains("not copied to the clipboard"));
     }
 
     // ==================================================================

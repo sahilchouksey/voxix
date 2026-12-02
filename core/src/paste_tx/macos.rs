@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use log::{error, info};
+use log::{error, info, warn};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
@@ -24,7 +24,7 @@ use objc2_foundation::{NSArray, NSInteger, NSObject, NSString};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
-use super::{evaluate, send_chord, TxState, WaitDecision};
+use super::{evaluate, macos_classify, send_chord, TxState, WaitDecision};
 use crate::clipboard::send_return_key;
 use crate::input::EnigoState;
 use crate::settings::{AutoSubmitKey, ClipboardHandling, PasteMethod};
@@ -253,6 +253,66 @@ fn spawn_waiter(pending: Arc<Mutex<MacPending>>, app_handle: AppHandle) {
     });
 }
 
+/// A paced-typing attempt refused because Secure Input is active: typed
+/// characters are not recoverable to the clipboard once typed, so the paste
+/// falls back to the chord path (which the caller's kept-transcript handling
+/// covers). Sentinels the UI's kept-tag classification can extend to later.
+const SECURE_INPUT_TYPED_PASTE_REFUSED: &str = "Secure Input is active; voxix will not type per character into the frontmost app. The transcription stays available through the regular paste path.";
+
+/// The frontmost application's bundle identifier, as a paste reads it before
+/// choosing an insertion path the app can accept (hex frontmost_bundle_id,
+/// src/dictation/context.rs:557-564).
+fn frontmost_bundle_id() -> Option<String> {
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|app| app.bundleIdentifier().map(|id| id.to_string()))
+}
+
+/// Types `text` per character at hex's pacing (PACED_TYPING_GAP 4ms between
+/// groups, lead-in 50ms — src/keyboard.rs:39-44), asking `frontmost_still`
+/// before each character and stopping the moment the frontmost app changes
+/// (hex type_into_frontmost, src/paste/macos.rs:333-356): keys the user
+/// meant for another app must never land there. Uses enigo's Unicode text
+/// entry, which is layout-independent. Stops on the first per-key error.
+fn type_text_paced(text: &str, enigo: &mut enigo::Enigo) -> Result<(), String> {
+    use enigo::{Direction, Key, Keyboard};
+    use std::time::Duration;
+
+    const PACED_TYPING_LEAD_IN: Duration = Duration::from_millis(50);
+    const PACED_TYPING_GAP: Duration = Duration::from_millis(4);
+
+    let frontmost_still = || match frontmost_bundle_id() {
+        Some(bundle) => macos_classify::is_remote_desktop_client(&bundle),
+        None => false,
+    };
+
+    if !frontmost_still() {
+        return Err("frontmost app changed before typing began".to_string());
+    }
+    std::thread::sleep(PACED_TYPING_LEAD_IN);
+    for character in text.chars() {
+        if !frontmost_still() {
+            log::warn!("stopped typing: another app is in front");
+            return Err("typing stopped: the frontmost app changed mid-paste".to_string());
+        }
+        enigo
+            .key(Key::Unicode(character), Direction::Press)
+            .map_err(|e| format!("Failed to type character: {e}"))?;
+        enigo
+            .key(Key::Unicode(character), Direction::Release)
+            .map_err(|e| format!("Failed to release typed character: {e}"))?;
+        std::thread::sleep(PACED_TYPING_GAP);
+    }
+    Ok(())
+}
+
+#[allow(clippy::diverging_sub_expression)]
+fn debug_unreachable_burst() {
+    // Burst is stubbed off (see run); this exists so the arm compiles with
+    // an explicit name rather than silently vanishing.
+    unreachable!("Burst typing is stubbed off until a Chromium-race probe exists");
+}
+
 pub(super) fn run(
     text: &str,
     app_handle: &AppHandle,
@@ -262,6 +322,41 @@ pub(super) fn run(
     auto_submit_key: AutoSubmitKey,
     clipboard_handling: ClipboardHandling,
 ) -> Result<(), String> {
+    // App-specific delivery (hex typing_for_frontmost ordering,
+    // src/paste/macos.rs:296-311): the frontmost bundle decides BEFORE the
+    // clipboard is touched, so a remote-desktop client never gets a
+    // clipboard write that could race its async forward.
+    let bundle_id = frontmost_bundle_id();
+    let typing = macos_classify::typing_for_bundle(bundle_id.as_deref(), false);
+    match typing {
+        macos_classify::TypingChoice::Paced => {
+            if !macos_classify::paced_typing_accepts(text) {
+                let message = "This app requires typing; cannot type line breaks. The transcription is in the app's input if it landed, or re-dictate without line breaks.";
+                warn!("[reliable-paste] {message}");
+                return Err(message.to_string());
+            }
+            // Secure input would swallow (or worse, misdirect) synthesized
+            // per-character keys and they are NOT recoverable to the
+            // clipboard once typed: refuse to type and fall back to the
+            // chord path with kept-transcript semantics (plan §5, macOS
+            // Secure Input row).
+            if crate::secure_input::is_enabled_now() {
+                return Err(SECURE_INPUT_TYPED_PASTE_REFUSED.to_string());
+            }
+            info!("[reliable-paste] remote-desktop client in front; typing per character");
+            type_text_paced(text, enigo)?;
+            return Ok(());
+        }
+        macos_classify::TypingChoice::Burst => {
+            // Chromium clipboard-race Burst needs a running-Chromium probe
+            // that is not verifiable here (plan §2.4): typing_for_bundle's
+            // probe argument is stubbed false, so this arm is currently
+            // unreachable — an honest no-op until the probe exists.
+            debug_unreachable_burst();
+        }
+        macos_classify::TypingChoice::None => {}
+    }
+
     // Settle any previous transaction first so the snapshot below captures the
     // user's original clipboard, not the previous transcript.
     flush_pending(app_handle, enigo);

@@ -716,8 +716,14 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), ShortcutInitError> {
 }
 
 /// Register the cancel shortcut (called when recording starts)
+///
+/// No-op on Linux: dynamic cancel-shortcut registration is disabled there
+/// due to instability, and the `cancel` binding is deliberately NOT shown
+/// in the UI on any platform (Settings renders only the `transcribe`
+/// recorder), so no user-facing control depends on it. Cancellation on
+/// Linux goes through the tray "Cancel" action and
+/// `utils::cancel_current_operation`.
 pub fn register_cancel_shortcut(app: &AppHandle) {
-    // Disabled on Linux due to instability
     #[cfg(target_os = "linux")]
     {
         let _ = app;

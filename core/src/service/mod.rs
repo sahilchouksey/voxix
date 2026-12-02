@@ -486,6 +486,32 @@ mod stderr_logger_tests {
         assert!(!filter.matches(&engine_debug));
     }
 
+    /// The daemon filter shares the GUI's default noise directives: the
+    /// `ort::lifetime` TRACE firehose is silenced unless the user's RUST_LOG
+    /// explicitly re-enables it. Built exactly as `build_daemon_filter` does
+    /// (defaults first, then the spec), without touching the env.
+    #[test]
+    fn daemon_filter_silences_ort_lifetime_by_default_and_honors_rust_log() {
+        let ort_trace = log::Record::builder()
+            .level(log::Level::Trace)
+            .target("ort::lifetime")
+            .args(format_args!("+NEW Value"))
+            .build();
+        let svc_info = log::Record::builder()
+            .level(log::Level::Info)
+            .target("service::engine")
+            .args(format_args!("ready"))
+            .build();
+
+        let quiet = crate::build_filter_for(None, log::LevelFilter::Trace);
+        assert!(!quiet.matches(&ort_trace), "off by default");
+        assert!(quiet.matches(&svc_info), "other targets unaffected");
+
+        let loud =
+            crate::build_filter_for(Some("trace,ort::lifetime=trace"), log::LevelFilter::Info);
+        assert!(loud.matches(&ort_trace), "RUST_LOG overrides the default");
+    }
+
     /// The sink must never panic the worker thread a `log::error!` fires
     /// on, and a record with an embedded newline stays one pumped line
     /// (folded, so the GUI's line-based pump keeps the level tag attached).
@@ -585,12 +611,14 @@ mod stderr_logger_tests {
 /// unreadable settings fall back to info.
 fn build_daemon_filter(data_dir: &std::path::Path) -> env_filter::Filter {
     let mut builder = env_filter::Builder::new();
+    // Default noise silencing first, so the user's RUST_LOG can override it.
+    crate::apply_quiet_log_targets(&mut builder);
 
     match std::env::var("RUST_LOG") {
         Ok(spec) if !spec.trim().is_empty() => {
-            if let Err(err) = builder.try_parse(&spec) {
+            if builder.try_parse(&spec).is_err() {
                 eprintln!(
-                    "warning: ignoring invalid RUST_LOG value '{spec}': {err}. Falling back to info-level logging"
+                    "warning: ignoring invalid RUST_LOG value '{spec}'. Falling back to info-level logging"
                 );
                 builder.filter_level(log::LevelFilter::Info);
             } else if rust_log_has_no_level_directive(&spec) {

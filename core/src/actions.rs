@@ -445,7 +445,9 @@ pub(crate) struct ProcessedTranscription {
 
 /// Apply user-configured text transforms to transcription output.
 /// Mirrors the TypeScript `applyTransforms` in `ui/voxix/TransformsTab.tsx`.
-fn apply_transforms(text: &str, settings: &AppSettings) -> String {
+/// `pub(crate)` so the history-retry regression test can drive the real
+/// transform pipeline.
+pub(crate) fn apply_transforms(text: &str, settings: &AppSettings) -> String {
     let mut out = text.to_string();
 
     // Word removals (whole-word regex, case-insensitive)

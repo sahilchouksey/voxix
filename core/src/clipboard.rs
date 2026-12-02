@@ -50,11 +50,82 @@ fn ensure_enigo(app_handle: &AppHandle) {
     }
 }
 
-/// Whether the previous clipboard contents should be restored after a paste
-/// chord attempt. A missing input backend must keep the transcription on the
-/// clipboard; every other outcome preserves the historical restore behavior.
-fn should_restore_clipboard(chord_result: &Result<(), String>) -> bool {
-    !matches!(chord_result, Err(e) if e == ENIGO_UNAVAILABLE)
+/// Whether `err` came from the clipboard-chord path (which leaves the
+/// transcript on the clipboard by design now). Direct typing and external
+/// scripts fail without touching the clipboard — their errors need no
+/// "press Ctrl+V" suffix.
+fn paste_via_clipboard_failed_with_chord_error(err: &str) -> bool {
+    // The chord-path failures are exactly: ENIGO_UNAVAILABLE (kept verbatim),
+    // "Unsupported paste method", and the per-tool failure strings of the
+    // chord senders (wtype/dotool/ydotool/xdotool/enigo). Match by the
+    // tool-error shape rather than string-cataloging every message.
+    err == ENIGO_UNAVAILABLE
+        || err == "Unsupported paste method"
+        || err == "Invalid paste method for clipboard paste"
+        || err.starts_with("Failed to lock Enigo")
+        || [
+            "wtype failed",
+            "Failed to execute wtype",
+            "dotool failed",
+            "Failed to spawn dotool",
+            "Failed to write to dotool stdin",
+            "Failed to wait for dotool",
+            "Failed to execute dotool",
+            "ydotool failed",
+            "Failed to execute ydotool",
+            "xdotool failed",
+            "Failed to execute xdotool",
+        ]
+        .iter()
+        .any(|prefix| err.starts_with(prefix))
+}
+
+/// Whether the saved clipboard should be written back now. Hex semantics
+/// (src/paste/clipboard_restore.rs:20-27): restore only if the clipboard
+/// still holds what we pasted; if the user copied something during the
+/// window, stand down and leave their copy. With nothing saved (empty or
+/// unreadable pre-paste clipboard) there is nothing to restore — hex's
+/// NothingToRestore — so the transcript stays for a manual Ctrl+V; only the
+/// untrusted-read fallback in the caller restores (clears) unconditionally.
+fn should_restore_clipboard(
+    current_contents: Option<&str>,
+    our_paste: &str,
+    saved_text: Option<&String>,
+) -> bool {
+    saved_text.is_some() && current_contents == Some(our_paste)
+}
+
+/// Whether the post-chord read-back can be trusted for the restore guard.
+/// Errors or an empty read mean we cannot tell an external copy from a
+/// failed read; falling back to the unconditional restore (today's behavior)
+/// is the silent-safe choice — stand-down-on-read-failure would lose the
+/// restore in the common no-external-change case (plan §2.1, item 4).
+fn read_back_trusted(current: &Result<String, ()>) -> bool {
+    matches!(current, Ok(text) if !text.is_empty())
+}
+
+/// Actionable failure text: the transcript is on the clipboard, the chord
+/// didn't land, say both (hex copied_only, src/linux/paste.rs:336-350).
+fn chord_failure_message(paste_method: &PasteMethod, err: &str) -> String {
+    // ENIGO_UNAVAILABLE keeps its existing special shape: actions.rs:973
+    // maps it to the macOS-flavored accessibility copy and must keep
+    // matching on the exact sentinel.
+    if err == ENIGO_UNAVAILABLE {
+        return err.to_string();
+    }
+    let shortcut = match paste_method {
+        PasteMethod::CtrlShiftV => "Ctrl+Shift+V",
+        PasteMethod::ShiftInsert => "Shift+Insert",
+        _ => "Ctrl+V",
+    };
+    // Install hint for wtype-chord failures, hex's copied_only shape adapted
+    // to voxix's tool set: hex names the RemoteDesktop portal + wtype; voxix
+    // covers the same delivery space with dotool/ydotool as the uinput
+    // alternatives (and kwtype on KDE has no chord support).
+    let install_hint = "install wtype (wlroots compositors) or dotool/ydotool with the input group";
+    format!(
+        "Copied to clipboard — press {shortcut} to paste (automatic paste failed: {err}; {install_hint})"
+    )
 }
 
 /// Outcome of one paste attempt, decided only from observable inputs (the
@@ -196,21 +267,37 @@ fn paste_via_clipboard(
     // global modifier state when handling the key, so a sub-100ms setting
     // risks a dropped chord. macOS/Windows keep the user's exact setting.
     #[cfg(target_os = "linux")]
-    std::thread::sleep(Duration::from_millis(paste_delay_ms.max(100)));
+    {
+        // X11: wait out the user's still-held shortcut modifiers first (hex's
+        // warn-and-proceed semantics, src/linux/paste.rs:948-977). Wayland
+        // has no server modifier mask reachable here and keeps the floor.
+        if !is_wayland() {
+            match wait_modifiers_released(std::time::Instant::now() + MODIFIER_WAIT_LIMIT) {
+                WaitOutcome::Released => {}
+                WaitOutcome::TimedOut => {
+                    log::warn!("modifiers still read as held after 2s; pasting anyway")
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(paste_delay_ms.max(100)));
+    }
     #[cfg(not(target_os = "linux"))]
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
     // Send paste key combo. The chord result is captured, NOT propagated with
-    // `?`: the clipboard MUST be restored below either way, otherwise a
-    // failed chord leaves the transcript behind (and a stale-image restore
-    // undone). The error is returned after restore.
+    // `?`: the clipboard handling below depends on it either way. On any
+    // chord failure the transcription must stay on the clipboard (hex
+    // copied_only semantics, src/linux/paste.rs:336-350 + state.clear_pending()
+    // at :679-682): a restore would clobber the only copy of the user's
+    // words. The error is returned immediately; no restore runs.
     let chord_result = send_paste_chord(app_handle, paste_method);
 
     // If no input backend exists, do NOT restore: the transcription is still on
     // the clipboard and must stay there so the user can paste it manually.
-    // Every other chord outcome restores the previous clipboard as before.
-    if !should_restore_clipboard(&chord_result) {
-        log::warn!("Paste chord unavailable; keeping transcription on clipboard");
+    // Every other chord failure keeps the transcript too now (item 3): the
+    // caller maps the failure to an actionable "press Ctrl+V" message.
+    if let Err(e) = &chord_result {
+        log::warn!("Paste chord failed ({e}); keeping transcription on clipboard");
         return chord_result;
     }
 
@@ -226,6 +313,44 @@ fn paste_via_clipboard(
     #[cfg(not(target_os = "linux"))]
     let after_delay = paste_delay_after_ms;
     std::thread::sleep(Duration::from_millis(after_delay));
+
+    // Read-back guard (hex restore-guard pattern, src/paste/clipboard_restore.rs:
+    // 20-27): restore only if the clipboard still holds our paste. If the user
+    // copied something between the write and now, their copy wins — restoring
+    // would clobber it. When no read-back is available, fall back to the
+    // unconditional restore (today's behavior): external copies made during
+    // the window are only detectable via a successful read, and stand-down on
+    // read failure would lose the restore in the common case (plan §2.1).
+    #[cfg(target_os = "linux")]
+    let current_text = if is_wayland() && !is_x11_clipboard_tool_available() {
+        // No X11 read-back tool; arboard on Wayland reads through the
+        // compositor's data-control protocol when available.
+        clipboard.read_text().map_err(|_| ())
+    } else {
+        read_x11_clipboard_text()
+            .filter(|t| !t.is_empty())
+            .ok_or(())
+    };
+    #[cfg(target_os = "linux")]
+    let restore_allowed = if read_back_trusted(&current_text) {
+        let allowed = should_restore_clipboard(
+            current_text.as_deref().ok().as_deref(),
+            text,
+            saved_text.as_ref(),
+        );
+        if !allowed {
+            log::debug!("clipboard changed externally after paste; leaving it");
+        }
+        allowed
+    } else {
+        log::debug!("clipboard read-back unavailable; restoring unconditionally");
+        true
+    };
+    #[cfg(not(target_os = "linux"))]
+    let restore_allowed = true;
+    if !restore_allowed {
+        return Ok(());
+    }
 
     // Restore original clipboard content.
     // Text takes priority so this path stays identical to the previous behavior;
@@ -294,6 +419,96 @@ fn paste_via_clipboard(
         PasteOutcome::Delivered => {}
     }
     chord_result
+}
+
+/// Cap on how long the pre-chord modifier wait may run (hex
+/// MODIFIER_WAIT_LIMIT, src/linux/paste.rs:47): XWayland's modifier state
+/// goes stale while a Wayland window has focus and only a later key event
+/// clears it, so the wait must never hold a paste hostage (hex #733).
+#[cfg(target_os = "linux")]
+const MODIFIER_WAIT_LIMIT: Duration = Duration::from_secs(2);
+
+/// How the pre-chord modifier wait concluded.
+#[cfg(target_os = "linux")]
+enum WaitOutcome {
+    /// The server reports no held paste modifiers.
+    Released,
+    /// Modifiers still read as held at the deadline; the caller pastes
+    /// anyway (hex's warn-and-proceed semantics).
+    TimedOut,
+}
+
+/// Pure decision: how a poll result and elapsed deadline resolve to a wait
+/// outcome. Modifiers released → done; still held past the deadline →
+/// `TimedOut` (paste proceeds anyway); still held within the window → keep
+/// waiting (`None`, the caller's loop sleeps and re-polls).
+#[cfg(target_os = "linux")]
+fn wait_outcome(modifiers_held: bool, deadline_passed: bool) -> Option<WaitOutcome> {
+    if !modifiers_held {
+        return Some(WaitOutcome::Released);
+    }
+    if deadline_passed {
+        return Some(WaitOutcome::TimedOut);
+    }
+    None
+}
+
+/// Polls the X11 server until no paste modifier (Shift/Ctrl/Alt/Super) is
+/// still held, or the deadline passes. Reads the pointer/button mask of the
+/// root we run on via query_pointer — compositor-agnostic (hex
+/// src/linux/paste.rs:884-899, :948-977). Multi-root (Zaphod) setups only
+/// poll our own root: modifiers held on another root go unseen, which
+/// degrades to pasting after the poll — silent-safe, capped by the deadline.
+#[cfg(target_os = "linux")]
+fn wait_modifiers_released(deadline: std::time::Instant) -> WaitOutcome {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    // Shift | Control | Mod1 (Alt) | Mod4 (Super) — the paste chords' held
+    // modifiers, exactly hex's mask (src/linux/paste.rs:884-899). The X11
+    // modifier bits are fixed by the protocol (KeyButMask SHIFT=1<<0,
+    // CONTROL=1<<2, MOD1=1<<3, MOD4=1<<6).
+    const PASTE_MODIFIERS: u16 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 6;
+
+    let connection = match x11rb::connect(None) {
+        Ok((connection, _screen)) => connection,
+        Err(e) => {
+            log::debug!("modifier-release wait unavailable (no X11 connection: {e}); pasting after the hold floor");
+            return WaitOutcome::Released;
+        }
+    };
+    let root = connection
+        .setup()
+        .roots
+        .first()
+        .map(|screen| screen.root)
+        .expect("X11 setup always has at least one root");
+
+    loop {
+        match connection.query_pointer(root) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => {
+                    let held = u32::from(reply.mask) & u32::from(PASTE_MODIFIERS) != 0;
+                    if let Some(outcome) = wait_outcome(held, std::time::Instant::now() >= deadline)
+                    {
+                        return outcome;
+                    }
+                }
+                Err(e) => {
+                    log::debug!("modifier mask query failed ({e}); pasting after the hold floor");
+                    return WaitOutcome::Released;
+                }
+            },
+            Err(e) => {
+                log::debug!("query_pointer request failed ({e}); pasting after the hold floor");
+                return WaitOutcome::Released;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return WaitOutcome::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Sends the paste chord: native Linux tools first, enigo as fallback.
@@ -858,21 +1073,57 @@ fn wait_for_x11_clipboard_text(expected: &str, timeout_ms: u64) -> bool {
     }
 }
 
-/// Send a key combination (e.g., Ctrl+V) via wtype on Wayland.
+/// The evdev codes of the keys the paste chords press: `KEY_V` for Ctrl+V /
+/// Ctrl+Shift+V and `KEY_INSERT` for Shift+Insert.
+#[cfg(target_os = "linux")]
+const EVDEV_KEY_V: usize = 47;
+#[cfg(target_os = "linux")]
+const EVDEV_KEY_INSERT: usize = 110;
+
+/// wtype args for a paste chord, with hex's keymap padding (hex #444, #28;
+/// classification and shape from hex's `chord_keys`, src/linux/paste.rs:909-946):
+/// wtype numbers its keymap in order of first use from evdev code 1, so a
+/// bare `-k v` sends evdev 1 (Escape) and Hyprland reads Ctrl+Shift+Escape
+/// through its layout. Releasing one placeholder keysym per evdev code
+/// below the target key (U2460..) puts the key on its real evdev code; a
+/// trailing VoidSymbol press keeps GTK3's reverse keymap lookup working
+/// (hex #28 — GTK 3 skips the final keycode in its reverse lookup).
+/// Covers all three wtype chord methods: CtrlV (evdev 47), CtrlShiftV (47),
+/// ShiftInsert (Insert, evdev 110) — padding depth derives from the key's
+/// evdev code, matching hex's `chord_keys`. hex has no Insert chord, so the
+/// ShiftInsert padding (110 placeholders) is a voxix extension of the same fix.
 /// Modifiers are released explicitly (-m) so a stuck modifier cannot survive
 /// an abnormal wtype exit.
 #[cfg(target_os = "linux")]
-fn send_key_combo_via_wtype(paste_method: &PasteMethod) -> Result<(), String> {
-    let args: Vec<&str> = match paste_method {
-        PasteMethod::CtrlV => vec!["-M", "ctrl", "-k", "v", "-m", "ctrl"],
-        PasteMethod::ShiftInsert => vec!["-M", "shift", "-k", "Insert", "-m", "shift"],
-        PasteMethod::CtrlShiftV => {
-            vec![
-                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
-            ]
-        }
+fn wtype_chord_args(paste_method: &PasteMethod) -> Result<Vec<String>, String> {
+    let (key, evdev, modifiers): (&str, usize, &[&str]) = match paste_method {
+        PasteMethod::CtrlV => ("v", EVDEV_KEY_V, &["ctrl"]),
+        PasteMethod::ShiftInsert => ("Insert", EVDEV_KEY_INSERT, &["shift"]),
+        PasteMethod::CtrlShiftV => ("v", EVDEV_KEY_V, &["ctrl", "shift"]),
         _ => return Err("Unsupported paste method".into()),
     };
+
+    let mut args: Vec<String> = (0..evdev - 1)
+        .flat_map(|index| ["-p".to_owned(), format!("U{:04X}", 0x2460 + index)])
+        .collect();
+    for modifier in modifiers {
+        args.extend(["-M".to_owned(), (*modifier).to_owned()]);
+    }
+    args.extend(["-k".to_owned(), key.to_owned()]);
+    // Releases in reverse of the presses.
+    for modifier in modifiers.iter().rev() {
+        args.extend(["-m".to_owned(), (*modifier).to_owned()]);
+    }
+    // GTK 3's reverse keymap lookup skips the final keycode. Keep the key
+    // before a neutral VoidSymbol release so its shortcut remains discoverable.
+    args.extend(["-p".to_owned(), "VoidSymbol".to_owned()]);
+    Ok(args)
+}
+
+/// Send a key combination (e.g., Ctrl+V) via wtype on Wayland.
+#[cfg(target_os = "linux")]
+fn send_key_combo_via_wtype(paste_method: &PasteMethod) -> Result<(), String> {
+    let args = wtype_chord_args(paste_method)?;
 
     let output = Command::new("wtype")
         .args(&args)
@@ -1259,6 +1510,18 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         }
     }
 
+    // Any chord failure leaves the transcript on the clipboard (item 3); map
+    // the error to hex's copied_only message so the user knows the words are
+    // one Ctrl+V away (kept verbatim for the ENIGO_UNAVAILABLE sentinel,
+    // which actions.rs maps to its own accessibility copy).
+    let paste_result = paste_result.map_err(|e| {
+        if paste_via_clipboard_failed_with_chord_error(&e) {
+            chord_failure_message(&paste_method, &e)
+        } else {
+            e
+        }
+    });
+
     paste_result?;
 
     info!("Paste complete via {:?}", paste_method);
@@ -1321,14 +1584,114 @@ mod tests {
     }
 
     #[test]
-    fn restore_is_skipped_only_when_input_backend_is_unavailable() {
-        // The clipboard must only be restored when the chord actually had a
-        // chance to fire; otherwise the transcription is all the user has left.
-        assert!(should_restore_clipboard(&Ok(())));
-        assert!(should_restore_clipboard(&Err("other failure".to_string())));
-        assert!(!should_restore_clipboard(&Err(
-            ENIGO_UNAVAILABLE.to_string()
-        )));
+    fn restore_is_skipped_when_clipboard_no_longer_holds_our_paste() {
+        // Hex semantics (clipboard_restore.rs:20-27): restore only if the
+        // clipboard still holds what we pasted; a user copy made during the
+        // window must win.
+        let saved = "original".to_string();
+        assert!(should_restore_clipboard(
+            Some("our paste"),
+            "our paste",
+            Some(&saved)
+        ));
+        assert!(!should_restore_clipboard(
+            Some("user copied this"),
+            "our paste",
+            Some(&saved)
+        ));
+        // Nothing saved (clipboard was empty/unreadable pre-paste): hex's
+        // NothingToRestore — nothing to put back, so the transcript stays.
+        assert!(!should_restore_clipboard(
+            Some("our paste"),
+            "our paste",
+            None
+        ));
+    }
+
+    #[test]
+    fn read_back_failure_falls_back_to_unconditional_restore() {
+        // A failed/empty read cannot tell an external copy from a broken
+        // read: restoring (today's behavior) is the silent-safe fallback.
+        assert!(!read_back_trusted(&Err(())));
+        assert!(!read_back_trusted(&Ok(String::new())));
+        assert!(read_back_trusted(&Ok("some text".to_string())));
+    }
+
+    /// Image-only restore: the clipboard held no text pre-paste (a
+    /// screenshot), so there is nothing to restore — hex's
+    /// NothingToRestore. The transcript stays on the clipboard either way;
+    /// only an untrusted read-back falls back to the unconditional
+    /// restore/clear in the caller.
+    #[test]
+    fn image_only_save_has_nothing_to_restore() {
+        assert!(!should_restore_clipboard(
+            Some("our paste"),
+            "our paste",
+            None
+        ));
+        assert!(!should_restore_clipboard(
+            Some("user copied this"),
+            "our paste",
+            None
+        ));
+    }
+
+    #[test]
+    fn chord_failure_message_names_shortcut_and_cause() {
+        let msg = chord_failure_message(&PasteMethod::CtrlV, "wtype failed: boom");
+        assert!(
+            msg.contains("Copied to clipboard — press Ctrl+V to paste"),
+            "must name the manual shortcut: {msg}"
+        );
+        assert!(
+            msg.contains("wtype failed: boom"),
+            "must carry the cause: {msg}"
+        );
+        assert!(
+            msg.contains(
+                "install wtype (wlroots compositors) or dotool/ydotool with the input group"
+            ),
+            "must carry the install hint: {msg}"
+        );
+    }
+
+    #[test]
+    fn chord_failure_message_names_the_configured_shortcut() {
+        let msg = chord_failure_message(&PasteMethod::CtrlShiftV, "chord lost");
+        assert!(msg.contains("press Ctrl+Shift+V to paste"), "{msg}");
+        let msg = chord_failure_message(&PasteMethod::ShiftInsert, "chord lost");
+        assert!(msg.contains("press Shift+Insert to paste"), "{msg}");
+    }
+
+    #[test]
+    fn enigo_unavailable_keeps_its_sentinel_message() {
+        // actions.rs maps this exact string to the accessibility copy; the
+        // chord_failure mapping must never wrap or alter it.
+        assert_eq!(
+            chord_failure_message(&PasteMethod::CtrlV, ENIGO_UNAVAILABLE),
+            ENIGO_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn chord_error_classification_covers_chord_path_only() {
+        // Chord-path errors get the copied_only treatment.
+        assert!(paste_via_clipboard_failed_with_chord_error(
+            "wtype failed: x"
+        ));
+        assert!(paste_via_clipboard_failed_with_chord_error(
+            ENIGO_UNAVAILABLE
+        ));
+        assert!(paste_via_clipboard_failed_with_chord_error(
+            "Failed to execute ydotool: no daemon"
+        ));
+        // Direct-typing / external-script failures never touch the clipboard.
+        assert!(!paste_via_clipboard_failed_with_chord_error(
+            "kwtype only works on KDE Plasma"
+        ));
+        assert!(!paste_via_clipboard_failed_with_chord_error(
+            "External script 'x' failed with exit code Some(1)"
+        ));
     }
 
     #[test]
@@ -1520,5 +1883,152 @@ mod tests {
             !text.contains("No paste-chord tool"),
             "must not claim the tool is missing: {text}"
         );
+    }
+
+    // ==================================================================
+    // Pre-chord modifier wait (hex #733 pattern): pure decision pieces
+    // ==================================================================
+
+    /// Modifiers released before the deadline end the wait at once.
+    #[test]
+    fn modifier_wait_ends_when_modifiers_released() {
+        assert!(matches!(
+            wait_outcome(false, false),
+            Some(WaitOutcome::Released)
+        ));
+        // Released wins even at the deadline: the last poll freed them.
+        assert!(matches!(
+            wait_outcome(false, true),
+            Some(WaitOutcome::Released)
+        ));
+    }
+
+    /// Modifiers still held past the deadline produce the warn-and-proceed
+    /// outcome, never a failed paste (hex's warn-and-proceed semantics).
+    #[test]
+    fn modifier_wait_times_out_when_still_held_past_deadline() {
+        assert!(matches!(
+            wait_outcome(true, true),
+            Some(WaitOutcome::TimedOut)
+        ));
+    }
+
+    /// Modifiers held within the window keep the poll running.
+    #[test]
+    fn modifier_wait_keeps_polling_while_held_within_window() {
+        assert!(wait_outcome(true, false).is_none());
+    }
+
+    /// The X11 poll no-ops (releases the wait immediately) where there is no
+    /// X server to ask, and must never hang or panic without a display.
+    /// Runs under ENV_TEST_LOCK because x11rb reads DISPLAY at connect time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn modifier_wait_poll_fails_safe_without_x11() {
+        use crate::utils::ENV_TEST_LOCK;
+        let _lock = ENV_TEST_LOCK.lock().unwrap();
+        let saved_display = std::env::var("DISPLAY").ok();
+        std::env::remove_var("DISPLAY");
+        let outcome =
+            wait_modifiers_released(std::time::Instant::now() + Duration::from_millis(50));
+        match saved_display {
+            Some(d) => std::env::set_var("DISPLAY", d),
+            None => {}
+        }
+        assert!(matches!(outcome, WaitOutcome::Released));
+    }
+
+    // ==================================================================
+    // wtype chord args: hex's keymap padding (hex #444, #28)
+    // ==================================================================
+
+    /// The placeholder keysyms U2460.. must put the target key on its real
+    /// evdev code: one placeholder per evdev code below the key (hex pads
+    /// `0..evdev-1` placeholders for `chord_keys`).
+    #[test]
+    fn wtype_args_pad_one_placeholder_per_evdev_code_below_the_key() {
+        // Ctrl+V: evdev 47 → 46 placeholders (U2460..U248D), then the chord.
+        let args = wtype_chord_args(&PasteMethod::CtrlV).expect("CtrlV must be supported");
+        let placeholders: Vec<&String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(a, b)| a.as_str() == "-p" && b.as_str() != "VoidSymbol")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(placeholders.len(), EVDEV_KEY_V - 1);
+        assert_eq!(placeholders[0].as_str(), "U2460");
+        // Last placeholder is U2460 + 45 = U248D.
+        assert_eq!(placeholders[placeholders.len() - 1].as_str(), "U248D");
+    }
+
+    /// ShiftInsert's Insert key sits on evdev 110, so the padding must go
+    /// deeper than Ctrl+V's (110-1 placeholders — a voxix extension of hex's
+    /// fix, which has no Insert chord).
+    #[test]
+    fn wtype_args_shift_insert_pads_to_insert_evdev_code() {
+        let args =
+            wtype_chord_args(&PasteMethod::ShiftInsert).expect("ShiftInsert must be supported");
+        let placeholder_count = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(a, b)| a.as_str() == "-p" && b.as_str() != "VoidSymbol")
+            .count();
+        assert_eq!(placeholder_count, EVDEV_KEY_INSERT - 1);
+        // The chord itself is Shift+Insert.
+        assert!(args.contains(&"Insert".to_string()));
+    }
+
+    /// The chord args carry press (-M) and release (-m) modifiers in reverse
+    /// order around `-k`, and end with the GTK3-reverse-lookup VoidSymbol
+    /// press (hex #28).
+    #[test]
+    fn wtype_args_shape_press_release_and_voidsymbol_tail() {
+        let args = wtype_chord_args(&PasteMethod::CtrlV).expect("CtrlV must be supported");
+        // The chord occupies the six entries before the VoidSymbol tail.
+        let tail: Vec<&str> = args[args.len() - 8..args.len() - 2]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(tail, vec!["-M", "ctrl", "-k", "v", "-m", "ctrl"]);
+        // The very last two args are the VoidSymbol press.
+        assert_eq!(args[args.len() - 2..], ["-p", "VoidSymbol"]);
+    }
+
+    /// Ctrl+Shift+V presses ctrl and shift and releases them in reverse
+    /// (shift first, then ctrl), matching the old bare-args release order.
+    #[test]
+    fn wtype_args_ctrl_shift_v_releases_modifiers_in_reverse() {
+        let args =
+            wtype_chord_args(&PasteMethod::CtrlShiftV).expect("CtrlShiftV must be supported");
+        // From the key press to the end (excluding the VoidSymbol tail), the
+        // releases run shift, then ctrl (reverse of the press order).
+        let key_pos = args.iter().position(|a| a == "v").unwrap();
+        let press_pos = args[..key_pos].iter().rposition(|a| a == "-k").unwrap();
+        let presses: Vec<&str> = args[press_pos - 4..press_pos]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(presses, vec!["-M", "ctrl", "-M", "shift"]);
+        let releases: Vec<&str> = args[key_pos + 1..args.len() - 2]
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(releases, vec!["-m", "shift", "-m", "ctrl"]);
+    }
+
+    /// Direct/None/ExternalScript never touch the chord path; the pure arg
+    /// builder must refuse them exactly as before.
+    #[test]
+    fn wtype_args_reject_unsupported_methods() {
+        for method in [
+            PasteMethod::Direct,
+            PasteMethod::None,
+            PasteMethod::ExternalScript,
+        ] {
+            assert_eq!(
+                wtype_chord_args(&method).expect_err("must be unsupported"),
+                "Unsupported paste method"
+            );
+        }
     }
 }

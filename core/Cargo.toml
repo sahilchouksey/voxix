@@ -168,6 +168,12 @@ gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
 gtk = "0.18"
 gdk = "0.18"
 gdkx11 = "0.18"
+# Direct X11 access for the pre-chord modifier wait (hex wait_for_modifiers,
+# src/linux/paste.rs:948-977): the server's pointer/button mask via
+# query_pointer tells us whether Ctrl/Shift are still held from triggering the
+# shortcut. Version tracks what enigo already pulls in, keeping one x11rb in
+# the tree.
+x11rb = { version = "0.13", default-features = false }
 transcribe-cpp = { version = "0.1.3", default-features = false, features = [
   "dynamic-backends",
 ] }

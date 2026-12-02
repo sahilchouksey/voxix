@@ -1,7 +1,7 @@
 use crate::audio_feedback;
 use crate::audio_toolkit::audio::{list_input_devices, list_output_devices};
 use crate::managers::audio::{AudioRecordingManager, MicrophoneMode};
-use crate::settings::{get_settings, write_settings};
+use crate::settings::{get_settings, write_settings_checked};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -134,7 +134,7 @@ pub fn update_microphone_mode(app: AppHandle, always_on: bool) -> Result<(), Str
     // Update settings
     let mut settings = get_settings(&app);
     settings.always_on_microphone = always_on;
-    write_settings(&app, settings);
+    write_settings_checked(&app, settings)?;
 
     // Update the audio manager mode
     let rm = app.state::<Arc<AudioRecordingManager>>();
@@ -178,7 +178,7 @@ pub fn set_selected_microphone(app: AppHandle, device_name: String) -> Result<()
     } else {
         Some(device_name)
     };
-    write_settings(&app, settings);
+    write_settings_checked(&app, settings)?;
 
     // Update the audio manager to use the new device
     let rm = app.state::<Arc<AudioRecordingManager>>();
@@ -218,8 +218,7 @@ pub fn set_selected_output_device(app: AppHandle, device_name: String) -> Result
     } else {
         Some(device_name)
     };
-    write_settings(&app, settings);
-    Ok(())
+    write_settings_checked(&app, settings)
 }
 
 #[tauri::command]
@@ -245,6 +244,5 @@ pub fn set_clamshell_microphone(app: AppHandle, device_name: String) -> Result<(
     } else {
         Some(device_name)
     };
-    write_settings(&app, settings);
-    Ok(())
+    write_settings_checked(&app, settings)
 }

@@ -1256,6 +1256,7 @@ pub fn run(cli_args: CliArgs) {
         ))
         .manage(commands::service::ServiceTokenHolder::default())
         .manage(commands::service::ServiceDaemonChild::default())
+        .manage(settings::SettingsCacheCell::<tauri::Wry>::default())
         .manage(cli_args.clone())
         .setup(move |app| {
             specta_builder.mount_events(app);

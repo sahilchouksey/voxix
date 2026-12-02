@@ -1,6 +1,6 @@
 use crate::managers::model::{ModelInfo, ModelManager};
 use crate::managers::transcription::{ModelStateEvent, TranscriptionManager};
-use crate::settings::{get_settings, write_settings, ModelUnloadTimeout};
+use crate::settings::{get_settings, write_settings_checked, ModelUnloadTimeout};
 use log::error;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -83,7 +83,7 @@ pub async fn delete_model(
         // Clear selection and onboarding bookkeeping in one settings write so
         // the model-deleted event can never expose a half-updated state.
         clear_deleted_active_model_settings(&mut settings, &model_id);
-        write_settings(&app_handle, settings);
+        write_settings_checked(&app_handle, settings)?;
     }
 
     model_manager
@@ -123,12 +123,15 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
     let old_onboarding_completed = settings.onboarding_completed;
 
     // Persist the new selection early so the frontend sees the correct model
-    // when it reacts to events emitted by load_model.
+    // when it reacts to events emitted by load_model. A failed write must
+    // surface here: the in-memory selection is already swapped, and a lost
+    // write would make the next launch reopen onboarding for a model that is
+    // installed ("the app forgot my model").
     let mut settings = settings;
     settings.selected_model = model_id.to_string();
     settings.onboarding_completed = true;
 
-    write_settings(app, settings);
+    write_settings_checked(app, settings)?;
 
     // Skip eager loading if unload is set to "Immediately" — the model
     // will be loaded on-demand during the next transcription.
@@ -151,12 +154,16 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
         return Ok(());
     }
 
-    // Load the model. On failure, revert the persisted selection.
+    // Load the model. On failure, revert the persisted selection. The load
+    // error stays the one reported; a revert that itself fails to persist is
+    // logged (the next boot would select a model that failed to load).
     if let Err(e) = transcription_manager.load_model(model_id) {
         let mut settings = get_settings(app);
         settings.selected_model = old_model;
         settings.onboarding_completed = old_onboarding_completed;
-        write_settings(app, settings);
+        if let Err(persist_err) = write_settings_checked(app, settings) {
+            error!("Failed to revert model selection after a load failure: {persist_err}");
+        }
         return Err(e.to_string());
     }
 

@@ -1,4 +1,4 @@
-use log::{debug, warn};
+use log::{debug, error, warn};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use specta::Type;
@@ -973,21 +973,232 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
     settings
 }
 
-pub fn get_settings<R: tauri::Runtime>(app: &AppHandle<R>) -> AppSettings {
-    let store = app
-        .store(crate::portable::store_path(SETTINGS_STORE_PATH))
-        .expect("Failed to initialize store");
+/// On-disk identity of the settings file, used to decide whether the plugin
+/// store's in-memory cache is still current.
+///
+/// All three components are needed. The daemon writes by `rename` over the
+/// live file (`file_settings::store`), which always lands a **new inode** —
+/// but on a filesystem with coarse mtime granularity the new file can carry
+/// the *same* `mtime` as the one it replaced, and a model-id swap can keep
+/// the same length, so `(mtime, len)` alone can miss a same-tick rename
+/// (measured on this host: `rename` over an equal-size file left `mtime_ns`
+/// unchanged). The GUI writes in place (`fs::write`), which keeps the inode
+/// but changes `mtime`. `inode` catches the first, `mtime` the second.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileStamp {
+    inode: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+    len: Option<u64>,
+}
 
-    // Settings reads also persist one-time migrations. Migration helpers are
-    // idempotent, so this converges after the first read of an older store.
-    let stored = store.get("settings");
-    let (mut settings, updated) = reconstruct_settings(stored);
+fn stamp(path: &std::path::Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => FileStamp {
+            #[cfg(unix)]
+            inode: Some(meta.ino()),
+            #[cfg(not(unix))]
+            inode: None,
+            modified: meta.modified().ok(),
+            len: Some(meta.len()),
+        },
+        Err(_) => FileStamp {
+            inode: None,
+            modified: None,
+            len: None,
+        },
+    }
+}
 
-    if updated {
-        store.set("settings", serde_json::to_value(&settings).unwrap());
+/// The GUI's handle on the shared `settings_store.json`.
+///
+/// The daemon (`voxix serve`) writes the same file directly from
+/// `PUT /v1/models/selected` (the SDK's `client.selectModel`) via
+/// `file_settings::store`, but the tauri-plugin-store `Store` returned by
+/// `app.store()` is a process-lifetime in-memory cache: it reads the file once
+/// at build time and never again (`reload()` had no callers). So a daemon
+/// selection was invisible to the GUI, and the GUI's next `write_settings`
+/// serialized its whole stale struct back over the file, silently reverting
+/// the daemon's change (the inverse direction of BUG2).
+///
+/// Invariant: a read reflects daemon writes within one call, and the GUI never
+/// serializes a cached struct over a newer file. Both hold because every read
+/// and every write goes through [`SettingsCache::refresh`], which reloads the
+/// plugin cache only when the file's `(inode, mtime, len)` changed since the last
+/// reload — one `stat` per call on the hot path (every hotkey press, every
+/// settings page render), and a JSON parse only when the file actually
+/// changed. A missing or unreadable file counts as "changed" so a deleted
+/// store is re-derived rather than served from a stale cache.
+struct SettingsCache<R: tauri::Runtime> {
+    store: std::sync::Arc<tauri_plugin_store::Store<R>>,
+    path: std::path::PathBuf,
+    /// `(inode, mtime, len)` of the file as of the last successful reload (or of the
+    /// plugin's own load at build time).
+    loaded: FileStamp,
+}
+
+/// Process-lifetime home of the settings cache, so the stat gate pays off
+/// across calls instead of reloading on every one. It lives in Tauri's
+/// managed state (keyed by type, so each runtime `R` has its own, and it
+/// lasts exactly as long as the app) — the same mechanism
+/// `tauri-plugin-store` uses for its own store table. Held under a `Mutex`
+/// because `Store::reload` mutates the plugin cache in place.
+pub struct SettingsCacheCell<R: tauri::Runtime> {
+    cache: std::sync::Mutex<Option<SettingsCache<R>>>,
+}
+
+impl<R: tauri::Runtime> Default for SettingsCacheCell<R> {
+    fn default() -> Self {
+        Self {
+            cache: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<R: tauri::Runtime> SettingsCache<R> {
+    /// The process-wide cache, built on first use. The path comes from the
+    /// plugin's own resolver so it is the same file the daemon's
+    /// `file_settings` addresses (`<data_dir>/settings_store.json`), in
+    /// portable and default mode alike. The plugin already read the file when
+    /// it built the store, so the baseline stamp is taken right here.
+    fn shared(app: &AppHandle<R>) -> tauri::State<'_, SettingsCacheCell<R>> {
+        use tauri::Manager;
+        // The app builder installs the cell; test harnesses that build their
+        // own mock app fall through to a lazy install. `Manager::manage`
+        // returns false (and does not panic) when the type is already
+        // managed, so a lost race is harmless.
+        if app.try_state::<SettingsCacheCell<R>>().is_none() {
+            app.manage(SettingsCacheCell::<R>::default());
+        }
+        app.state::<SettingsCacheCell<R>>()
     }
 
-    settings
+    /// Where this process's settings file lives, as the plugin would resolve
+    /// it. Under the test `MockRuntime` the mock context carries an empty
+    /// identifier, so the plugin's default resolves to
+    /// `<data_dir>/settings_store.json` — a real user-level path. Settings
+    /// reads now persist their migrations, so that would write a stray file
+    /// into the user's data directory from unit tests. Redirect those to a
+    /// per-process scratch directory instead; every other runtime (the real
+    /// app) keeps the shared path.
+    #[cfg(not(test))]
+    fn store_location(_app: &AppHandle<R>) -> std::path::PathBuf {
+        crate::portable::store_path(SETTINGS_STORE_PATH)
+    }
+
+    #[cfg(test)]
+    fn store_location(_app: &AppHandle<R>) -> std::path::PathBuf {
+        if std::any::type_name::<R>().contains("MockRuntime") {
+            let dir =
+                std::env::temp_dir().join(format!("voxix-settings-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            return dir.join(SETTINGS_STORE_PATH);
+        }
+        crate::portable::store_path(SETTINGS_STORE_PATH)
+    }
+
+    /// Wrap an already-built plugin store together with the on-disk path its
+    /// cache was loaded from. The caller has just read the file (the plugin
+    /// at build time, or a test that seeded it), so the current stamp is the
+    /// baseline the stat gate compares against.
+    fn from_store(
+        store: std::sync::Arc<tauri_plugin_store::Store<R>>,
+        path: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            loaded: stamp(&path),
+            store,
+            path,
+        }
+    }
+
+    /// Run `f` with the process-wide cache, serialised against concurrent
+    /// readers and writers. Builds the cache on the first call.
+    fn with<T>(app: &AppHandle<R>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let cell = Self::shared(app);
+        let mut guard = cell.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let relative = Self::store_location(app);
+            let store = app
+                .store(relative.clone())
+                .expect("Failed to initialize store");
+            let path = tauri_plugin_store::resolve_store_path(app, relative)
+                .expect("Failed to resolve settings store path");
+            *guard = Some(Self::from_store(store, path));
+        }
+        f(guard.as_mut().expect("cache was just built"))
+    }
+}
+
+impl<R: tauri::Runtime> SettingsCache<R> {
+    /// Bring the plugin cache in line with the file if it changed since the
+    /// last reload. `reload()` merges the on-disk container into the cache;
+    /// the file holds a single `settings` key, so the merge replaces that one
+    /// value whole.
+    ///
+    /// A file that no longer exists (deleted, or never written) is not an
+    /// error: the store is empty and so must the cache be, otherwise a stale
+    /// struct would keep being served — and then written back — for a store
+    /// the user removed. The plugin has no "clear and reload", so the key is
+    /// deleted by hand. Any other reload failure (mid-rename, permissions) is
+    /// logged and leaves the cache as it was: the next call re-stats.
+    fn refresh(&mut self) {
+        let now = stamp(&self.path);
+        if now == self.loaded {
+            return;
+        }
+        if now.modified.is_none() && now.len.is_none() && !self.path.exists() {
+            self.store.delete("settings");
+            self.loaded = now;
+            return;
+        }
+        match self.store.reload() {
+            Ok(()) => self.loaded = stamp(&self.path),
+            Err(e) => warn!(
+                "Failed to reload settings store {}: {e}",
+                self.path.display()
+            ),
+        }
+    }
+
+    fn get(&mut self) -> Option<serde_json::Value> {
+        self.refresh();
+        self.store.get("settings")
+    }
+
+    /// Persist the whole settings struct and force the write to disk now.
+    /// `save()` is explicit (it also cancels the plugin's 100 ms auto-save
+    /// debounce) so the caller observes the real outcome of the write instead
+    /// of a success that a later background save may silently drop. The
+    /// refresh first means a value the daemon persisted since the last GUI
+    /// write is already in the cache — the caller's `settings` argument was
+    /// derived from a fresh read, so the whole-struct overwrite is current.
+    fn set(&mut self, settings: &AppSettings) -> Result<(), String> {
+        self.refresh();
+        let value = serde_json::to_value(settings)
+            .map_err(|e| format!("settings serialization failed: {e}"))?;
+        self.store.set("settings", value);
+        self.store
+            .save()
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
+        self.loaded = stamp(&self.path);
+        Ok(())
+    }
+}
+
+pub fn get_settings<R: tauri::Runtime>(app: &AppHandle<R>) -> AppSettings {
+    // Settings reads also persist one-time migrations. Migration helpers are
+    // idempotent, so this converges after the first read of an older store.
+    SettingsCache::with(app, |store| {
+        let stored = store.get();
+        let (settings, updated) = reconstruct_settings(stored);
+        if updated {
+            if let Err(e) = store.set(&settings) {
+                warn!("Failed to persist migrated settings: {e}");
+            }
+        }
+        settings
+    })
 }
 
 /// Load-or-create semantics shared by every settings backend (Tauri store and
@@ -1043,17 +1254,24 @@ pub(crate) mod file_settings {
 
     /// Serialize for the given reader mode: same on-disk container as the
     /// Tauri store so a daemon and the GUI can alternate over one file.
-    fn read_container(path: &Path) -> Option<serde_json::Value> {
-        let text = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&text).ok()
-    }
-
     pub fn load(path: &Path) -> Result<AppSettings, String> {
-        if !path.exists() {
-            return Ok(super::get_default_settings());
-        }
-        let raw = read_container(path)
-            .ok_or_else(|| format!("settings file {} is unreadable or not JSON", path.display()))?;
+        // Distinguish "no file yet" (legitimate first run → defaults) from
+        // "file exists but cannot be read or parsed" (an error the caller
+        // must see, not paper over with defaults). Reading first and matching
+        // on the error kind avoids the exists()/read() race.
+        let raw = match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|e| format!("settings file {} is not valid JSON ({e})", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(super::get_default_settings());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "settings file {} cannot be read: {e}",
+                    path.display()
+                ));
+            }
+        };
         let stored = raw.get("settings").cloned();
         let (mut settings, updated) = reconstruct_settings(stored);
         if updated {
@@ -1216,12 +1434,30 @@ pub(crate) fn apply_settings_migrations(
     updated
 }
 
-pub fn write_settings<R: tauri::Runtime>(app: &AppHandle<R>, settings: AppSettings) {
-    let store = app
-        .store(crate::portable::store_path(SETTINGS_STORE_PATH))
-        .expect("Failed to initialize store");
+/// Persist the whole settings struct and force the write to disk.
+///
+/// Returns the real outcome of the disk write: the plugin's `save()` is called
+/// explicitly here (which also cancels its 100 ms auto-save debounce), so a
+/// full disk, a read-only home or a permission change surfaces as `Err`
+/// instead of being dropped by the plugin's background save. Callers that
+/// already return a `Result` should prefer this and propagate.
+pub fn write_settings_checked<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    settings: AppSettings,
+) -> Result<(), String> {
+    SettingsCache::with(app, |store| store.set(&settings))
+}
 
-    store.set("settings", serde_json::to_value(&settings).unwrap());
+/// Persist the whole settings struct. Same write as
+/// [`write_settings_checked`] but for the call sites that report nothing back
+/// to the UI: a failure is logged at `error` with the path rather than
+/// returned. Every write re-reads the file first when it changed, so a value
+/// the daemon persisted between two GUI writes is never overwritten by this
+/// process's stale copy.
+pub fn write_settings<R: tauri::Runtime>(app: &AppHandle<R>, settings: AppSettings) {
+    if let Err(e) = write_settings_checked(app, settings) {
+        error!("settings were NOT persisted: {e}");
+    }
 }
 
 pub fn get_bindings<R: tauri::Runtime>(app: &AppHandle<R>) -> HashMap<String, ShortcutBinding> {
@@ -1674,5 +1910,320 @@ mod tests {
         let out = format!("{:?}", map);
         assert!(!out.contains("secret"));
         assert!(out.contains("[REDACTED]"));
+    }
+}
+
+/// F1 / D1 regression tests: the GUI's settings cache must re-derive from the
+/// shared file, and a write must reach disk. These drive the *real*
+/// tauri-plugin-store `Store` (its in-memory cache, `reload`, `set`, `save`)
+/// through `SettingsCache`, on a store whose file is an absolute path inside a
+/// temp dir — `resolve_store_path` passes an absolute path through unchanged,
+/// so nothing here touches the user's real data directory. The daemon's
+/// writer (`file_settings::store`, what `PUT /v1/models/selected` calls) is
+/// used as the "other process".
+#[cfg(test)]
+mod settings_cache_tests {
+    use super::*;
+    use tauri_plugin_store::StoreExt;
+
+    /// A mock app hosting the store plugin; the store's file lives in `dir`.
+    /// The mock context's identifier is empty, so its *default* app-data path
+    /// would be `<data_dir>/settings_store.json` — a real user-level location.
+    /// Passing an absolute path sidesteps that entirely.
+    fn cache_in(dir: &std::path::Path) -> SettingsCache<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let path = dir.join(SETTINGS_STORE_PATH);
+        assert!(
+            path.is_absolute(),
+            "the store path must be absolute so the plugin leaves it alone"
+        );
+        let store = app
+            .handle()
+            .store_builder(path.clone())
+            .build()
+            .expect("build store");
+        assert!(
+            tauri_plugin_store::resolve_store_path(app.handle(), path.clone()).expect("resolve")
+                == path,
+            "plugin must not relocate an absolute store path"
+        );
+        SettingsCache::from_store(store, path)
+    }
+
+    fn selected_model_of(raw: &serde_json::Value) -> String {
+        raw["settings"]["selected_model"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn read_file(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read settings file"))
+            .expect("settings file is JSON")
+    }
+
+    fn select(settings: &mut AppSettings, model: &str) {
+        settings.selected_model = model.to_string();
+    }
+
+    /// The release-blocking scenario: the GUI holds model A; the daemon (SDK
+    /// `client.selectModel`) writes B to the file; the GUI's next read must
+    /// return B — within one call, no restart.
+    #[test]
+    fn gui_read_sees_daemon_write() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        let mut gui = cache_in(dir.path());
+
+        let mut a = get_default_settings();
+        select(&mut a, "model-A");
+        gui.set(&a).expect("gui writes A");
+
+        // Daemon: fresh write straight to the file, bypassing the GUI's cache.
+        let mut b = get_default_settings();
+        select(&mut b, "model-B");
+        file_settings::store(&path, &b).expect("daemon writes B");
+
+        let seen = reconstruct_settings(gui.get()).0.selected_model;
+        assert_eq!(seen, "model-B", "GUI read must reflect the daemon's write");
+    }
+
+    /// The silent-revert scenario: the daemon selected B; the user then
+    /// changes any *unrelated* setting in the GUI. The GUI's write must not
+    /// serialize its stale struct over the file and revert B to A.
+    #[test]
+    fn gui_write_does_not_revert_daemon_selection() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        let mut gui = cache_in(dir.path());
+
+        let mut a = get_default_settings();
+        select(&mut a, "model-A");
+        gui.set(&a).expect("gui writes A");
+
+        let mut b = get_default_settings();
+        select(&mut b, "model-B");
+        file_settings::store(&path, &b).expect("daemon writes B");
+
+        // What every `change_*_setting` command does: read, patch one key,
+        // write the whole struct back.
+        let mut settings = reconstruct_settings(gui.get()).0;
+        settings.history_limit = 42;
+        gui.set(&settings).expect("gui writes unrelated change");
+
+        let on_disk = read_file(&path);
+        assert_eq!(
+            selected_model_of(&on_disk),
+            "model-B",
+            "daemon selection reverted"
+        );
+        let persisted: AppSettings =
+            serde_json::from_value(on_disk["settings"].clone()).expect("parse");
+        assert_eq!(
+            persisted.history_limit, 42,
+            "the GUI's own change must land"
+        );
+    }
+
+    /// D1: a GUI write is on disk when `set` returns — no 100 ms auto-save
+    /// debounce, no reliance on a `Drop` that `process::exit` never runs.
+    #[test]
+    fn gui_write_is_on_disk_immediately() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        let mut gui = cache_in(dir.path());
+
+        let mut s = get_default_settings();
+        select(&mut s, "model-A");
+        s.onboarding_completed = true;
+        gui.set(&s).expect("write");
+
+        let on_disk = read_file(&path);
+        assert_eq!(selected_model_of(&on_disk), "model-A");
+        assert_eq!(on_disk["settings"]["onboarding_completed"], true);
+    }
+
+    /// D1: a write that cannot reach disk is an `Err`, not a silent success.
+    /// The plugin's `save()` re-creates a missing *directory*, so the parent
+    /// is replaced by a regular file — a path no `create_dir_all` can fix.
+    #[test]
+    fn write_failure_is_returned() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("data");
+        std::fs::create_dir(&parent).expect("data dir");
+        let path = parent.join(SETTINGS_STORE_PATH);
+        let mut gui = cache_in(&parent);
+        let mut s = get_default_settings();
+        select(&mut s, "model-A");
+        gui.set(&s).expect("first write succeeds");
+
+        std::fs::remove_dir_all(&parent).expect("remove data dir");
+        std::fs::write(&parent, b"now a file").expect("replace data dir with a file");
+
+        select(&mut s, "model-B");
+        let err = gui
+            .set(&s)
+            .expect_err("a file where the parent dir should be must fail");
+        assert!(err.contains("cannot write"), "{err}");
+    }
+
+    /// The stat gate: an unchanged file is not re-read. Pinned via the stamp
+    /// the cache records, so a future change to the gate cannot quietly turn
+    /// every hotkey press into a file read + parse.
+    #[test]
+    fn unchanged_file_is_not_reloaded() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        let mut gui = cache_in(dir.path());
+        let mut s = get_default_settings();
+        select(&mut s, "model-A");
+        gui.set(&s).expect("write");
+
+        let stamp_after_write = gui.loaded;
+        gui.get();
+        assert_eq!(gui.loaded, stamp_after_write, "gate must short-circuit");
+        assert_eq!(stamp(&path), stamp_after_write);
+
+        // A daemon write changes the stamp, so the next read reloads.
+        let mut b = get_default_settings();
+        select(&mut b, "model-B");
+        file_settings::store(&path, &b).expect("daemon writes B");
+        assert_ne!(
+            stamp(&path),
+            stamp_after_write,
+            "daemon write must change the stamp"
+        );
+        let seen = reconstruct_settings(gui.get()).0.selected_model;
+        assert_eq!(seen, "model-B");
+    }
+
+    /// The gate must survive the daemon's exact write mechanism: a `rename`
+    /// over an equal-size file. On a coarse-mtime filesystem that can leave
+    /// `mtime` unchanged (measured on tmpfs), so the stamp keys on the inode
+    /// as well — otherwise a same-tick `selectModel` is invisible.
+    #[test]
+    fn rename_over_same_size_is_detected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        let mut gui = cache_in(dir.path());
+        let mut a = get_default_settings();
+        select(&mut a, "model-A");
+        gui.set(&a).expect("gui writes A");
+
+        // Daemon: write a same-size container to a temp file and rename it
+        // over the live one — `file_settings::store`, by hand so the size
+        // can be held equal.
+        let before = std::fs::read(&path).expect("read");
+        let mut b_text = String::from_utf8(before.clone()).expect("utf8");
+        assert!(b_text.contains("model-A"));
+        let b_text = b_text.replace("model-A", "model-B");
+        assert_eq!(b_text.len(), before.len(), "same size by construction");
+        let tmp = dir.path().join("settings_store.json.tmp");
+        std::fs::write(&tmp, b_text).expect("write temp");
+        std::fs::rename(&tmp, &path).expect("rename over");
+
+        let after = std::fs::metadata(&path).expect("stat");
+        assert_eq!(after.len() as usize, before.len(), "size still equal");
+
+        let seen = reconstruct_settings(gui.get()).0.selected_model;
+        assert_eq!(
+            seen, "model-B",
+            "an equal-size rename must be seen as a change"
+        );
+    }
+
+    /// A file deleted out from under the GUI is re-derived (defaults), never
+    /// served from the stale cache.
+    #[test]
+    fn deleted_file_is_rederived() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut gui = cache_in(dir.path());
+        let mut s = get_default_settings();
+        select(&mut s, "model-A");
+        gui.set(&s).expect("write");
+
+        std::fs::remove_file(dir.path().join(SETTINGS_STORE_PATH)).expect("delete");
+        let seen = reconstruct_settings(gui.get()).0.selected_model;
+        assert_eq!(seen, "", "a deleted store must not keep serving model-A");
+    }
+}
+
+/// D3 regression tests: the daemon must never answer with defaults over an
+/// unreadable settings file, and must still accept a missing one (first run).
+#[cfg(test)]
+mod file_settings_d3_tests {
+    use super::*;
+    use crate::runtime_context::RuntimeContext;
+
+    fn context_in(dir: &std::path::Path) -> RuntimeContext {
+        RuntimeContext::file(dir.to_path_buf(), None)
+    }
+
+    /// First run: no file yet is not an error — defaults are correct.
+    #[test]
+    fn missing_file_yields_defaults() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = context_in(dir.path());
+        let settings = ctx.try_settings().expect("first run is not an error");
+        assert_eq!(settings.selected_model, "");
+        // The plain `settings()` agrees.
+        assert_eq!(ctx.settings().selected_model, "");
+    }
+
+    /// A selected model round-trips through the file the GUI wrote.
+    #[test]
+    fn gui_written_file_is_read_by_daemon() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        let mut s = get_default_settings();
+        s.selected_model = "model-A".to_string();
+        file_settings::store(&path, &s).expect("gui writes");
+        let ctx = context_in(dir.path());
+        assert_eq!(ctx.try_settings().expect("read").selected_model, "model-A");
+    }
+
+    /// An unreadable (non-JSON) file must surface its path, not silently
+    /// become `selected_model = ""`.
+    #[test]
+    fn garbage_file_is_an_error_naming_the_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        std::fs::write(&path, b"{ this is not json").expect("write garbage");
+        let ctx = context_in(dir.path());
+        let err = ctx
+            .try_settings()
+            .expect_err("garbage must not become defaults");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("not valid JSON"), "{err}");
+    }
+
+    #[cfg(unix)]
+    /// A permission error is an error naming the path — not NotFound, so it
+    /// must not be mistaken for first run.
+    #[test]
+    fn unreadable_file_is_an_error_not_first_run() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores mode bits; the read would succeed, so skip.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SETTINGS_STORE_PATH);
+        let mut s = get_default_settings();
+        s.selected_model = "model-A".to_string();
+        file_settings::store(&path, &s).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let err = context_in(dir.path())
+            .try_settings()
+            .expect_err("an unreadable file must not become defaults");
+
+        // Restore so TempDir's cleanup can delete the file.
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("cannot be read"), "{err}");
     }
 }

@@ -111,15 +111,18 @@ impl TokenStore {
     }
 
     /// Load the stored verifier (for an embedded child's fresh mint this is
-    /// not used — the child keeps its token in memory only).
+    /// not used — the child keeps its token in memory only). Errors name the
+    /// file so a refusal to start points at the cause; the caller exits
+    /// rather than mint over an unreadable file, so nothing is overwritten.
     pub fn load_record(&self) -> Result<Option<TokenRecord>, String> {
         if !self.has_record() {
             return Ok(None);
         }
-        let text = std::fs::read_to_string(&self.file).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&self.file)
+            .map_err(|e| format!("{}: {e}", self.file.display()))?;
         serde_json::from_str(&text)
             .map(Some)
-            .map_err(|e| e.to_string())
+            .map_err(|e| format!("{}: invalid JSON: {e}", self.file.display()))
     }
 
     /// Constant-time verification of a presented bearer against the stored
@@ -286,6 +289,125 @@ mod tests {
         // emission, including the one that triggered it (none disappear).
         assert_eq!(emissions.lock().unwrap()[1], 4);
     }
+
+    /// Fresh temp state dir, in the managers' test pattern.
+    fn state_dir() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path().join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        (temp, dir)
+    }
+
+    fn quarantined_copies(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("clients.json.corrupt-"))
+            })
+            .collect()
+    }
+
+    fn one_corrupt_file(dir: &Path) -> PathBuf {
+        let mut found = quarantined_copies(dir);
+        let path = found.pop().expect("expected one quarantined copy");
+        assert!(found.is_empty(), "expected exactly one quarantined copy");
+        path
+    }
+
+    /// D2: a corrupt sidecar used to read as "no clients" and the GUI
+    /// launch then overwrote it — silently revoking every SDK/phone token.
+    /// Now the original bytes are preserved as `clients.json.corrupt-<ts>`,
+    /// a fresh valid file results, and the GUI token works.
+    #[test]
+    fn corrupt_client_list_is_quarantined_not_overwritten() {
+        let (_temp, dir) = state_dir();
+        let corrupt = b"[{\"label\": \"phone\", \"prefix\": \"vx_phone1\", ";
+        std::fs::write(clients_file(&dir), corrupt).unwrap();
+
+        let token = ensure_gui_client_token(&dir).expect("mint should succeed");
+
+        // (a) the original bytes survive, byte for byte
+        let quarantined = one_corrupt_file(&dir);
+        assert_eq!(std::fs::read(&quarantined).unwrap(), corrupt);
+
+        // (b) a fresh, valid file replaced it
+        let records = load_client_list(&dir).expect("fresh file must parse");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].label, "voxix-gui");
+
+        // (c) the GUI token verifies against the sidecar
+        assert!(verify_against_clients(&dir, &token));
+        assert_eq!(
+            ensure_gui_client_token(&dir).expect("idempotent re-read"),
+            token
+        );
+    }
+
+    /// The request-path reader is read-only: it denies on a corrupt file
+    /// but must never quarantine or rewrite it.
+    #[test]
+    fn verify_path_never_rewrites_a_corrupt_client_list() {
+        let (_temp, dir) = state_dir();
+        let corrupt = b"not json at all";
+        std::fs::write(clients_file(&dir), corrupt).unwrap();
+
+        assert!(!verify_against_clients(&dir, "vx_anything"));
+
+        assert_eq!(std::fs::read(clients_file(&dir)).unwrap(), corrupt);
+        assert!(quarantined_copies(&dir).is_empty());
+    }
+
+    /// If the corrupt original cannot be moved aside, the rewrite is
+    /// refused: the alternative is destroying the only copy.
+    #[test]
+    fn client_list_quarantine_failure_refuses_the_rewrite() {
+        let (_temp, dir) = state_dir();
+        let corrupt = b"[{\"label\": \"phone\"}]"; // valid JSON, wrong shape
+        std::fs::write(clients_file(&dir), corrupt).unwrap();
+        // Make the directory read-only so the quarantine rename fails.
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o500);
+        }
+        #[cfg(not(unix))]
+        {
+            perms.set_readonly(true);
+        }
+        std::fs::set_permissions(&dir, perms).unwrap();
+
+        let result = ensure_gui_client_token(&dir);
+
+        // Restore so TempDir can clean up.
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o700);
+        }
+        #[cfg(not(unix))]
+        {
+            perms.set_readonly(false);
+        }
+        std::fs::set_permissions(&dir, perms).unwrap();
+
+        assert!(result.is_err(), "rewrite must be refused, not forced");
+        assert_eq!(std::fs::read(clients_file(&dir)).unwrap(), corrupt);
+    }
+
+    /// A missing sidecar is the normal first run: no quarantine, no error.
+    #[test]
+    fn missing_client_list_is_empty_not_an_error() {
+        let (_temp, dir) = state_dir();
+        assert!(load_client_list(&dir).unwrap().is_empty());
+        let token = ensure_gui_client_token(&dir).unwrap();
+        assert!(verify_against_clients(&dir, &token));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -318,13 +440,35 @@ fn gui_client_file(state_dir: &Path) -> PathBuf {
     state_dir.join("gui-client.json")
 }
 
-fn read_client_list(state_dir: &Path) -> Vec<ClientRecord> {
+/// Read the client sidecar. A missing file is an empty list; anything else
+/// that goes wrong is an error, because treating a corrupt or unreadable
+/// file as "no clients" and writing the result back would silently revoke
+/// every SDK/phone token. The error names the path and the failure kind,
+/// never the body (it holds verifier hashes).
+fn load_client_list(state_dir: &Path) -> Result<Vec<ClientRecord>, String> {
     let path = clients_file(state_dir);
     let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return vec![],
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    serde_json::from_str::<Vec<ClientRecord>>(&text).unwrap_or_default()
+    serde_json::from_str::<Vec<ClientRecord>>(&text)
+        .map_err(|e| format!("{}: invalid JSON: {e}", path.display()))
+}
+
+/// Preserve a corrupt client sidecar as `clients.json.corrupt-<UTC-ts>`
+/// next to the original (same pattern as the history.db quarantine) so a
+/// regenerate never destroys the verifier hashes still in it.
+fn quarantine_client_list(path: &Path) -> Result<PathBuf, String> {
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clients.json");
+    let dst = path.with_file_name(format!("{name}.corrupt-{stamp}"));
+    std::fs::rename(path, &dst)
+        .map_err(|e| format!("{} -> {}: {e}", path.display(), dst.display()))?;
+    Ok(dst)
 }
 
 fn write_client_list(state_dir: &Path, list: &[ClientRecord]) -> Result<(), String> {
@@ -341,10 +485,18 @@ fn write_client_list(state_dir: &Path, list: &[ClientRecord]) -> Result<(), Stri
 
 /// Verify a presented bearer against the client sidecar. Only used when the
 /// boot/rotating verifier already failed; the file is read on each miss and
-/// is tiny (<1 KB for a handful of clients).
+/// is tiny (<1 KB for a handful of clients). Read-only: an unreadable
+/// sidecar denies (and is logged) but is never rewritten from this path.
 pub fn verify_against_clients(state_dir: &Path, presented: &str) -> bool {
     let digest = sha256_digest(presented);
-    for record in read_client_list(state_dir) {
+    let records = match load_client_list(state_dir) {
+        Ok(records) => records,
+        Err(e) => {
+            log::warn!("client sidecar unreadable; denying sidecar auth: {e}");
+            return false;
+        }
+    };
+    for record in records {
         if record.verifier.len() == digest.len()
             && bool::from(record.verifier.as_bytes().ct_eq(digest.as_bytes()))
         {
@@ -352,6 +504,27 @@ pub fn verify_against_clients(state_dir: &Path, presented: &str) -> bool {
         }
     }
     false
+}
+
+/// Read the sidecar ahead of a read-modify-write. A corrupt file is
+/// quarantined first so the write that follows replaces a copy, not the
+/// only one; if the quarantine itself fails the write is refused rather
+/// than destroy the original.
+fn load_client_list_for_rewrite(state_dir: &Path) -> Result<Vec<ClientRecord>, String> {
+    let path = clients_file(state_dir);
+    match load_client_list(state_dir) {
+        Ok(records) => Ok(records),
+        Err(e) => {
+            log::warn!("client sidecar unreadable, quarantining before regenerating: {e}");
+            let dst = quarantine_client_list(&path)?;
+            log::warn!(
+                "Quarantined corrupt client sidecar {} -> {}",
+                path.display(),
+                dst.display()
+            );
+            Ok(vec![])
+        }
+    }
 }
 
 /// Ensure the GUI (label `voxix-gui`) has a usable credential. Returns the
@@ -365,12 +538,13 @@ pub fn ensure_gui_client_token(state_dir: &Path) -> Result<String, String> {
         if let Ok(body) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&text) {
             if let Some(token) = body.get("token").and_then(|v| v.as_str()) {
                 let digest = sha256_digest(token);
-                let records = read_client_list(state_dir);
-                if records
-                    .iter()
-                    .any(|r| r.label == "voxix-gui" && r.verifier == digest)
-                {
-                    return Ok(token.to_string());
+                if let Ok(records) = load_client_list(state_dir) {
+                    if records
+                        .iter()
+                        .any(|r| r.label == "voxix-gui" && r.verifier == digest)
+                    {
+                        return Ok(token.to_string());
+                    }
                 }
             }
         }
@@ -379,7 +553,7 @@ pub fn ensure_gui_client_token(state_dir: &Path) -> Result<String, String> {
     // 2) Mint a fresh client; reconcile the list atomically.
     let token = generate_token()?;
     let digest = sha256_digest(&token);
-    let mut list = read_client_list(state_dir);
+    let mut list = load_client_list_for_rewrite(state_dir)?;
     list.retain(|r| r.label != "voxix-gui");
     list.push(ClientRecord {
         label: "voxix-gui".to_string(),

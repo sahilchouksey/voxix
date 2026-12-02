@@ -94,8 +94,10 @@ pub async fn retry_history_entry_transcription(
     }
 
     // Re-transcribe through the same service path dictation uses; this
-    // avoids loading a second model copy in the GUI on retry.
-    let transcription = crate::service::inproc::transcribe_batch(&app, &samples).await?;
+    // avoids loading a second model copy in the GUI on retry. The service is
+    // told the GUI owns the history row, so a retry never creates one — the
+    // existing entry is updated in place below on success (I3).
+    let transcription = crate::service::inproc::retranscribe_entry(&app, &samples).await?;
 
     if transcription.is_empty() {
         return Err("Recording contains no speech".to_string());

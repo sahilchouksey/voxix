@@ -47,7 +47,112 @@ static MIGRATIONS: &[M] = &[
          SET client_label = NULL, client_icon = NULL
          WHERE client_label LIKE 'voxix-gui%';",
     ),
+    // BUG3: one row per recording (I1). Historically two processes wrote a
+    // failure row for the same recording (the GUI and the service), so the
+    // table now forbids a second row per file_name. Any same-name duplicates
+    // are collapsed by `dedupe_failed_duplicates` before this runs.
+    M::up(
+        "CREATE UNIQUE INDEX IF NOT EXISTS transcription_history_file_name_uq
+         ON transcription_history(file_name);",
+    ),
 ];
+
+/// `user_version` at which the one-row-per-recording index landed. Legacy
+/// duplicate rows must be collapsed before a DB reaches this version.
+const UNIQUE_FILE_NAME_VERSION: i32 = 9;
+
+/// A history row whose transcription failed (`transcription_text = ''`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedRow {
+    pub id: i64,
+    pub file_name: String,
+}
+
+/// Identity of a recording by content: byte length + sha256 of the first
+/// 4 KiB. Two failed rows with the same fingerprint are the same recording.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WavFingerprint {
+    pub len: u64,
+    pub head: [u8; 32],
+}
+
+/// `true` for the service's same-second collision rename
+/// (`voxix-<secs>-<nanos>.wav`). Such a name can only have been written by
+/// the service: the GUI names recordings `voxix-<secs>.wav` and never
+/// appends a suffix.
+pub(crate) fn has_nano_suffix(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("voxix-") else {
+        return false;
+    };
+    let Some((secs, nanos)) = rest.strip_suffix(".wav").and_then(|s| s.rsplit_once('-')) else {
+        return false;
+    };
+    !secs.is_empty()
+        && !nanos.is_empty()
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && nanos.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Fingerprint a WAV file by content. `None` when it cannot be read (the
+/// row then keeps its own group and is never deleted).
+pub(crate) fn fingerprint_wav(path: &std::path::Path) -> Option<WavFingerprint> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut head = [0u8; 4096];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        let n = file.read(&mut head[filled..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    use sha2::{Digest, Sha256};
+    Some(WavFingerprint {
+        len,
+        head: Sha256::digest(&head[..filled]).into(),
+    })
+}
+
+/// Rows to delete so at most one *failed* row remains per recording (I1).
+///
+/// `rows` are the failed rows ordered by id ASC; `fp` resolves a row's
+/// `file_name` to its recording's fingerprint (`None` = unreadable, left
+/// alone). Pure: no I/O, so the rule is unit-testable against the exact DB
+/// shape the bug produced.
+///
+/// Rule, per fingerprint group of size > 1: keep the first row (lowest id)
+/// whose `file_name` has NO nano-suffix — that is the GUI's row, the one the
+/// History tab's Retry-able card points at; if the group has no such row,
+/// keep the lowest id. Every other row in the group is deleted.
+pub(crate) fn duplicate_failed_rows(
+    rows: &[FailedRow],
+    fp: &dyn Fn(&str) -> Option<WavFingerprint>,
+) -> Vec<i64> {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<WavFingerprint, Vec<&FailedRow>> = BTreeMap::new();
+    for row in rows {
+        if let Some(key) = fp(&row.file_name) {
+            groups.entry(key).or_default().push(row);
+        }
+    }
+
+    let mut delete = Vec::new();
+    for (_, group) in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let keeper = group
+            .iter()
+            .find(|r| !has_nano_suffix(&r.file_name))
+            .or_else(|| group.first())
+            .expect("group is non-empty");
+        delete.extend(group.iter().filter(|r| *r != keeper).map(|r| r.id));
+    }
+    delete.sort_unstable();
+    delete
+}
 
 /// History columns with the user-assigned client icon override applied.
 ///
@@ -148,6 +253,27 @@ impl HistoryManager {
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         debug!("Database version before migration: {}", version_before);
 
+        // BUG3: collapse the legacy duplicate failure rows BEFORE the unique
+        // file_name index can be created — a DB that still holds two rows for
+        // one recording would otherwise fail to migrate (and the GUI would
+        // not start). One-time: once no duplicate failed rows remain this is
+        // a single indexed read that changes nothing.
+        if version_before < UNIQUE_FILE_NAME_VERSION {
+            let removed = Self::dedupe_failed_duplicates(&conn, &self.recordings_dir)?;
+            for (id, file_name) in &removed {
+                info!(
+                    "Removed duplicate history row {} ({}) for an existing recording",
+                    id, file_name
+                );
+                if let Err(e) = (HistoryUpdatePayload::Deleted { id: *id }).emit(&self.app_handle) {
+                    error!("Failed to emit history-updated event: {}", e);
+                }
+            }
+            if !removed.is_empty() {
+                info!("Collapsed {} duplicate history rows", removed.len());
+            }
+        }
+
         // Apply any pending migrations
         migrations.to_latest(&mut conn)?;
 
@@ -170,6 +296,81 @@ impl HistoryManager {
     /// tauri-plugin-sql used a _sqlx_migrations table, while rusqlite_migration uses
     /// SQLite's user_version pragma. This function checks if the old system was in use
     /// and sets the user_version accordingly so migrations don't re-run.
+    /// Collapse legacy duplicate failure rows (BUG3, see
+    /// `duplicate_failed_rows` for the rule). Returns `(id, file_name)` per
+    /// removed row so the caller can notify the UI. No-op when the table does
+    /// not exist yet (fresh install) or holds no duplicate failed rows.
+    fn dedupe_failed_duplicates(
+        conn: &Connection,
+        recordings_dir: &std::path::Path,
+    ) -> Result<Vec<(i64, String)>> {
+        let table_exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='transcription_history'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !table_exists {
+            return Ok(Vec::new());
+        }
+
+        // The nano-suffixed name is the service's signature (the GUI never
+        // writes one), so this cheap guard skips the fingerprint pass entirely
+        // on any DB that never had the bug.
+        let nano_rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM transcription_history
+             WHERE transcription_text = '' AND file_name GLOB 'voxix-[0-9]*-[0-9]*.wav'",
+            [],
+            |row| row.get(0),
+        )?;
+        if nano_rows == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name FROM transcription_history
+             WHERE transcription_text = '' ORDER BY id ASC",
+        )?;
+        let rows: Vec<FailedRow> = stmt
+            .query_map([], |row| {
+                Ok(FailedRow {
+                    id: row.get(0)?,
+                    file_name: row.get(1)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let fp = |name: &str| fingerprint_wav(&recordings_dir.join(name));
+        let delete = duplicate_failed_rows(&rows, &fp);
+        let delete_set: std::collections::HashSet<i64> = delete.iter().copied().collect();
+        let kept_files: std::collections::HashSet<String> = rows
+            .iter()
+            .filter(|r| !delete_set.contains(&r.id))
+            .map(|r| r.file_name.clone())
+            .collect();
+
+        let mut removed = Vec::with_capacity(delete.len());
+        for row in rows.iter().filter(|r| delete_set.contains(&r.id)) {
+            conn.execute(
+                "DELETE FROM transcription_history WHERE id = ?1",
+                params![row.id],
+            )?;
+            // Remove the orphan WAV — only if no surviving row points at it.
+            if !kept_files.contains(&row.file_name) {
+                let path = recordings_dir.join(&row.file_name);
+                if path.exists() {
+                    if let Err(e) = fs::remove_file(&path) {
+                        // The row is gone; a stray file is cleaned by the
+                        // next retention sweep and must not block startup.
+                        error!("Failed to delete duplicate WAV {}: {}", row.file_name, e);
+                    }
+                }
+            }
+            removed.push((row.id, row.file_name.clone()));
+        }
+        Ok(removed)
+    }
+
     fn migrate_from_tauri_plugin_sql(&self, conn: &Connection) -> Result<()> {
         // Check if the old _sqlx_migrations table exists
         let has_sqlx_migrations: bool = conn
@@ -249,6 +450,8 @@ impl HistoryManager {
 
     /// Save a new history entry to the database.
     /// The WAV file should already have been written to the recordings directory.
+    /// Idempotent on `file_name`: if a row already exists for the recording it
+    /// is returned unchanged instead of inserting a second one (I1).
     pub fn save_entry(
         &self,
         file_name: String,
@@ -263,35 +466,21 @@ impl HistoryManager {
         let title = self.format_timestamp_title(timestamp);
 
         let conn = self.get_connection()?;
-        conn.execute(
-            "INSERT INTO transcription_history (
-                file_name,
-                timestamp,
-                saved,
-                title,
-                transcription_text,
-                post_processed_text,
-                post_process_prompt,
-                post_process_requested,
-                client_label,
-                client_icon
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                &file_name,
-                timestamp,
-                false,
-                &title,
-                &transcription_text,
-                &post_processed_text,
-                &post_process_prompt,
-                post_process_requested,
-                &client_label,
-                &client_icon,
-            ],
+        let id = Self::insert_or_get_id(
+            &conn,
+            &file_name,
+            timestamp,
+            &title,
+            &transcription_text,
+            post_processed_text.as_deref(),
+            post_process_prompt.as_deref(),
+            post_process_requested,
+            client_label.as_deref(),
+            client_icon.as_deref(),
         )?;
 
         let entry = HistoryEntry {
-            id: conn.last_insert_rowid(),
+            id,
             file_name,
             timestamp,
             saved: false,
@@ -318,6 +507,60 @@ impl HistoryManager {
         }
 
         Ok(entry)
+    }
+
+    /// Insert a history row, or return the existing row's id when one already
+    /// exists for `file_name`. `ON CONFLICT DO NOTHING` needs the unique
+    /// index on `file_name` (migration 9) and leaves `last_insert_rowid()`
+    /// at the previous insert's id, so the id is resolved explicitly when
+    /// `changes() == 0`.
+    fn insert_or_get_id(
+        conn: &Connection,
+        file_name: &str,
+        timestamp: i64,
+        title: &str,
+        transcription_text: &str,
+        post_processed_text: Option<&str>,
+        post_process_prompt: Option<&str>,
+        post_process_requested: bool,
+        client_label: Option<&str>,
+        client_icon: Option<&str>,
+    ) -> rusqlite::Result<i64> {
+        let inserted = conn.execute(
+            "INSERT INTO transcription_history (
+                file_name,
+                timestamp,
+                saved,
+                title,
+                transcription_text,
+                post_processed_text,
+                post_process_prompt,
+                post_process_requested,
+                client_label,
+                client_icon
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(file_name) DO NOTHING",
+            params![
+                file_name,
+                timestamp,
+                false,
+                title,
+                transcription_text,
+                post_processed_text,
+                post_process_prompt,
+                post_process_requested,
+                client_label,
+                client_icon,
+            ],
+        )?;
+        if inserted == 0 {
+            return conn.query_row(
+                "SELECT id FROM transcription_history WHERE file_name = ?1",
+                params![file_name],
+                |r| r.get(0),
+            );
+        }
+        Ok(conn.last_insert_rowid())
     }
 
     /// Assign (or clear) the icon shown for every history entry that comes
@@ -853,5 +1096,344 @@ mod tests {
 
         assert_eq!(entry.timestamp, 100);
         assert_eq!(entry.transcription_text, "completed");
+    }
+
+    // -----------------------------------------------------------------
+    // BUG3: one row per recording.
+    // -----------------------------------------------------------------
+
+    fn fp(tag: u8) -> Option<WavFingerprint> {
+        Some(WavFingerprint {
+            len: 1575404,
+            head: [tag; 32],
+        })
+    }
+
+    fn rows(spec: &[(i64, &str)]) -> Vec<FailedRow> {
+        spec.iter()
+            .map(|(id, name)| FailedRow {
+                id: *id,
+                file_name: name.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn has_nano_suffix_recognises_only_the_service_rename() {
+        assert!(has_nano_suffix("voxix-1796204325-321873074.wav"));
+        assert!(!has_nano_suffix("voxix-1796204325.wav"));
+        assert!(!has_nano_suffix("voxix--.wav"));
+        assert!(!has_nano_suffix("voxix-abc-def.wav"));
+        assert!(!has_nano_suffix("other.wav"));
+    }
+
+    /// The user's exact DB shape: two real recordings, each with a service
+    /// nano-suffixed row + a GUI row, plus one row per Retry click.
+    const USER_DB: [(i64, &str); 8] = [
+        (1, "voxix-1796204325-321873074.wav"),
+        (2, "voxix-1796204325.wav"),
+        (3, "voxix-1796204437.wav"),
+        (4, "voxix-1796204438.wav"),
+        (5, "voxix-1796204439.wav"),
+        (6, "voxix-1796204485-565437740.wav"),
+        (7, "voxix-1796204485.wav"),
+        (8, "voxix-1796205048.wav"),
+    ];
+
+    fn user_fp(name: &str) -> Option<WavFingerprint> {
+        match name {
+            n if has_nano_suffix(n) && n.starts_with("voxix-17962043") => fp(1),
+            "voxix-1796204325.wav"
+            | "voxix-1796204437.wav"
+            | "voxix-1796204438.wav"
+            | "voxix-1796204439.wav" => fp(1),
+            n if n.starts_with("voxix-1796204485") => fp(2),
+            "voxix-1796205048.wav" => fp(2),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn duplicate_failed_rows_keeps_plain_name_over_nano_suffix() {
+        // Invariant (I1): at most one failed row per recording. The keeper
+        // is the GUI's plain-named row — never the service's nano-suffixed
+        // one — because that is the row whose WAV the History tab replays.
+        let delete = duplicate_failed_rows(&rows(&USER_DB), &user_fp);
+
+        // Regresses if the rule ever falls back to "keep lowest id", which
+        // would keep 1 and 6 (the service's rows) and delete 2 and 7.
+        assert_eq!(delete, vec![1, 3, 4, 5, 6, 8]);
+    }
+
+    #[test]
+    fn duplicate_failed_rows_leaves_unique_rows_untouched() {
+        let input = rows(&[
+            (1, "voxix-100.wav"),
+            (2, "voxix-200.wav"),
+            (3, "voxix-300.wav"),
+        ]);
+        let lookup = |name: &str| match name {
+            "voxix-100.wav" => fp(1),
+            "voxix-200.wav" => fp(2),
+            _ => fp(3),
+        };
+        // Invariant: distinct recordings are never touched.
+        assert!(duplicate_failed_rows(&input, &lookup).is_empty());
+    }
+
+    #[test]
+    fn duplicate_failed_rows_keeps_unreadable_rows() {
+        // A row whose WAV is gone cannot be fingerprinted; it must survive.
+        let input = rows(&[(1, "voxix-1.wav"), (2, "voxix-2.wav")]);
+        let lookup = |_: &str| None;
+        assert!(duplicate_failed_rows(&input, &lookup).is_empty());
+    }
+
+    #[test]
+    fn duplicate_failed_rows_keeps_lowest_id_when_every_name_is_suffixed() {
+        let input = rows(&[(4, "voxix-5-1.wav"), (9, "voxix-5-2.wav")]);
+        let lookup = |_: &str| fp(1);
+        assert_eq!(duplicate_failed_rows(&input, &lookup), vec![9]);
+    }
+
+    fn insert_plain(conn: &Connection, file_name: &str, text: &str) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO transcription_history (
+                file_name, timestamp, saved, title, transcription_text,
+                post_processed_text, post_process_prompt, post_process_requested,
+                client_label, client_icon
+            ) VALUES (?1, 1, 0, 't', ?2, NULL, NULL, 0, NULL, NULL)",
+            params![file_name, text],
+        )
+    }
+
+    fn count_rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM transcription_history", [], |r| {
+            r.get(0)
+        })
+        .expect("count")
+    }
+
+    #[test]
+    fn unique_file_name_index_rejects_second_insert() {
+        // Invariant (I1) at the schema level: the unique index is what makes
+        // a second row for one recording impossible, whichever code tries.
+        let conn = setup_conn();
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX transcription_history_file_name_uq
+             ON transcription_history(file_name);",
+        )
+        .expect("create index");
+
+        insert_plain(&conn, "voxix-1.wav", "").expect("first insert");
+        let err = insert_plain(&conn, "voxix-1.wav", "")
+            .expect_err("second insert must violate the unique index");
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation),
+            "{err}"
+        );
+        assert_eq!(count_rows(&conn), 1);
+    }
+
+    #[test]
+    fn insert_or_get_id_is_idempotent() {
+        // Invariant: the only remaining writer (the GUI) can never trip the
+        // constraint — a repeated save returns the existing row's id.
+        let conn = setup_conn();
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX transcription_history_file_name_uq
+             ON transcription_history(file_name);",
+        )
+        .expect("create index");
+
+        let first = HistoryManager::insert_or_get_id(
+            &conn,
+            "voxix-1.wav",
+            100,
+            "t",
+            "hello",
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("first");
+        // A different row first, so a stale last_insert_rowid() would be
+        // caught if the conflict path ever returned it.
+        conn.execute(
+            "INSERT INTO client_icons (label, icon, updated_at) VALUES ('l', 'i', 0)",
+            [],
+        )
+        .expect("unrelated insert");
+        let second = HistoryManager::insert_or_get_id(
+            &conn,
+            "voxix-1.wav",
+            200,
+            "t",
+            "hello again",
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("second");
+
+        assert_eq!(first, second);
+        assert_eq!(count_rows(&conn), 1);
+    }
+
+    #[test]
+    fn two_failure_paths_for_one_recording_yield_one_row() {
+        // The exact bug: both writers insert a failure row for the same
+        // recording. With migration 9 the GUI's save succeeds and the stray
+        // legacy service-style INSERT is rejected by the schema.
+        let conn = setup_conn();
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX transcription_history_file_name_uq
+             ON transcription_history(file_name);",
+        )
+        .expect("create index");
+
+        // (a) the GUI's failure save
+        HistoryManager::insert_or_get_id(
+            &conn,
+            "voxix-1796204325.wav",
+            1,
+            "t",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("gui save");
+        // (b) a stray service-style plain INSERT for the same recording
+        let err = insert_plain(&conn, "voxix-1796204325.wav", "")
+            .expect_err("stray insert must be rejected");
+
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        assert_eq!(count_rows(&conn), 1);
+    }
+
+    #[test]
+    fn dedupe_failed_duplicates_collapses_the_user_db_and_removes_orphan_wavs() {
+        // End-to-end over the real DB shape: 8 failed rows, 8 WAVs (2 real
+        // recordings) -> 2 rows, 2 WAVs, and the survivors are the GUI rows.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let recordings = dir.path().join("recordings");
+        std::fs::create_dir_all(&recordings).expect("recordings dir");
+        let audio_a = vec![0xAAu8; 4096];
+        let audio_b = vec![0xBBu8; 4096];
+        for (id, name) in USER_DB {
+            // ids 1-5 are recording A, 6-8 are recording B.
+            let bytes = if id <= 5 { &audio_a } else { &audio_b };
+            std::fs::write(recordings.join(name), bytes).expect("write wav");
+        }
+
+        let mut conn = setup_conn();
+        for (_id, name) in USER_DB {
+            insert_plain(&conn, name, "").expect("seed row");
+        }
+
+        let removed = HistoryManager::dedupe_failed_duplicates(&conn, &recordings).expect("dedupe");
+
+        assert_eq!(
+            removed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 3, 4, 5, 6, 8]
+        );
+        let survivors: Vec<String> = conn
+            .prepare("SELECT file_name FROM transcription_history ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| r.get(0))
+            .expect("rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(
+            survivors,
+            vec!["voxix-1796204325.wav", "voxix-1796204485.wav"]
+        );
+
+        let mut remaining: Vec<String> = std::fs::read_dir(&recordings)
+            .expect("read recordings")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec!["voxix-1796204325.wav", "voxix-1796204485.wav"]
+        );
+
+        // Idempotent: a second pass is a no-op.
+        let again = HistoryManager::dedupe_failed_duplicates(&conn, &recordings).expect("dedupe 2");
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn dedupe_failed_duplicates_is_noop_without_the_table_or_without_service_rows() {
+        // Fresh install: no table yet — must not error, must not create it.
+        let conn = Connection::open_in_memory().expect("open");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let removed = HistoryManager::dedupe_failed_duplicates(&conn, dir.path()).expect("noop");
+        assert!(removed.is_empty());
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='transcription_history'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(tables, 0);
+
+        // Healthy DB (only GUI-named rows): untouched.
+        let conn = setup_conn();
+        insert_plain(&conn, "voxix-1.wav", "").expect("row");
+        let removed = HistoryManager::dedupe_failed_duplicates(&conn, dir.path()).expect("noop");
+        assert!(removed.is_empty());
+        assert_eq!(count_rows(&conn), 1);
+    }
+
+    #[test]
+    fn migrations_reach_unique_index_version() {
+        // Invariant: the real migration chain lands at the version the
+        // pre-migration dedupe is gated on, and creates the unique index.
+        let mut conn = Connection::open_in_memory().expect("open");
+        Migrations::new(MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .expect("migrate");
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, UNIQUE_FILE_NAME_VERSION);
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name='transcription_history_file_name_uq'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(indexes, 1);
+        // The upsert's conflict target must name that index.
+        HistoryManager::insert_or_get_id(
+            &conn,
+            "voxix-1.wav",
+            1,
+            "t",
+            "",
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("insert under the migrated schema");
     }
 }

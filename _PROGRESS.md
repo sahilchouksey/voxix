@@ -1617,3 +1617,463 @@ clean on touched files; macOS harnesses 0 errors; Windows harness 0 errors;
 eslint/tsc/bun test (57 pass) + check:translations (23 languages) clean.
 Running voxix processes untouched (GUI 577509, daemon 577610 at session
 start; never signalled, never pasted into).
+
+## BUG3 fix agent log (2026-12-02)
+
+Fix spec: `_BUG3_history_duplicates_trace.md` §5 (F1–F5), executed as
+written except where noted under "Deltas from the trace" below. Root cause:
+two independent writers into the same `history.db` `transcription_history`
+table for every GUI dictation — the GUI (`actions.rs`) and the daemon
+(`batch.rs` settle hook → `audio_record.rs`) — with no shared identity, so
+a failed dictation produced 2 rows and *every* Retry click appended another
+row + WAV copy. Target model enforced: one row per recording; the GUI is
+the only writer for GUI requests; the daemon never writes a row for them;
+retry mutates the existing row and never inserts.
+
+Commits (branch `dev`, on top of 2afe041):
+- `fix(history): one row per recording — GUI-only writer, daemon idempotency (BUG3)`
+- (RC4 daemon logger — see "RC4 collision": landed in the BUG2 agent's
+  working tree, not in a BUG3 commit.)
+
+Changes (file:line, committed tree):
+- `core/src/service/api.rs:400` — `BatchJobStatus.history_entry_id:
+  Option<i64>` (`skip_serializing_if`, additive — SDK clients see no change).
+- `core/src/service/state.rs:88` — same field on `BatchJob`.
+- `core/src/service/batch.rs:31-60` — `HistoryMode {Gui, Service}`,
+  `history_mode_from()` (`X-History-Mode`, default `Service`), and
+  `safe_wav_name()` (bare `voxix-*.wav` basename only: no separators, no
+  `..`, ≤128 bytes). Pure, unit-tested.
+- `core/src/service/batch.rs:373-384` — read `X-History-Mode` +
+  `X-Recording-Name` (name accepted only if `safe_wav_name`).
+- `core/src/service/batch.rs:408` (F1 / RC5) — WAV persist skipped when the
+  caller names its recording; the GUI already wrote the identical bytes.
+- `core/src/service/batch.rs:515-558` (F1) — history row written only when
+  `history_mode == Service` and the job is still processing (cancel keeps
+  its skip). Terminal state + `history_entry_id` are published in ONE lock
+  acquisition so a poller that sees a terminal state always sees the id.
+- `core/src/service/batch.rs:616` — `get_transcription` reports the id.
+- `core/src/service/audio_record.rs:95,165` — `save_gui_history_entry`
+  returns the new row id (`Result<i64, String>`).
+- `core/src/service/inproc.rs:76-101,176,185` (F2) — `HistoryOwner`;
+  `transcribe_batch(app, samples, recording_name)` (dictation) and
+  `retranscribe_entry(app, samples)` (retry) both send `X-History-Mode:
+  gui`; only dictation sends `X-Recording-Name`.
+- `core/src/actions.rs:864,939,1034` (RC3) — batch fallback passes the
+  GUI's `file_name`; `from_daemon` removed entirely (decl :847, set :857,
+  read :931 at HEAD) so the success and failure branches are symmetric: the
+  GUI writes the single row for both outcomes.
+- `core/src/commands/history.rs:100` (F2) — retry calls
+  `retranscribe_entry`; the daemon writes no row and no WAV for it.
+- `core/src/managers/history.rs:52-62` (F3) — migration 9:
+  `CREATE UNIQUE INDEX transcription_history_file_name_uq ON
+  transcription_history(file_name)`.
+- `core/src/managers/history.rs:66-160` (§5.4) — pure dedupe:
+  `FailedRow`, `WavFingerprint {len, sha256(first 4 KiB)}`,
+  `has_nano_suffix`, `fingerprint_wav`, `duplicate_failed_rows`.
+- `core/src/managers/history.rs:261,303` (§5.4) — one-time
+  `dedupe_failed_duplicates` runs in `init_database` BEFORE `to_latest`
+  whenever `user_version < 9`; deletes duplicate failed rows + their orphan
+  WAVs, emits `HistoryUpdatePayload::Deleted` per row. No-op (one indexed
+  read) once no nano-suffixed rows remain; no-op when the table is absent.
+- `core/src/managers/history.rs:469,517-542` (F3) — `save_entry` goes
+  through `insert_or_get_id`: `INSERT … ON CONFLICT(file_name) DO NOTHING`
+  then resolve the existing id when `changes()==0`.
+
+Tests (in-memory sqlite / tempdir; the invariant is named in each):
+- lib `service::batch` (3): `safe_wav_name_accepts_bare_voxix_wav`,
+  `safe_wav_name_rejects_traversal_and_garbage`,
+  `history_mode_defaults_to_service_and_parses_gui`.
+- lib `service::audio_record` (2): `…_returns_row_id` (ids 1,2),
+  `…_refuses_legacy_schema` (`missing column`, DB untouched).
+- lib `managers::history` (+11): `has_nano_suffix_…`,
+  `duplicate_failed_rows_keeps_plain_name_over_nano_suffix` (the user's
+  exact 8-row shape → delete [1,3,4,5,6,8], keep {2,7}),
+  `…_leaves_unique_rows_untouched`, `…_keeps_unreadable_rows`,
+  `…_keeps_lowest_id_when_every_name_is_suffixed`,
+  `unique_file_name_index_rejects_second_insert`,
+  `insert_or_get_id_is_idempotent`,
+  `two_failure_paths_for_one_recording_yield_one_row` (red on HEAD, green
+  after F3 — the schema-level regression guard),
+  `dedupe_failed_duplicates_collapses_the_user_db_and_removes_orphan_wavs`
+  (8 rows/8 WAVs → 2 rows/2 WAVs, survivors = GUI rows; second pass no-op),
+  `dedupe_failed_duplicates_is_noop_without_the_table_or_without_service_rows`,
+  `migrations_reach_unique_index_version`.
+- integration `tests/service_m3.rs` (2, real Axum router + TestEngine):
+  `batch_gui_mode_writes_no_history_row_and_no_wav` (X-History-Mode: gui →
+  no history.db is even created, no recordings/*.wav, no history_entry_id),
+  `batch_service_mode_writes_exactly_one_row_and_returns_its_id` (default →
+  exactly 1 row, id reported in the status, 1 WAV).
+
+Deltas from the trace (and why):
+1. `REQUIRED_COLUMNS` in `audio_record.rs` was 9 entries at HEAD — it did
+   NOT contain `client_label`/`client_icon` (trace §5.1 says it did), so the
+   `ALTER TABLE ADD COLUMN` loop at :129-137 was the only thing that added
+   them for a legacy DB and was not dead code. I added both to
+   `REQUIRED_COLUMNS` (→ 11) and then deleted the loop: a legacy DB is now
+   refused cleanly (`missing column`, trace test #10 requires exactly that)
+   instead of being migrated by the daemon (trace S3's deterministic fix).
+2. The trace's SQL migration (§5.3 "too clever — do not ship it") was not
+   shipped; all legacy dedupe is the Rust §5.4 rule, as instructed.
+3. Daemon-level "failed job writes no row under gui mode" is not driven
+   end-to-end: `TestEngine::batch_transcribe` cannot be made to fail. The
+   failure branch is covered at the schema level
+   (`two_failure_paths_for_one_recording_yield_one_row`).
+4. F5 (frontend secondary sort) not done — trace marks it optional and moot
+   after F3. No UI file touched, so tsc/lint do not apply.
+5. The brief said "X-Entry-Id header or DTO field"; the trace specifies
+   X-History-Mode + X-Recording-Name and deliberately sends no id on retry
+   (§5.2). Followed the trace.
+
+Migration / cleanup behaviour (verified against a COPY of the live DB):
+The user's DB had grown to 10 rows / 10 WAVs / 3 recordings (rows 9+10
+appeared at 16:08 from the still-running old binary, same signature).
+Running the real `dedupe_failed_duplicates` + `MIGRATIONS` against that copy:
+user_version 8 → 9 (unique index created cleanly), removed rows
+[1,3,4,5,6,8,9] + their WAVs, kept [2,7,10] (the GUI-named rows), 10 WAVs →
+3, second pass no-op. The real DB was never written to.
+
+RC4 collision: the BUG2 agent independently implemented the daemon logger in
+`core/src/service/mod.rs` (their `StderrLogger` + `build_daemon_filter` +
+`init_daemon_logger`, reading the GUI's Log Level setting) while I had a
+`ServeLogger` + `voxix-serve.log` in the same file. To leave one owner, I
+withdrew my implementation in full; RC4 is theirs. BUG2's `main.rs` edit
+carries a duplicated comment line (2 identical `// The daemon's log backend
+writes to stderr…` lines) — not touched, flagged for them.
+
+Gates (verbatim): `cargo test -p voxix` — lib 388 passed (355 baseline + 33:
+26 BUG3 + 7 from the other agents' overlaid files), integration
+service_inproc 1 / service_m1 13 / service_m2 11 / service_m3 18 (16 + 2) /
+service_m5 5, doctests 0, 0 failed. `cargo test -p voxix-keys` 83 + 6, 0
+failed. `cargo check -p voxix`: 18 lib warnings at pristine HEAD, 18 with my
+tree (verified by full rebuild of both in the same isolated target; the one
+extra in the shared working tree is BUG1's new `voxix_keys.rs` code).
+`cargo build -p voxix` success. `rustfmt --check` clean on every touched
+file. Pre-existing: `service::engine::tests::ensure_model_loaded_sees_
+artifact_installed_after_startup` (BUG2's file) flaked once in the baseline
+run (order-dependent), passed on every rerun.
+
+Unit-tested vs live-check: everything above is unit/integration-tested on
+in-memory SQLite, tempdirs, and a copy of the live DB. NOT live-checked: the
+running voxix (pids 2437579 / 2437668, `/usr/bin/voxix` from the deb) is the
+OLD binary and was never restarted or signalled, per the rules — the user's
+next launch of the rebuilt binary is what runs migration 9 and the cleanup
+on the real DB. Owed live check: start the rebuilt GUI → History shows 3
+rows (was 10), `recordings/` holds 3 WAVs, one failed dictation → 1 row,
+Retry → still 1 row, no new WAV.
+
+Environment notes: `/tmp` is a 16 GB tmpfs at 100 % (14 GB is BUG2's
+worktree); tests were run with `TMPDIR` on the home filesystem. Scratch
+under `~/.cache/opencode-bug3/` (gate tree, rehearsal DB copy) — safe to
+delete.
+
+## BUG1 fix agent log (2026-12-02)
+
+Spec: `_BUG1_hotkey_reset_trace.md` §6, executed as written except where
+noted under Deltas. Trace baseline `d6fa968`; `shortcut/` and `ui/` are
+byte-identical from there through `2afe041`, so every trace line number
+held.
+
+### Root cause fixed
+`change_binding_transaction` (`linux_hotkey_sink.rs`) registered the new
+listener and then unregistered by binding id. Both Linux backends are
+id-keyed (`voxix_keys.rs:299 do_unregister`, `rdev_backend.rs:163`), so
+step 4 deleted the listener step 3 had just added — the user's "first set
+does nothing". Fix: unregister old (step 3) BEFORE register new (step 4),
+rollback arms rewritten per the spec. Regression: `329350d` introduced the
+transaction; the pre-`329350d` `change_binding` used the correct order.
+
+### Second, pre-existing defect found by T2 (not in the trace)
+The trace's §2f table says the net `bindings_by_id` after change #1 is
+`{transcribe → SUPER+slash}`. It is not: step 5 inserts the new mapping,
+then its "old binding needed no sink" `else` arm removes `bindings_by_id
+[old.id]` — the same id — leaving it EMPTY. Independent of listener order;
+present in HEAD. Consequence: `release_locked` (keyed on `bindings_by_id`)
+could never release the `super+/` sink reference after the user's exact
+flow, and reconcile/health/shutdown could not see the binding (a Hyprland
+`configreloaded` would not re-create the sink). Fix: that `else` arm now
+only runs when `new_spec.is_none()` (`else if new_spec.is_none()`). T2
+asserts it via the production path (`unregister_checked` must find and
+clear the mapping and drop the id's reference).
+
+### Changes (file:line, final tree — post-rustfmt, verified)
+`core/src/shortcut/linux_hotkey_sink.rs`
+- :3168-3194 doc-comment: order 3↔4 swapped, failure text updated, BUG1 note.
+- :3235-3244 `old_key` capture moved ABOVE the listener steps (spec note).
+- :3246-3308 step 3 = unregister OLD, rollback: release new sink ref,
+  re-verify + re-register old, restore maps, `ApplyFailed` (recoverable).
+- :3310-3353 step 4 = register NEW, rollback: release new, re-register
+  old unconditionally, restore maps, return `RegistrationFailed`.
+- :3373-3382 step 5 `else if new_spec.is_none()` (second defect above).
+- :4754-4759 FakeRegistrar doc: id-keyed, like the Linux backends.
+- :4835-4851 `FakeRegistrar::unregister` drops by id (T0).
+- :4784 `has_raw` helper; :4807 `fail_register_once` (T5b).
+- :5128-5147 test helpers `sink_key`, `assert_manager_maps_to`.
+- :5164 `let mut new` → `let new` (pre-existing test-only warning; T1 file).
+- :5209 T1 exact-listener assertion.
+- :5221-5295 T2 `first_set_keeps_listener` (+ release-by-id check);
+  :5297 / :5302 the two ids (S1 coverage).
+- :5307-5341 T3 reverse direction. :5344-5382 T4 printable→printable.
+- :5385-5433 T5a old-unregister failure. :5436-5482 T5b new-register failure.
+
+`core/src/shortcut/voxix_keys.rs`
+- :61-147 `HotkeyMaps` (T6): owns both maps; `take_stale` (:90), `insert`
+  (:101, self-consistent: evicts the superseded reverse entry), `remove`
+  (:117, id-keyed, returns `(HotkeyId, raw)`), `lookup` (:124);
+  `len/is_empty/raw_of` are `#[cfg(test)]` accessors.
+- :264-305 manager thread uses `maps`; call sites switched.
+- :325-368 `do_register` via `maps.take_stale`/`insert`; :365 `info!`
+  "voxix-keys: registered '{raw}' for '{id}'".
+- :370-386 `do_unregister` via `maps.remove`; :385 `info!` "voxix-keys:
+  unregistered '{raw}' for '{id}'" (raw = what the backend HELD under the
+  id, captured before removal — this is the line that makes a future
+  id-keyed slip a one-line log read).
+- :776-786 `stop_voxix_keys_recording` comment corrected (frontend stops
+  BEFORE `change_binding`; resume re-registers the old raw).
+- :788-994 T6 unit tests (8): the documented invariant
+  "unregister(id) after register(id,new) removes new", double-register,
+  take_stale, per-id lookup, and both orders over 4 (old,new) pairs.
+
+### Deltas from the trace spec (+why)
+1. Spec §6 step-4 rollback block does not compile as written: it mixes
+   `Result<_, SinkError>` (`ensure_key_locked`) with `Result<(), String>`
+   (`registrar.register`) in the `and_then`/match arms. Applied the same
+   `.map_err(|msg| self.backend_error(...))` the spec's own step-3 block
+   uses. No semantic change.
+2. Step-5 `else if new_spec.is_none()` — not in the spec; required for
+   T2's own `bindings_by_id` assertion and for I3 (see above).
+3. Spec says the stale comment is at `mod.rs:699-701`; it is at
+   `voxix_keys.rs:699-701` (`stop_voxix_keys_recording` lives there;
+   `mod.rs:699-701` is unrelated code in the Complete arm). Fixed the
+   right one.
+4. `do_unregister` log: the spec's `'unregistered {raw}'` needs the raw,
+   which `do_unregister` was not handed; sourced from `hotkey_to_binding`
+   before removal. Also made the map removal precede the backend call so
+   a failed backend unregister still leaves the maps consistent with the
+   backend (the hotkey may be gone) — previously a failed unregister left
+   `binding_to_hotkey` pointing at a possibly-dead id.
+5. `HotkeyMaps::insert` evicts a superseded reverse entry even when the
+   caller skips `take_stale` (defensive; the manager thread always calls
+   `take_stale` first).
+6. T6 lives in the app crate (`voxix_keys.rs`), not `voxix-keys`: the
+   helper wraps the manager thread's maps, and `HotkeyId` is not
+   constructible outside the crate — tests mint ids via its
+   `#[serde(transparent)]` Deserialize, so they stay pure (no evdev).
+   `cargo test -p voxix-keys` is therefore unchanged (83+6).
+7. Baseline: true clean-HEAD lib count is 355, not 352 (the trace measured
+   before later commits landed). 355 + 13 mine = 368.
+
+### Gates (verbatim)
+Red→green (T0 first, transaction unfixed, then fixed):
+- RED, T0+T1 only: `test result: FAILED. 30 passed; 1 failed` —
+  `same_id_transaction_keeps_new_sink_bound ... FAILED`, `panicked at
+  linux_hotkey_sink.rs:5126:9: assertion failed: h.registrar.has(...)`.
+- RED, final tests against the buggy order (isolated tree, only the two
+  step blocks swapped back): `test result: FAILED. 31 passed; 5 failed` —
+  T2 ×2, T3, T4, T1 all `left: []` ("exactly one listener, for the NEW
+  raw, must survive the first set").
+- GREEN, final code: `test result: ok. 36 passed; 0 failed`.
+`cargo test -p voxix` (isolated worktree = `2afe041` + my 2 files): lib
+**368 passed; 0 failed** (355 + 13), integration service_inproc 1 /
+service_m1 13 / service_m2 11 / service_m3 16 / service_m5 5, doctests 0.
+Shared working tree with the other agents' uncommitted work overlaid:
+lib 391 passed, integration 1/13/11/18/5, 0 failed (the extras are
+BUG2/BUG3's `service/*` tests, not mine). `cargo test -p voxix-keys` 83
++ 6, 0 failed (unchanged). `cargo check -p voxix --lib`: **18 warnings**
+at HEAD, **18** with my tree, 0 in my files (an interim 19th —
+`len/is_empty/raw_of never used` — was fixed with `#[cfg(test)]`; the
+BUG3 log's "one extra is BUG1's" note refers to it). `cargo build`:
+Finished. `rustfmt --check --edition 2021` clean on both touched files
+(both were clean at HEAD, so no untouched-line churn). `bunx tsc
+--noEmit` and `bun run lint`: clean, unchanged (no UI touch).
+
+### Unit-tested vs owed live check
+Unit-tested: transaction order in all 4 directions × both user-facing ids,
+exact-listener state, manager maps (`raw_by_id`/`bindings_by_id`/`active`),
+sink release via the production path, both rollback arms, and the
+id-keyed maps contract (pure). Owed to the user (trace §6 live checklist,
+verbatim):
+```
+# fresh settings (transcribe = alt), start Voxix, then in Settings:
+1. Record Transcribe → press Super+/  → release.
+2. Immediately (no re-set) press Super+/ in any app.
+   EXPECT: recording starts on the FIRST press.
+3. tail -n 40 ~/.local/share/dev.xix3r.voxix/logs/voxix.log | grep -E "shortcut|hotkey"
+   EXPECT (with the info! promotion): "unregistered 'transcribe' for 'alt'" then
+         "registered 'transcribe' for 'super+/'", in THAT order, and no second
+         unregister after the register.
+4. Repeat with Transcribe → Alt (reverse direction) and with Ctrl+Shift+Space → Super+,
+   (post-process binding) — first press must work each time.
+```
+Negative check (old build): step 2 does nothing; step 3 shows only the
+sink "adopted as external" line and `changed to 'super+/'`. Note the
+installed app (pids 2437579 / 2437668) is the OLD binary — never
+restarted or signalled, per the rules.
+
+### Coordination notes
+Two other agents were editing `core/src/service/*`, `actions.rs`,
+`commands/history.rs`, `managers/history.rs`, `tests/service_m3.rs` in the
+same tree throughout; their tree was transiently uncompilable several
+times (never in `shortcut/`). To gate deterministically I used a detached
+worktree at `2afe041` + only my two files (now removed). `/tmp` is a 16 GB
+tmpfs — my isolated target briefly filled it; cleaned (13.8 GB via `cargo
+clean`), then re-used the shared `core/target`. Not done, by scope: the
+optional resume-skip optimisation; the hex-shaped `rebind` backend command
+(trace §7 follow-up); a listener-level health probe (S7).
+
+## C1+D2 fix agent log
+
+Scope: the two release-blocking silent-failure bugs from
+`_REVIEW_crawler_silent_failures.md` — C1 (daemon has no logger) and D2
+(corrupt `clients.json` silently revokes every SDK/phone token). Files:
+`core/src/service/mod.rs`, `core/src/main.rs`, `core/src/service/auth.rs`.
+Nothing else touched; `batch.rs` left to BUG3.
+
+### C1 — `voxix serve` now installs a logger (mod.rs, main.rs)
+
+`init_daemon_logger(&cfg.data_dir)` is called in `run_serve_cli` right after
+`from_options` and before `build_engine`. Nothing between `portable::init()`
+and that point emits a `log::` record (verified: `config.rs`, `notify.rs`,
+`portable.rs` have zero `log::` sites), so this is strictly before the first
+runtime `log::` call — the managers log from construction. Covers both
+daemon modes (Standalone + Embedded) since `run_serve_cli` is their single
+funnel; `--check-process-policy` exits earlier and needs nothing.
+
+Backend: `env_filter::FilteredLog<StderrLogger>` — the exact composition the
+`env_filter` crate documents for "use in your own logger". No new dependency
+(`log` 0.4 + `env_filter` 0.1 were already direct deps; `Cargo.toml` is
+untouched). There is no standalone logger crate in the tree to reuse
+(`env_logger`/`fern`/`simplelog`/`tracing-subscriber` all absent; the GUI's
+`tauri-plugin-log` needs an `AppHandle`), so the sink is ~30 lines.
+
+- Sink = **stderr**, one line per record, shaped like the GUI's own records
+  (`[YYYY-MM-DD][HH:MM:SS][target][LEVEL] msg`) so forwarded lines read
+  natively in `voxix.log` and land in the journal under systemd. Embedded
+  newlines are folded to `\n  ` because the GUI pump re-logs stderr *per
+  line* — an unfolded record would split into an unlevelled second line. The
+  level lives inside the text because the pump re-tags every line DEBUG.
+- Level = same contract as the GUI's `build_console_filter()` (lib.rs:85):
+  `RUST_LOG` wins when set (same `try_parse`, same invalid-spec → Info
+  fallback, same warn text); otherwise the user's Log Level **setting**, via
+  the identical `LogLevel → tauri_plugin_log::LogLevel → log::Level →
+  to_level_filter()` chain the GUI uses for `FILE_LOG_LEVEL`. Rationale: the
+  GUI applies that setting to its file target, and the daemon's stderr lines
+  end up in that file via the pump. Settings are read from
+  `<cfg.data_dir>/settings_store.json` — the same file the engine's
+  `RuntimeContext::file` reads — not `portable::store_path()` (which is a
+  relative plugin-store handle in non-portable mode, not a real path).
+- `log::set_max_level` is set from the filter so `log_enabled!` agrees.
+- Idempotent: a second `set_boxed_logger` (integration tests call
+  `run_serve_cli` per-process) is a no-op, never an abort.
+- `main.rs`: `log::logger().flush()` before `process::exit` (no destructors
+  run). The sink already flushes per record; this is belt-and-braces.
+
+Collision, resolved: the BUG3 agent had a parallel `ServeLogger` +
+`voxix-serve.log` in the same file and the same function; we were editing
+`mod.rs` within seconds of each other. They withdrew theirs in full (their
+log, "RC4 collision") and flagged a duplicated comment my second `main.rs`
+edit had left behind — correct, fixed here. One owner (this agent).
+
+Code-read of the three named sites (all use explicit `target:`, so they are
+reachable regardless of module path): `batch.rs:484` `job {jid} engine
+failure: …` (ERROR, `service::batch`); `batch.rs:497` `batch worker
+panicked` (ERROR); `engine.rs:646/661/665` managed-download failures (ERROR,
+`service::engine`). Line numbers shifted from the review (BUG3's concurrent
+edits); the sites are intact.
+
+Runtime confirmation without touching the app: the sink + filter were
+extracted byte-for-byte into a throwaway binary under `/tmp/opencode` (no
+voxix process started). Observed on stderr: at the **Error floor** all three
+ERROR sites still emit (the BUG2 line can never be filtered out); at Info,
+WARN passes and DEBUG/TRACE do not; at Debug (the user's live setting)
+DEBUG passes; `RUST_LOG=warn,service::engine=debug` honors per-target
+directives; `RUST_LOG=off` is a clean opt-out; multi-line records fold.
+
+### D2 — corrupt client sidecar is quarantined, not overwritten (auth.rs)
+
+`read_client_list` (returned `vec![]` on ANY error) is replaced by
+`load_client_list -> Result`: `NotFound` → `Ok(vec![])` (normal first run);
+any other io error or a parse error → `Err` naming the path and the failure
+kind — never the body (verifier hashes).
+
+Two readers, two contracts:
+- `verify_against_clients` (daemon request path, `state.rs:553`) is
+  **read-only**: on `Err` it `log::warn!`s and denies. It never quarantines
+  or rewrites — it runs on every auth miss.
+- `ensure_gui_client_token` (GUI launch) step 2 goes through
+  `load_client_list_for_rewrite`: on `Err` → `log::warn!` (error + path) →
+  quarantine the file as `clients.json.corrupt-<YYYYMMDD-HHMMSS>` (same
+  stamp + rename + warn style as `quarantine_history_db`, lib.rs:213) →
+  proceed with an empty list and regenerate (GUI client re-added). **If the
+  quarantine rename fails, the rewrite is refused** (`Err` propagates; GUI
+  shows "service client registration failed"). Nothing is ever destroyed.
+
+Tests (4, in `auth.rs`'s existing `tests` module, `TempDir` pattern from
+`managers/model.rs`): the brief's (a) quarantined copy exists with the
+original bytes, (b) fresh valid file results, (c) GUI token verifies and is
+idempotent on re-read; plus verify-path-is-read-only and
+quarantine-failure-refuses-the-rewrite (dir made `0o500` so the rename
+fails; original bytes intact afterwards).
+
+Sibling audit (`service-auth.json`): **not** the same shape — no fix needed.
+`TokenStore::load_record` already returns `Result` without swallowing, and
+its only caller (`serve_standalone`) exits on `Err` instead of writing;
+`ensure_record` only writes when the file is *absent*, so a corrupt
+`service-auth.json` is never overwritten. It already refuses rather than
+destroys. Diagnostic-only improvement applied: its two `map_err`s now
+include the file path (`<path>: invalid JSON: …`) so the startup refusal
+points at the cause. `gui-client.json` (step 1 of `ensure_gui_client_token`)
+still swallows read/parse errors deliberately: a bad GUI plaintext only
+causes the GUI's own token to be re-minted — no other client is affected.
+
+### Gates (verbatim)
+
+Baseline measured at start (concurrent agents had already landed):
+`cargo test -p voxix --lib` → **384 passed; 0 failed**. After:
+`cargo test -p voxix --lib` → **391 passed; 0 failed** (+7 = 4 auth + 3
+logger; delta 0 failures). Integration, all green, 0 failed:
+`service_inproc` 1 (exercises `ensure_gui_client_token` +
+`verify_against_clients`), `service_m1` 13, `service_m2` 11, `service_m3` 18,
+`service_m5` 5; `main.rs` unittests 0. `cargo check -p voxix`: 19 lib
+warnings at baseline → 18 after; **0 in `auth.rs` / `service/mod.rs` /
+`main.rs`** (the −1 is another agent's `len/is_empty/raw_of` becoming used).
+`cargo build -p voxix` success. `rustfmt --check` clean on all three touched
+files. No UI touch → tsc/lint unchanged. Running pids 2437579 / 2437668
+never restarted or signalled; no settings writes, no synthetic input.
+
+### Unit-tested vs live-check
+
+Unit/integration-tested: quarantine + regenerate, read-only verify path,
+refuse-on-quarantine-failure, logger gating/format/fold (unit), full
+`cargo test`/`build`. NOT live-checked (the running daemon is the old
+`/usr/bin/voxix` binary): owed live check after the user restarts the app —
+(1) trigger a daemon-side failure (e.g. select a not-downloaded model and
+dictate) and confirm an `auto-start serve: […][service::batch][ERROR] job …`
+line appears in `~/.local/share/dev.xix3r.voxix/logs/voxix.log` for the
+first time; (2) corrupt `state/clients.json`, relaunch the GUI → the phone
+still authenticates, `clients.json.corrupt-<ts>` sits beside a fresh
+`clients.json`, and a warn line names both paths.
+
+### Owed / out of scope (recorded, not done)
+
+- **C4** (log rotation): `KeepOne` @ 500 KB under the DEBUG `rdev` firehose
+  gives `voxix.log` ~15 min of memory; forwarded daemon ERRORs will be
+  rotated away too. Needs `KeepSome(n)` or a per-target cap on
+  `rdev_backend`. NOT this agent's.
+- **Pump level footgun (C3-adjacent, pre-existing, left alone):** the GUI
+  pump is `log::debug!`. The user's live `log_level = "debug"`, so lines pass
+  today — but if Log Level is ever set to Info, forwarded daemon ERRORs are
+  filtered out of `voxix.log`. The crawler's "do not change the pump level"
+  was scoped to the *wrong-hypothesis* fix; raising this one line to `warn`
+  (or parsing the embedded `[ERROR]` tag) is a one-line follow-up worth
+  considering. Prefix unification (`auto-start serve:` vs `voxix serve:`)
+  also still open — `grep "service::"` finds both today.
+- **`RUST_LOG` footgun (parity, documented not changed):** a bare non-level
+  token (`RUST_LOG=not a level!!`) is accepted by `env_filter` as a *module
+  directive*, so nothing matches and the daemon goes fully silent with no
+  warning. This is identical to the GUI's `build_console_filter` (its warn
+  only fires on `Err`, e.g. `bogus=level`), and the brief requires `RUST_LOG`
+  to work identically — so it was left as parity rather than diverge.
+- D1, D3, D4–D13: not assigned to this agent.
+- Pre-existing flake noted by another agent
+  (`service::engine::tests::ensure_model_loaded_sees_artifact_installed_after_startup`,
+  BUG2's file, order-dependent): did not reproduce in 2 full runs here.

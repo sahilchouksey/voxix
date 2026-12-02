@@ -1110,6 +1110,19 @@ impl ModelManager {
         Ok(())
     }
 
+    /// The only ordered way to reconcile the selection: re-derive
+    /// `is_downloaded` from disk **first**, then consult it.
+    ///
+    /// Invariant (BUG2 row H): never call
+    /// [`reconcile_selected_model_if_needed`](Self::reconcile_selected_model_if_needed)
+    /// on the daemon's registry without a prior
+    /// [`update_download_status`](Self::update_download_status) in the same
+    /// call. The flag is a per-process cache; reconciling on a stale one
+    /// clears `selected_model` and `onboarding_completed` on disk for a model
+    /// that is installed, re-opening onboarding. The two direct callers in
+    /// this file are compliant by construction: `with_context` runs
+    /// `update_download_status` immediately beforehand, and `rescan_models`
+    /// does the same before its reconcile.
     pub(crate) fn refresh_download_status_and_reconcile_selection(&self) -> Result<()> {
         self.update_download_status()?;
         let result = self.reconcile_selected_model_if_needed();
@@ -2339,6 +2352,117 @@ mod tests {
 
         let reconciled = ctx.settings();
         assert_eq!(reconciled.selected_model, "selected");
+        assert!(reconciled.onboarding_completed);
+    }
+
+    /// Lay out a completed hf-hub download the way `api/tokio.rs` commits it:
+    /// blob → snapshot symlink → `refs/<sha>`. This is the on-disk state the
+    /// GUI leaves behind after `download_hf_model`, which the daemon never
+    /// observes unless it re-derives `is_downloaded`.
+    fn seed_hf_cache_artifact(temp: &TempDir, repo_id: &str, revision: &str, filename: &str) {
+        let repo_dir = temp
+            .path()
+            .join("hf_cache")
+            .join(format!("models--{}", repo_id.replace('/', "--")));
+        fs::create_dir_all(repo_dir.join("blobs")).unwrap();
+        fs::create_dir_all(repo_dir.join("snapshots").join(revision)).unwrap();
+        fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        let blob = repo_dir.join("blobs").join("deadbeef");
+        fs::write(&blob, b"gguf").unwrap();
+        std::os::unix::fs::symlink(
+            std::path::Path::new("../../blobs").join("deadbeef"),
+            repo_dir.join("snapshots").join(revision).join(filename),
+        )
+        .unwrap();
+        fs::write(repo_dir.join("refs").join(revision), revision).unwrap();
+    }
+
+    /// Regression (BUG2): a registry built while the artifact was absent must
+    /// flip to downloaded once the HF cache layout appears on disk — this is
+    /// exactly what the daemon's registry sees after the GUI downloads.
+    #[test]
+    fn update_download_status_recovers_model_installed_after_startup() {
+        let temp = TempDir::new().unwrap();
+        let ctx = Arc::new(RuntimeContext::file(temp.path().to_path_buf(), None));
+        let repo_id = "org/repo";
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let filename = "model-Q5_K_M.gguf";
+        let id = format!("{repo_id}/{filename}");
+
+        // Seeded as a not-downloaded HF catalog entry (startup state).
+        let mut entry = readiness_test_model(&id, false);
+        entry.filename = filename.to_string();
+        entry.source = ModelSource::HuggingFace {
+            repo_id: repo_id.to_string(),
+            revision: revision.to_string(),
+        };
+        let manager =
+            ModelManager::test_registry_with_context(ctx, HashMap::from([(id.clone(), entry)]));
+        assert!(!manager.get_model_info(&id).unwrap().is_downloaded);
+
+        seed_hf_cache_artifact(&temp, repo_id, revision, filename);
+
+        // The daemon's load path does this before consulting the flag.
+        manager.update_download_status().unwrap();
+
+        let info = manager.get_model_info(&id).unwrap();
+        assert!(
+            info.is_downloaded,
+            "artifact on disk must be reported downloaded"
+        );
+        assert!(manager.get_model_path(&id).is_ok());
+    }
+
+    /// The load path must consult the filesystem, not a stale flag: after the
+    /// refresh the selection must survive reconciliation. With the stale
+    /// flag `reconcile_selected_model_if_needed` would clear the user's
+    /// selection and onboarding — the latent BUG2 row H.
+    #[test]
+    fn reconcile_keeps_selection_once_artifact_appears() {
+        let temp = TempDir::new().unwrap();
+        let ctx = Arc::new(RuntimeContext::file(temp.path().to_path_buf(), None));
+        let repo_id = "org/repo";
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let filename = "model-Q5_K_M.gguf";
+        let id = format!("{repo_id}/{filename}");
+
+        let mut settings = ctx.settings();
+        settings.selected_model = id.clone();
+        settings.onboarding_completed = true;
+        ctx.write_settings(&settings);
+
+        // Registry built before the artifact existed (daemon startup state).
+        let mut entry = readiness_test_model(&id, false);
+        entry.filename = filename.to_string();
+        entry.source = ModelSource::HuggingFace {
+            repo_id: repo_id.to_string(),
+            revision: revision.to_string(),
+        };
+        let manager = ModelManager::test_registry_with_context(
+            ctx.clone(),
+            HashMap::from([(id.clone(), entry)]),
+        );
+
+        seed_hf_cache_artifact(&temp, repo_id, revision, filename);
+
+        // Prove the hazard is real: reconciling on the stale registry clears
+        // the selection even though the artifact is on disk.
+        manager.reconcile_selected_model_if_needed().unwrap();
+        let stale = ctx.settings();
+        assert!(stale.selected_model.is_empty());
+        assert!(!stale.onboarding_completed);
+
+        // Restore the user's selection and run the ordered refresh → reconcile
+        // pair that the daemon is allowed to use.
+        settings.selected_model = id.clone();
+        settings.onboarding_completed = true;
+        ctx.write_settings(&settings);
+        manager
+            .refresh_download_status_and_reconcile_selection()
+            .unwrap();
+
+        let reconciled = ctx.settings();
+        assert_eq!(reconciled.selected_model, id);
         assert!(reconciled.onboarding_completed);
     }
 

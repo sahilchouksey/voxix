@@ -1,11 +1,15 @@
 //! Persist raw batch WAV bytes + GUI history rows (best-effort, log-only).
 //!
-//! Mirrors the GUI dictation path: before decoding, the raw request body is
-//! written verbatim to `<data_dir>/recordings/<file_name>.wav` using the same
-//! `voxix-<unix-secs>.wav` naming the GUI uses. After the background batch
-//! task settles (completed/failed/panicked — never cancelled), a row is
+//! For callers that delegate history to the service (SDK/phone clients —
+//! the default `X-History-Mode: service`), the raw request body is written
+//! verbatim to `<data_dir>/recordings/<file_name>.wav` using the same
+//! `voxix-<unix-secs>.wav` naming the GUI uses, and after the background
+//! batch task settles (completed/failed/panicked — never cancelled) a row is
 //! inserted into the GUI's `history.db` `transcription_history` table so the
-//! keyboard's History tab can replay the audio or retry the transcription.
+//! History tab can replay the audio or retry the transcription.
+//!
+//! The GUI itself never delegates: it sends `X-History-Mode: gui` and writes
+//! its own single row, so this module is not on the GUI dictation/retry path.
 //!
 //! All failures are log-only; nothing in this module may panic the worker.
 
@@ -59,7 +63,7 @@ fn gui_title(timestamp: i64) -> String {
     }
 }
 
-const REQUIRED_COLUMNS: [&str; 9] = [
+const REQUIRED_COLUMNS: [&str; 11] = [
     "id",
     "file_name",
     "timestamp",
@@ -69,6 +73,8 @@ const REQUIRED_COLUMNS: [&str; 9] = [
     "post_processed_text",
     "post_process_prompt",
     "post_process_requested",
+    "client_label",
+    "client_icon",
 ];
 
 /// Insert a `transcription_history` row mirroring `HistoryManager::save_entry`:
@@ -78,14 +84,15 @@ const REQUIRED_COLUMNS: [&str; 9] = [
 /// Defensive schema check first: `CREATE TABLE IF NOT EXISTS` matching the live
 /// schema, then `PRAGMA table_info` must contain every expected column — if it
 /// doesn't, the insert is skipped rather than writing garbage into a DB whose
-/// schema drifted.
+/// schema drifted. Returns the new row's `id` so the service can report it to
+/// the caller in the job status.
 pub fn save_gui_history_entry(
     data_dir: &Path,
     file_name: &str,
     transcription_text: &str,
     client_label: Option<&str>,
     client_icon: Option<&str>,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let db_path = data_dir.join("history.db");
     let conn = Connection::open(&db_path)
         .map_err(|e| format!("cannot open {}: {e}", db_path.display()))?;
@@ -125,16 +132,6 @@ pub fn save_gui_history_entry(
             ));
         }
     }
-    // Idempotently add new optional columns for pre-existing DBs.
-    for (col, ty) in [("client_label", "TEXT"), ("client_icon", "TEXT")] {
-        if !columns.contains(col) {
-            conn.execute(
-                &format!("ALTER TABLE transcription_history ADD COLUMN {col} {ty}"),
-                [],
-            )
-            .map_err(|e| format!("history.db migration failed: {e}"))?;
-        }
-    }
 
     let timestamp = Utc::now().timestamp(); // seconds, matches save_entry
     let title = gui_title(timestamp);
@@ -165,5 +162,74 @@ pub fn save_gui_history_entry(
         ],
     )
     .map_err(|e| format!("history.db insert failed: {e}"))?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_gui_history_entry_returns_row_id() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let first = save_gui_history_entry(data_dir.path(), "voxix-1.wav", "", None, None)
+            .expect("first insert");
+        let second = save_gui_history_entry(data_dir.path(), "voxix-2.wav", "hello", None, None)
+            .expect("second insert");
+
+        // Invariant: a third-party client gets back the id of the row the
+        // daemon wrote for it, so it can address it later.
+        assert_eq!((first, second), (1, 2));
+
+        let conn = Connection::open(data_dir.path().join("history.db")).expect("open db");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transcription_history", [], |r| {
+                r.get(0)
+            })
+            .expect("count");
+        let text: String = conn
+            .query_row(
+                "SELECT transcription_text FROM transcription_history WHERE id = 2",
+                [],
+                |r| r.get(0),
+            )
+            .expect("text");
+        assert_eq!((count, text.as_str()), (2, "hello"));
+    }
+
+    #[test]
+    fn save_gui_history_entry_refuses_legacy_schema() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let conn = Connection::open(data_dir.path().join("history.db")).expect("open db");
+        // Pre-client_icon schema (migration < 6).
+        conn.execute_batch(
+            "CREATE TABLE transcription_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_name TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                saved BOOLEAN NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                transcription_text TEXT NOT NULL,
+                post_processed_text TEXT,
+                post_process_prompt TEXT,
+                post_process_requested BOOLEAN NOT NULL DEFAULT 0,
+                client_label TEXT
+            );",
+        )
+        .expect("create legacy schema");
+        drop(conn);
+
+        let err = save_gui_history_entry(data_dir.path(), "voxix-1.wav", "", None, None)
+            .expect_err("legacy schema must be refused");
+        assert!(err.contains("missing column"), "{err}");
+
+        let conn = Connection::open(data_dir.path().join("history.db")).expect("open db");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM transcription_history", [], |r| {
+                r.get(0)
+            })
+            .expect("count");
+        // Invariant: a refused write leaves the user's DB untouched.
+        assert_eq!(count, 0);
+    }
 }

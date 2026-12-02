@@ -612,7 +612,28 @@ impl ShortcutAction for TranscribeAction {
 
         // Load ASR model and VAD model in parallel
         let kickoff_started = Instant::now();
-        tm.initiate_model_load();
+
+        // Use the app-facing model capability as the single pre-recording source
+        // for live streaming decisions. Unknown support is represented as false
+        // until the model registry is updated by discovery or runtime load.
+        let settings = get_settings(app);
+        let selected_model_info = app
+            .state::<Arc<ModelManager>>()
+            .get_model_info(&settings.selected_model);
+        let model_supports_streaming = selected_model_info
+            .as_ref()
+            .map(|m| m.supports_streaming)
+            .unwrap_or(false);
+
+        // BUG2 hardening: only load the ASR model in this process when the
+        // dictation will actually be streamed here. A non-streaming model is
+        // transcribed by the daemon (`stop()` falls through to the batch
+        // path), so a GUI-side load is ~1.7 GB RSS for nothing — and its
+        // "Loaded whisper model" line made the daemon's own load failure look
+        // like a flapping load in the field log.
+        if model_supports_streaming {
+            tm.initiate_model_load();
+        }
         let rm_clone = Arc::clone(&rm);
         std::thread::spawn(move || {
             if let Err(e) = rm_clone.preload_vad() {
@@ -628,20 +649,8 @@ impl ShortcutAction for TranscribeAction {
 
         // Get the microphone mode to determine audio feedback timing
         let plan_started = Instant::now();
-        let settings = get_settings(app);
         let is_always_on = settings.always_on_microphone;
 
-        let selected_model_info = app
-            .state::<Arc<ModelManager>>()
-            .get_model_info(&settings.selected_model);
-
-        // Use the app-facing model capability as the single pre-recording source
-        // for live streaming decisions. Unknown support is represented as false
-        // until the model registry is updated by discovery or runtime load.
-        let model_supports_streaming = selected_model_info
-            .as_ref()
-            .map(|m| m.supports_streaming)
-            .unwrap_or(false);
         let vad_policy = if !settings.vad_enabled {
             VadPolicy::Disabled
         } else if model_supports_streaming {
@@ -840,11 +849,6 @@ impl ShortcutAction for TranscribeAction {
                     // running, finalize it and use its text (all audio was already
                     // fed to the stream); otherwise batch-transcribe the samples.
                     let transcription_time = Instant::now();
-                    // Track whether the daemon committed its own history row.
-                    // The streaming path runs in-process (daemon unaware), so the
-                    // GUI must write the row; the batch fallback routes through
-                    // the daemon, which already writes its own row.
-                    let mut from_daemon = false;
                     let transcription_result = match tm.finalize_stream() {
                         // A finalized stream with usable text wins. An empty result
                         // (no active stream, produced nothing, or a finalize error
@@ -853,9 +857,12 @@ impl ShortcutAction for TranscribeAction {
                         // surfaced instead — the worker may still hold the engine,
                         // so a batch fallback would contend with it.
                         Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
+                        // The service is told which recording this is (and that
+                        // the GUI owns the history row), so it writes neither a
+                        // row nor a second WAV copy for it.
                         Ok(_) => {
-                            from_daemon = true;
-                            crate::service::inproc::transcribe_batch(&ah, &samples).await
+                            crate::service::inproc::transcribe_batch(&ah, &samples, &file_name)
+                                .await
                         }
                         Err(err) => Err(err.to_string()),
                     };
@@ -925,10 +932,11 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
-                            // Save to history if WAV was saved and save_history is
-                            // enabled. The daemon batch path already writes its own
-                            // row, so skip the GUI write there to avoid duplicates.
-                            if wav_saved && get_settings(&ah).save_history && !from_daemon {
+                            // One row per recording, written here by the GUI for
+                            // both outcomes (I1, I2). The service is told
+                            // X-History-Mode: gui and never writes a row for this
+                            // request.
+                            if wav_saved && get_settings(&ah).save_history {
                                 if let Err(err) = hm.save_entry(
                                     file_name,
                                     processed.final_text.clone(),
@@ -1020,11 +1028,9 @@ impl ShortcutAction for TranscribeAction {
                             error!("Transcription failed: {}", err);
                             // Save the entry with empty text so the audio is
                             // kept and the user can retry from History; the
-                            // toast carries the id for a one-tap retry.
-                            // NOTE: on the daemon batch path this can duplicate the
-                            // daemon's row — kept deliberately: the Retry toast needs
-                            // a GUI-side entry_id, and the edge (batch fallback that
-                            // then errors) is rare and acceptable.
+                            // toast carries the id for a one-tap retry. The GUI
+                            // is the only writer of this row on every path, so
+                            // this is the single row the recording gets.
                             let mut failed_entry_id: Option<i64> = None;
                             if wav_saved && get_settings(&ah).save_history {
                                 if let Ok(entry) = hm.save_entry(

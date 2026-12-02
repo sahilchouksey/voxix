@@ -976,7 +976,20 @@ impl ShortcutAction for TranscribeAction {
                                                 e
                                             };
                                             crate::overlay::show_error_overlay(&ah_clone, &message);
-                                            let _ = ah_clone.emit("paste-error", message);
+                                            // The payload carries a tag prefix the UI
+                                            // classifies on (item 11): "refused:" =
+                                            // permission refusal (sticky, always
+                                            // shown), "kept:" = transcript preserved
+                                            // on the clipboard (warning-grade), plain
+                                            // = the historical shape.
+                                            let tagged = if message == crate::clipboard::MACOS_POST_EVENT_REFUSED {
+                                                format!("refused:{message}")
+                                            } else if message.contains("Copied to clipboard — press") {
+                                                format!("kept:{message}")
+                                            } else {
+                                                message.clone()
+                                            };
+                                            let _ = ah_clone.emit("paste-error", tagged);
                                         }
                                     }
                                     // On paste failure the overlay is already

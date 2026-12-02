@@ -14,20 +14,23 @@ use crate::settings::{self, ShortcutBinding};
 use super::handler::handle_shortcut_event;
 
 /// Initialize shortcuts using Tauri's global-shortcut plugin.
-/// Registers every binding, then reports any failures as one error so the
-/// caller can surface them instead of silently ending up with dead hotkeys.
+/// Registers every binding, reports each failure on the safety banner, and
+/// fails when a user-facing transcribe binding could not be registered so
+/// the caller can surface it instead of silently ending up with dead
+/// hotkeys.
 pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
     let default_bindings = settings::get_default_settings().bindings;
     let user_settings = settings::load_or_create_app_settings(app);
+    let post_process_enabled = user_settings.post_process_enabled;
 
     // Register all default shortcuts, applying user customizations
-    let mut failures: Vec<String> = Vec::new();
+    let mut outcomes: Vec<super::InitBindingOutcome> = Vec::new();
     for (id, default_binding) in default_bindings {
         if id == "cancel" {
             continue; // Skip cancel shortcut, it will be registered dynamically
         }
         // Skip post-processing shortcut when the feature is disabled
-        if id == "transcribe_with_post_process" && !user_settings.post_process_enabled {
+        if id == "transcribe_with_post_process" && !post_process_enabled {
             continue;
         }
         let binding = user_settings
@@ -45,18 +48,25 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
 
         // Checked path: on sink-managed platforms the Hyprland sink is
         // verified per binding and a failure fails init closed (the caller
-        // keeps the hotkey disabled instead of leaking the key).
-        if let Err(e) = super::register_shortcut_checked(app, &binding) {
-            error!("Failed to register shortcut {} during init: {}", id, e);
-            failures.push(format!("{id}: {e}"));
+        // keeps the hotkey disabled instead of leaking the key). Each
+        // failure is also reported on the safety banner.
+        let result = super::register_shortcut_checked_typed(app, &binding);
+        if let Err(e) = &result {
+            error!(
+                "Failed to register shortcut {} during init: {}",
+                id,
+                e.message()
+            );
+            super::emit_registration_failed(app, &binding, e);
         }
+        outcomes.push(super::InitBindingOutcome {
+            id: id.clone(),
+            user_facing: super::is_user_facing_transcribe_binding(&id, post_process_enabled),
+            error: result.as_ref().err().map(|e| e.message()),
+        });
     }
 
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    super::init_outcome(&outcomes)
 }
 
 /// Validate a shortcut string for the Tauri global-shortcut implementation.

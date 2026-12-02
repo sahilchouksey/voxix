@@ -96,8 +96,7 @@ impl SettingsRepository for TauriRuntimeContext {
     }
 
     fn store(&self, s: &AppSettings) -> Result<(), String> {
-        settings::write_settings(&self.app, s.clone());
-        Ok(())
+        settings::write_settings_checked(&self.app, s.clone())
     }
 }
 
@@ -313,6 +312,57 @@ impl RuntimeContext {
                     AppSettings::default()
                 })
             }
+        }
+    }
+
+    /// Load settings, surfacing an unreadable file instead of papering over
+    /// it with defaults (D3).
+    ///
+    /// `settings()` falls back to `AppSettings::default()` on any load error.
+    /// In the daemon that is a silent wrong answer: defaults carry an empty
+    /// `selected_model`, so every batch/stream/prepare request then fails
+    /// with "no transcription model selected" while the GUI (whose store path
+    /// salvages per-field) happily shows a selected model — the BUG2 shape.
+    /// Here the error is logged with the path and retried once (a torn read
+    /// under a concurrent atomic rename, or a transient I/O hiccup, clears on
+    /// the second try); if it still fails it is returned so the request path
+    /// can surface it.
+    ///
+    /// First run is preserved: a settings file that does not exist yet is not
+    /// an error — the repository yields the defaults for `NotFound`, and only
+    /// parse/permission/I-O failures propagate.
+    pub fn try_settings(&self) -> Result<AppSettings, String> {
+        let load = || match self {
+            RuntimeContext::Tauri(ctx) => SettingsRepository::load(ctx.as_ref()),
+            RuntimeContext::File(ctx) => SettingsRepository::load(ctx.as_ref()),
+        };
+        match load() {
+            Ok(settings) => Ok(settings),
+            Err(first) => {
+                log::error!(
+                    "settings load failed from {}: {first}; retrying once",
+                    self.settings_path()
+                );
+                match load() {
+                    Ok(settings) => Ok(settings),
+                    Err(second) => Err(format!(
+                        "settings file {} is unreadable: {second}",
+                        self.settings_path()
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Human-readable location of the settings this context reads, for error
+    /// messages. The Tauri variant resolves the same path the plugin does.
+    fn settings_path(&self) -> String {
+        match self {
+            RuntimeContext::Tauri(ctx) => crate::portable::app_data_dir(&ctx.app)
+                .map(|d| d.join(settings::SETTINGS_STORE_PATH))
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| format!("<app data dir: {e}>")),
+            RuntimeContext::File(ctx) => ctx.settings_file().display().to_string(),
         }
     }
 

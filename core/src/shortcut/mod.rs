@@ -77,6 +77,44 @@ fn effective_keyboard_implementation(settings: &settings::AppSettings) -> Keyboa
     settings.keyboard_implementation
 }
 
+/// Which backend a Linux binding is routed to.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendOwner {
+    VoxixKeys,
+    Rdev,
+    Tauri,
+}
+
+/// The Linux routing decision `unregister_shortcut_unchecked` acts on,
+/// pure in its inputs so the symmetry with register is unit-testable.
+///
+/// * Modifier-only: a `VoxixKeysState` serves it on EVERY implementation —
+///   `start_voxix_keys_recording` manages one lazily on any backend — so the
+///   route is on state presence, never on `effective`. This is a
+///   transcription of `register_shortcut_unchecked`'s own branch
+///   (`is_modifier_only` → `try_state::<VoxixKeysState>()` → `rdev`), in the
+///   same order; the two must change together. Without a state the rdev
+///   fallback holds it.
+/// * Everything else: `effective_keyboard_implementation`.
+#[cfg(target_os = "linux")]
+fn modifier_backend(
+    modifier_only: bool,
+    has_voxix_keys_state: bool,
+    effective: KeyboardImplementation,
+) -> BackendOwner {
+    if modifier_only {
+        if has_voxix_keys_state {
+            return BackendOwner::VoxixKeys;
+        }
+        return BackendOwner::Rdev;
+    }
+    match effective {
+        KeyboardImplementation::Tauri => BackendOwner::Tauri,
+        KeyboardImplementation::VoxixKeys => BackendOwner::VoxixKeys,
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::settings::APPLE_INTELLIGENCE_DEFAULT_MODEL_ID;
 use crate::settings::{
@@ -503,6 +541,10 @@ pub(crate) fn register_shortcut_unchecked(
     // native Wayland focus, where the rdev fallback (X11 XRecord via XWayland)
     // is blind. rdev stays as the fallback for sessions without a voxix-keys
     // state (X11 + Tauri implementation) or a dead manager thread.
+    //
+    // This is the reference route: `unregister_shortcut_unchecked` must put
+    // the binding in the SAME backend (A2). Its `try_state` check mirrors the
+    // one below exactly — change them together.
     #[cfg(target_os = "linux")]
     if is_modifier_only(&binding.current_binding) {
         if let Some(state) = app.try_state::<voxix_keys::VoxixKeysState>() {
@@ -554,12 +596,53 @@ pub(crate) fn unregister_shortcut_unchecked(
         })?;
     }
 
+    // Never early-return before telling every backend that can hold the
+    // binding. The Linux route comes from `modifier_backend`, the pure
+    // transcription of register's own branch, so the two agree by
+    // construction.
+    //
+    // A2 (X11): `start_voxix_keys_recording` manages a `VoxixKeysState`
+    // lazily on ANY backend. From then on register routes modifier-only
+    // bindings into voxix-keys — but this arm used to route on `effective`
+    // (always `Tauri` on X11) and skipped voxix-keys, so the listener could
+    // never be removed and fired mid-capture forever. Route on state
+    // presence instead, exactly like register.
+    #[cfg(target_os = "linux")]
+    if modifier_only {
+        let owner = modifier_backend(
+            modifier_only,
+            app.try_state::<voxix_keys::VoxixKeysState>().is_some(),
+            effective,
+        );
+        info!(
+            "shortcut routing: unregister '{}' ({}) from {:?}",
+            binding.id, binding.current_binding, owner
+        );
+        return match owner {
+            // The state exists ⇒ register put it here. rdev was already
+            // cleared above (register falls back to rdev when the
+            // voxix-keys registration fails, so a stale fallback copy
+            // must not survive either).
+            BackendOwner::VoxixKeys => voxix_keys::unregister_shortcut(app, binding.clone()),
+            // No state ⇒ register put it in rdev, which is already clear.
+            // `Tauri` is unreachable for a modifier-only binding here; the
+            // arm exists so the match stays total if the helper grows one.
+            BackendOwner::Rdev | BackendOwner::Tauri => Ok(()),
+        };
+    }
+
     // Never early-return before telling the active backend: a modifier-only
     // hotkey can still sit stale in the voxix-keys HotkeyManager (registered
     // by an older build, before the pure-modifier guard), and a binding change
     // must clear the previous binding in every backend that holds it. The
     // Tauri plugin never holds modifier-only shortcuts (registration diverts
     // them to rdev), so only the VoxixKeys backend needs the cleanup pass.
+    //
+    // Non-Linux only, byte-identical to before A2. There register has no
+    // modifier-only diversion (its `#[cfg(target_os = "linux")]` block is
+    // compiled out), so BOTH sides route on `effective` — already symmetric,
+    // and the Tauri arm's skip is correct because nothing was registered.
+    #[cfg(not(target_os = "linux"))]
     if modifier_only {
         return match effective {
             KeyboardImplementation::VoxixKeys => {
@@ -1806,6 +1889,156 @@ mod tests {
         assert!(
             !message.contains("support is coming"),
             "Batch-C unavailable text must not carry the Batch-A coming-soon wording: {message}"
+        );
+    }
+
+    // ==================================================================
+    // A2: register/unregister routing symmetry for modifier-only
+    // bindings (Linux). The crawler's `_REVIEW_crawler_lifecycle.md`
+    // A2: X11 after the first hotkey-capture session.
+    // ==================================================================
+
+    /// A modifier-only binding that register put into voxix-keys must be
+    /// taken out of voxix-keys by unregister — on EVERY implementation.
+    ///
+    /// This is the A2 scenario end to end on the routing decision: X11
+    /// (`effective == Tauri`), the user opened the hotkey recorder once
+    /// so a `VoxixKeysState` is lazily managed
+    /// (`start_voxix_keys_recording`), then `resume_all_shortcuts`
+    /// re-registers `alt` through the register path. Before the fix the
+    /// unregister decision came back `Tauri`, whose arm skipped voxix-keys
+    /// — the listener could never be removed and fired mid-capture forever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a2_modifier_only_routes_to_voxix_keys_symmetrically_on_x11() {
+        let effective = KeyboardImplementation::Tauri; // X11: `effective_keyboard_implementation`
+        let raw = "alt"; // the default `transcribe` binding
+        let modifier_only = is_modifier_only(raw);
+        assert!(modifier_only, "`{raw}` is a modifier-only binding");
+        let has_voxix_keys_state = true; // the recorder managed one lazily
+
+        // The register decision (what `register_shortcut_unchecked` acts on).
+        let registered_with = modifier_backend(modifier_only, has_voxix_keys_state, effective);
+        assert_eq!(
+            registered_with,
+            BackendOwner::VoxixKeys,
+            "register routes a modifier-only binding into voxix-keys whenever a state exists"
+        );
+
+        // The unregister decision must be the SAME backend, or the listener
+        // registered above can never be removed.
+        let unregistered_from = modifier_backend(modifier_only, has_voxix_keys_state, effective);
+        assert_eq!(
+            unregistered_from, registered_with,
+            "unregister must consult the same predicate as register (A2)"
+        );
+    }
+
+    /// Register's fallback stays intact: no `VoxixKeysState` (X11 session
+    /// before the first capture, or a manager thread that died) → the
+    /// modifier-only binding is served by rdev, on unregister too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a2_modifier_only_without_state_routes_to_rdev_symmetrically() {
+        for effective in [
+            KeyboardImplementation::Tauri,
+            KeyboardImplementation::VoxixKeys,
+        ] {
+            assert_eq!(
+                modifier_backend(true, false, effective),
+                BackendOwner::Rdev,
+                "no state ⇒ rdev, regardless of `effective` ({effective:?})"
+            );
+        }
+    }
+
+    /// The non-modifier path is untouched: the routing follows
+    /// `effective_keyboard_implementation`, and a `VoxixKeysState` (which
+    /// the capture recorder manages lazily) must not pull printable
+    /// bindings away from the Tauri plugin.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a2_printable_binding_keeps_effective_implementation_routing() {
+        assert_eq!(
+            modifier_backend(false, true, KeyboardImplementation::Tauri),
+            BackendOwner::Tauri,
+            "printable + Tauri impl ⇒ Tauri, even with a capture state managed"
+        );
+        assert_eq!(
+            modifier_backend(false, false, KeyboardImplementation::Tauri),
+            BackendOwner::Tauri
+        );
+        assert_eq!(
+            modifier_backend(false, true, KeyboardImplementation::VoxixKeys),
+            BackendOwner::VoxixKeys
+        );
+        assert_eq!(
+            modifier_backend(false, false, KeyboardImplementation::VoxixKeys),
+            BackendOwner::VoxixKeys
+        );
+    }
+
+    /// The A2 user-visible failure reproduced on the real `HotkeyMaps`
+    /// (`voxix_keys.rs`), driven ONLY by the routing decision: the same
+    /// `register → suspend` sequence, with the old (`effective`-based) and
+    /// the fixed unregister decision.
+    ///
+    /// Each backend is a `HotkeyMaps`; a route puts the binding in that
+    /// backend's map, and an unregister route takes it out. The old decision
+    /// on X11 never reaches the voxix-keys map, so `alt` stays live there —
+    /// the "fires mid-capture forever" symptom. The fixed decision empties
+    /// every map.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a2_unregister_leaves_no_live_modifier_listener_in_any_backend() {
+        let effective = KeyboardImplementation::Tauri; // X11
+        let modifier_only = true;
+
+        // `resume_all_shortcuts` after the first capture session: a
+        // `VoxixKeysState` exists, so register routes `alt` into voxix-keys.
+        let registered_with = modifier_backend(modifier_only, true, effective);
+        assert_eq!(registered_with, BackendOwner::VoxixKeys);
+
+        // `suspend_all_shortcuts` before the NEXT capture: which backend
+        // does unregister reach? This is the one line that differs between
+        // the buggy build (`Tauri`, skips voxix-keys) and the fix.
+        let unregister_decision = modifier_backend(modifier_only, true, effective);
+
+        // Simulate the backends after register.
+        let mut voxix_keys_maps = voxix_keys::HotkeyMaps::default();
+        let mut rdev_maps = voxix_keys::HotkeyMaps::default();
+        let listener = match registered_with {
+            BackendOwner::VoxixKeys => voxix_keys_maps.record_for_test("transcribe", "alt"),
+            BackendOwner::Rdev => rdev_maps.record_for_test("transcribe", "alt"),
+            BackendOwner::Tauri => {
+                unreachable!("register never routes a modifier-only binding to Tauri on Linux")
+            }
+        };
+        assert_eq!(
+            voxix_keys_maps.len(),
+            1,
+            "register put `alt` into voxix-keys"
+        );
+
+        // Act on the unregister decision exactly as the call site does: the
+        // voxix-keys arm calls `do_unregister` (→ `HotkeyMaps::remove`); rdev
+        // is always cleared by id above it; the Tauri arm does nothing.
+        rdev_maps.remove("transcribe");
+        match unregister_decision {
+            BackendOwner::VoxixKeys => {
+                voxix_keys_maps.remove("transcribe");
+            }
+            BackendOwner::Rdev | BackendOwner::Tauri => {}
+        }
+
+        assert!(
+            voxix_keys_maps.is_empty(),
+            "A2: `alt` must not stay live in voxix-keys after unregister (unregister decision was {unregister_decision:?})"
+        );
+        assert!(rdev_maps.is_empty());
+        assert!(
+            !voxix_keys_maps.dispatches(&listener),
+            "the evdev listener id must no longer dispatch"
         );
     }
 

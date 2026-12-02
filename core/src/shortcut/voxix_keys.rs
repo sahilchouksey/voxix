@@ -78,7 +78,7 @@ enum ManagerCommand {
 /// first**, then register the new one
 /// (`linux_hotkey_sink::change_binding_transaction`, steps 3 and 4).
 #[derive(Debug, Default)]
-struct HotkeyMaps {
+pub(super) struct HotkeyMaps {
     binding_to_hotkey: HashMap<String, HotkeyId>,
     /// (binding_id, hotkey_string)
     hotkey_to_binding: HashMap<HotkeyId, (String, String)>,
@@ -113,8 +113,9 @@ impl HotkeyMaps {
 
     /// Forget and return the listener registered under `binding_id` as
     /// `(hotkey_id, hotkey_string)`. Id-keyed: the accelerator string is
-    /// whatever the id currently maps to.
-    fn remove(&mut self, binding_id: &str) -> Option<(HotkeyId, String)> {
+    /// whatever the id currently maps to. `pub(super)` so the A2 routing
+    /// test in `super` can exercise the production unregister op.
+    pub(super) fn remove(&mut self, binding_id: &str) -> Option<(HotkeyId, String)> {
         let id = self.binding_to_hotkey.remove(binding_id)?;
         let (_, hotkey_string) = self.hotkey_to_binding.remove(&id)?;
         Some((id, hotkey_string))
@@ -128,14 +129,15 @@ impl HotkeyMaps {
     }
 
     /// Number of listeners tracked (one per binding id). Test accessor.
+    /// `pub(super)` for the A2 routing test in `super`.
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.binding_to_hotkey.len()
     }
 
-    /// Test accessor.
+    /// Test accessor. `pub(super)` for the A2 routing test in `super`.
     #[cfg(test)]
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.binding_to_hotkey.is_empty()
     }
 
@@ -147,6 +149,31 @@ impl HotkeyMaps {
             .get(binding_id)
             .and_then(|id| self.hotkey_to_binding.get(id))
             .map(|(_, hotkey_string)| hotkey_string.as_str())
+    }
+
+    /// Test-only seam for the routing tests in `super` (A2): record a
+    /// listener for `binding_id` under the next sequential `HotkeyId`, the
+    /// same ids `HotkeyManager::register` hands out in registration order.
+    /// Mints the id the way this module's own tests do (its `#[serde(transparent)]`
+    /// `Deserialize`); the `u32` field is crate-private to `voxix-keys`.
+    #[cfg(test)]
+    pub(super) fn record_for_test(&mut self, binding_id: &str, hotkey_string: &str) -> HotkeyId {
+        let next = self
+            .hotkey_to_binding
+            .keys()
+            .map(|id| id.as_u32())
+            .max()
+            .map_or(0, |max| max + 1);
+        let id =
+            serde_json::from_str(&next.to_string()).expect("HotkeyId deserializes from its u32");
+        self.insert(binding_id, hotkey_string, id);
+        id
+    }
+
+    /// Test accessor for `super` (A2): does `hotkey_id` still dispatch?
+    #[cfg(test)]
+    pub(super) fn dispatches(&self, hotkey_id: &HotkeyId) -> bool {
+        self.lookup(hotkey_id).is_some()
     }
 }
 

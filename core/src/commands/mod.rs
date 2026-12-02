@@ -3,7 +3,7 @@ pub mod history;
 pub mod models;
 pub mod service;
 
-use crate::settings::{get_settings, write_settings, AppSettings, LogLevel};
+use crate::settings::{get_settings, write_settings_checked, AppSettings, LogLevel};
 use crate::utils::cancel_current_operation;
 use tauri::{AppHandle, Manager};
 
@@ -44,8 +44,7 @@ pub fn set_setting_value(app: AppHandle, key: String, value: String) -> Result<(
     map.insert(key, value);
     let updated: AppSettings =
         serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
-    write_settings(&app, updated);
-    Ok(())
+    write_settings_checked(&app, updated)
 }
 
 #[specta::specta]
@@ -61,9 +60,7 @@ pub fn set_log_level(app: AppHandle, level: LogLevel) -> Result<(), String> {
 
     let mut settings = get_settings(&app);
     settings.log_level = level;
-    write_settings(&app, settings);
-
-    Ok(())
+    write_settings_checked(&app, settings)
 }
 
 /// Try to initialize Enigo (keyboard/mouse simulation).

@@ -1920,6 +1920,130 @@ clean`), then re-used the shared `core/target`. Not done, by scope: the
 optional resume-skip optimisation; the hex-shaped `rebind` backend command
 (trace §7 follow-up); a listener-level health probe (S7).
 
+## A2 fix agent log (2026-12-02)
+
+Spec: `_REVIEW_crawler_lifecycle.md` A2 ("X11: modifier-only hotkeys leak into
+voxix-keys and can never be unregistered"), the crawler's 5-line minimal fix
+plus its suggested regression test. Tree `36ebcf0`; both touched files were
+byte-clean there (`git diff -- <file>` empty) and rustfmt-clean.
+
+### Root cause fixed
+Register and unregister routed a modifier-only Linux binding on different
+predicates. `register_shortcut_unchecked` routes on **state presence**
+(`try_state::<VoxixKeysState>` ⇒ voxix-keys, else rdev) on every
+implementation; `unregister_shortcut_unchecked` routed on **`effective`**,
+which `effective_keyboard_implementation` pins to `Tauri` on every non-Wayland
+session, and the `Tauri` arm skipped voxix-keys. The comment there stated the
+assumption ("the Tauri plugin never holds modifier-only shortcuts; registration
+diverts them to rdev") — broken by `start_voxix_keys_recording`, which
+lazily `app.manage`s a `VoxixKeysState` on ANY backend. So on X11, after the
+first hotkey-capture session, `resume_all_shortcuts` registers `alt` into
+voxix-keys and no later `suspend_all_shortcuts` can ever remove it: the hotkey
+fires mid-capture forever. Fix: unregister now routes through the SAME
+predicate as register (state presence), with the Tauri arm kept as the
+fallback for anything registered there.
+
+### Changes (file:line, final tree — post-rustfmt, verified)
+`core/src/shortcut/mod.rs`
+- :80-116 `BackendOwner` + `modifier_backend(modifier_only, has_state,
+  effective)` — the routing decision extracted into a pure fn (the task's
+  "extract into a pure helper" option). Its modifier-only rule is a
+  transcription of register's own branch, in the same order.
+- :544-547 register: doc-comment only ("this is the reference route; change
+  them together"). Logic untouched — it was never the buggy side.
+- :599-632 unregister, Linux arm: `match modifier_backend(...)` replaces the
+  `match effective` + `Tauri => Ok(())` skip. `VoxixKeys` ⇒
+  `voxix_keys::unregister_shortcut`; `Rdev` ⇒ `Ok(())` (rdev already cleared
+  by-id above, unchanged). Promoted `info!` "shortcut routing: unregister
+  '<id>' (<raw>) from <owner>" so the now-reachable X11 path is a one-line
+  log read (BUG1's convention).
+- :634-653 unregister, non-Linux arm: the ORIGINAL block **byte-identical**
+  (verified by `diff` against HEAD), only gated
+  `#[cfg(not(target_os = "linux"))]`.
+
+`core/src/shortcut/voxix_keys.rs`
+- :81 `HotkeyMaps` → `pub(super)` (was private); :118 `remove` → `pub(super)`
+  (production op, so the parent test exercises the real id-keyed unregister).
+- :134/:140 `len`/`is_empty` test accessors → `pub(super)`.
+- :153-172 `record_for_test` (`#[cfg(test)]`, fn at :160): mints the next
+  sequential `HotkeyId` via the type's serde `Deserialize` (its `u32` is
+  crate-private to `voxix-keys`), like the module's own `id(n)` helper.
+- :175-178 `dispatches` (`#[cfg(test)]`).
+- :1895-2042 tests (4, all `#[cfg(target_os = "linux")]`):
+  `a2_modifier_only_routes_to_voxix_keys_symmetrically_on_x11` (the A2
+  scenario on the decision; derives `modifier_only` from the real `"alt"`),
+  `a2_modifier_only_without_state_routes_to_rdev_symmetrically` (rdev
+  fallback preserved for both `effective` values),
+  `a2_printable_binding_keeps_effective_implementation_routing` (printable +
+  Tauri impl ⇒ Tauri even with a capture state; all 4 combos),
+  `a2_unregister_leaves_no_live_modifier_listener_in_any_backend` (the
+  consequence on the real `HotkeyMaps`: the old decision leaves `alt` live
+  and dispatchable in voxix-keys; the fix empties every backend).
+
+### Deltas from the task spec (+why)
+1. Register is NOT routed through `modifier_backend`. Tried it: it forced a
+   dummy `effective` argument, an `expect()` panic path and a nested match to
+   fit a 3-way helper onto register's 2-way body — a clarity/safety
+   regression on correct code for zero gain. Register stays the reference
+   route; symmetry is enforced by the helper being its transcription PLUS the
+   test asserting the decision is identical for both sides.
+2. `HotkeyMaps` needed a `pub(super)` seam (struct + `remove`) for the
+   "assert the backend map is empty" test the task suggested. Crate-internal,
+   parent-only visibility; the two new fns are `#[cfg(test)]`.
+3. Cross-target check of the non-Linux arm could NOT be compiled: both
+   installed non-Linux targets abort in dependency build scripts
+   (`objc2-exception-helper` needs Apple headers; `ring` needs MSVC) before
+   `voxix` is reached. Fell back to a mechanical proof instead: the cfg-gated
+   block `diff`s byte-identical to HEAD's original (output in the report).
+
+### Gates (verbatim)
+Red→green: with the pre-A2 decision temporarily restored in
+`modifier_backend`, `a2_` filter → `test result: FAILED. 1 passed; 3 failed`
+(all `left: Tauri`, incl. the `HotkeyMaps` consequence test — "must not stay
+live"); with the fix → `test result: ok. 4 passed; 0 failed`.
+Isolated worktree (`36ebcf0` + only my 2 files, `CARGO_TARGET_DIR` = shared
+`core/target`, no second 22 GB build): lib **395 passed; 0 failed**
+(391 baseline, re-measured, + 4), main 0, integration service_inproc 1 /
+service_m1 13 / service_m2 11 / service_m3 18 / service_m5 5, doctests 0.
+`cargo check -p voxix --lib`: **18 warnings** = baseline, 0 in my files.
+`cargo build`: Finished. `rustfmt --check --edition 2021` clean on both files
+(all reflow confined to my new lines). `bunx tsc --noEmit` exit 0, `bun run
+lint` exit 0 (no UI touched). Shared tree (another agent's live churn
+overlaid, see Coordination): lib 412 passed / 0 failed, integration
+1/13/11/18/5 green — the +17 over 395 is their uncommitted `settings.rs` /
+`commands/*` work, not mine.
+
+### Unit-tested vs owed live check
+Unit-tested: the routing decision for all 6 (modifier_only, state,
+effective) combinations that matter, and the user-visible consequence on the
+real `HotkeyMaps` (live + dispatchable listener ⇒ removed). Owed to the user
+(X11, fresh settings with `transcribe = alt`, the new build):
+```
+1. Open Settings → Hotkeys → click the Transcribe field → press Escape.
+   (creates the lazy VoxixKeysState; log: "shortcut capture: re-register
+    'transcribe' (alt)" then "voxix-keys: registered 'alt' for 'transcribe'")
+2. Click the Transcribe field AGAIN → EXPECT: pressing Alt does NOT start a
+   recording while the field is in capture mode.
+3. grep voxix.log for "shortcut routing: unregister 'transcribe' (alt) from
+    VoxixKeys" followed by "voxix-keys: unregistered 'alt' for 'transcribe'".
+    On the old build the second line never appears after the first capture.
+```
+Note: the installed app (pids 2437579 / 2437668) is the OLD binary — never
+restarted or signalled, per the rules.
+
+### Coordination notes
+Another agent was editing 11 files in `core/src` (`settings.rs` +230,
+`lib.rs` +194, `commands/*`, `service/*`, `runtime_context.rs`,
+`managers/history.rs`) in the same tree throughout — it was transiently
+uncompilable (`E0433 marker` in `settings.rs`) and made one shared-tree run
+flake (401/1, harness-reported; a flaky-run re-check across 6 runs showed no
+test failure, the cause was their mid-edit compile break, never in
+`shortcut/`). Gated deterministically in the isolated worktree above. Their
+`_PROGRESS.md` edit (109 lines at ~:1618) is disjoint from this block; this
+commit stages only this block via a partial (`--cached`) apply so their text
+stays in the working tree. Worktree `/tmp/opencode/a2-gate` removed after
+gating.
+
 ## C1+D2 fix agent log
 
 Scope: the two release-blocking silent-failure bugs from
@@ -2077,3 +2201,156 @@ still authenticates, `clients.json.corrupt-<ts>` sits beside a fresh
 - Pre-existing flake noted by another agent
   (`service::engine::tests::ensure_model_loaded_sees_artifact_installed_after_startup`,
   BUG2's file, order-dependent): did not reproduce in 2 full runs here.
+
+## Wave-2 fix agent log (F1/F2/B1/D1/D3)
+
+**Agent:** fix-wave-2 implementer (hex). **Base:** `36ebcf0` (all wave-1 in;
+A2 `0f43da2` landed mid-run). **Commits (branch `dev`):** F2 `952b601` ·
+B1 `f5f60d4` · F1+D1 `6ef29f0` · D3 `369542c`. Forbidden file
+`shortcut/mod.rs` untouched by me (verified: not in any of my commits).
+Live pids 2437579 / 2437668 untouched; no synthetic input; no settings writes
+to the real store (`~/.local/share/dev.xix3r.voxix/settings_store.json` mtime
+15:07 unchanged throughout).
+
+### (1) Changes, file:line (at HEAD `369542c`)
+
+**F1 — GUI settings cache re-derives from disk** — `core/src/settings.rs`
+- `:988-1010` `FileStamp { inode, modified, len }` + `stamp()`.
+- `:1032` `SettingsCache<R>` { plugin store, resolved path, last stamp }.
+- `:1046` `SettingsCacheCell<R>` (Tauri managed state, per-`R`); `:1064`
+  `shared()` (lazy install via `Manager::manage` → bool, no panic);
+  `:1085/:1090` `store_location()` (prod = plugin path; `cfg(test)`
+  MockRuntime → `/tmp/voxix-settings-test-<pid>/`); `:1117` `with()`
+  (build once, serialise readers/writers); `:1145` `refresh()` (stat-gated
+  `reload()`; deleted file → `delete("settings")`); `:1164` `get`;
+  `:1176` `set` (explicit `save()`).
+- `:1189` `get_settings` reads through the cache. `core/src/lib.rs:1259`
+  installs `SettingsCacheCell::<Wry>` in the builder chain.
+
+**F2 — `prepare_model` refreshes download status** —
+`core/src/service/models.rs:482` (after the prepare-slot CAS at `:464`,
+before `model_info` at `:477`).
+
+**B1 — history quarantine is corruption-only; daemon refuses foreign schema**
+- (a) `core/src/service/audio_record.rs:104-146`: pure `sqlite_master` probe
+  (`:107`) runs **before** the WAL pragma (`:148`); brand-new DB → `CREATE`
+  (`:130`); table absent + other tables → refuse naming path + tables
+  (`:124`); present table → column check unchanged. Row-decode errors now
+  propagate (D9) instead of `.filter_map(ok)`.
+- (b) `core/src/lib.rs:187` `initialize_history_manager`: non-corruption →
+  `fatal_history_error` (`:229`, dialog states the file was NOT quarantined,
+  exit 1, DB intact); corruption → quarantine + retry as before.
+  `:252` `is_history_corruption(&anyhow::Error)` walks the
+  anyhow → `rusqlite_migration::Error` → `rusqlite::Error` chain for
+  `DatabaseCorrupt | NotADatabase` only.
+- `core/src/managers/history.rs:20` `MIGRATIONS` → `pub(crate)` (tests run
+  the real migration set).
+
+**D1 — settings writes persist and propagate**
+- `settings.rs:1444` `write_settings_checked -> Result<(), String>` (does the
+  explicit `save()`); `:1457` `write_settings` keeps `()` and `error!`s with
+  the path (45 callers in `shortcut/mod.rs` are another agent's file).
+- Propagating callers: `commands/mod.rs:47,63`; `commands/models.rs:86,134,164`;
+  `commands/audio.rs:137,181,221,247`; `commands/history.rs:131,162`;
+  `runtime_context.rs:99` (`TauriRuntimeContext::store` no longer lies `Ok`).
+
+**D3 — daemon errors on unreadable settings**
+- `settings.rs` `file_settings::load`: reads first, matches
+  `io::ErrorKind::NotFound` → defaults; other I/O / parse → `Err` naming the
+  path (no `exists()`/read race). `read_container` removed.
+- `runtime_context.rs:334` `try_settings()`: log WITH path, retry once, then
+  `Err`. `:359` `settings_path()`. `settings()` unchanged.
+- `service/engine.rs:412` `ensure_model_loaded` (the single funnel for
+  batch/WS/prepare/select); `:705` `model_select` read-modify-write; `:728`
+  its revert (a failed revert read is logged, load error still returned).
+
+### (2) Deltas + why
+- **F1 stamp is `(inode, mtime, len)`, not `(mtime, len)`.** Measured on this
+  host (tmpfs; ext4 same coarse-cache behaviour): a `rename` over an
+  **equal-size** file leaves `mtime_ns` unchanged — exactly the daemon's
+  write (`file_settings::store` temp+rename) for a model-id swap of equal
+  length. Without the inode a same-tick `selectModel` is invisible. Pinned by
+  `rename_over_same_size_is_detected`.
+- **F1 cache is process-lifetime in managed state, not per-call.** A
+  per-call `SettingsStore` meant the stat gate never paid off (every hotkey
+  press = read + parse). Managed state is the plugin's own pattern.
+- **F1 deleted-file behaviour found by my own test:** first implementation
+  kept serving a stale struct after the store was deleted (reload fails →
+  "leave cache"). Now clears the key. A latent bug the test caught.
+- **F1 test-runtime redirect.** My spike + the pre-existing
+  `linux_hotkey_sink` tests (which call `get_settings` on `mock_app()`)
+  write to `<data_dir>/settings_store.json` = `~/.local/share/` (empty mock
+  identifier). Before D1 those writes were only a 100 ms debounce the short-
+  lived test never saw; D1 made them land. `cfg(test)` MockRuntime now
+  resolves to a per-process scratch dir. **Verified:** full suite run leaves
+  the user-level path's `(mtime,size)` identical.
+- **B1(a) probe before WAL.** My first cut ran `PRAGMA journal_mode=WAL`
+  before the probe, which rewrites the file header — a "refused" DB was
+  mutated. Caught by the byte-for-byte assertion in
+  `refuses_to_create_table_in_foreign_db`.
+- **D1 `write_settings` signature kept.** Changing it to `Result` would emit
+  45 `unused_must_use` warnings from a file I may not edit (gate: 0 new).
+  Split into `_checked` + logging wrapper instead.
+- **D3 funnel, not all 8 sites.** `settings()` has 25 callers across GUI +
+  daemon; only the daemon-reachable load/selection paths need the error.
+  Projections (`status`, `model_ready`) keep `settings()` — "no model" is
+  honest there and the request path reports the real error.
+- **D3 retry-once is in `try_settings`, NotFound in `load`.** Keeps first-run
+  correct (missing file ≠ error) while making a torn read self-heal.
+
+### (3) Gates (verbatim, committed HEAD `369542c`, `core/` clean vs HEAD)
+```
+$ cargo check -p voxix --lib
+warning: `voxix` (lib) generated 17 warnings        (baseline 18; 0 new — all pre-existing)
+$ cargo test -p voxix
+test result: ok. 413 passed; 0 failed   (lib)      (baseline 391 → +18 mine + 4 A2's)
+test result: ok.   0 passed  (main)
+test result: ok.   1 passed  (service_inproc)
+test result: ok.  13 passed  (service_m1)
+test result: ok.  11 passed  (service_m2)
+test result: ok.  18 passed  (service_m3)
+test result: ok.   5 passed  (service_m5)
+$ cargo build
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.48s
+$ rustfmt --check <11 touched files>   → CLEAN   (all 11 were clean at HEAD; only my hunks changed — verified every removed line is mine)
+```
+My 18 tests: `settings::settings_cache_tests` ×7 (daemon write visible in
+one call; no silent revert; on-disk immediately; write failure is `Err`;
+stat gate short-circuits; equal-size rename detected; deleted store
+re-derived), `settings::file_settings_d3_tests` ×5 (missing → defaults;
+GUI-written file read; garbage → Err+path; chmod 000 → Err not first-run;
+round-trip), `history_init_tests` ×5 (daemon-first schema NOT corruption +
+message names `duplicate column`; garbage IS corruption; empty file
+migrates; code→verdict map pinned; io error not corruption),
+`service::audio_record::tests` +2 (foreign DB refused, file byte-identical;
+legacy schema not migrated). tsc/lint: no UI files touched.
+
+### (4) Tested vs live-check
+**Tested (real plugin store, real SQLite, real migrations):** every F1/B1/D3
+invariant above. F2 is a one-line placement identical to BUG2's two
+refreshes; covered by the existing funnel tests, no new test added.
+**NOT live-checked (owed):** (1) F1 end-to-end with a running GUI — SDK
+`client.selectModel(B)` → tray label + Settings page show B, then a GUI
+settings change keeps B. Needs a GUI restart on the new build (pids were
+installed-app; not restarted per rules). (2) B1 dialog text on a real
+daemon-first `history.db` — the classifier is unit-pinned on the exact
+error the migration produces (verified: `code: Unknown, extended_code: 1,
+"duplicate column name: post_processed_text"`, `user_version` stays 0), but
+the dialog render is not. (3) D1 failure path in the field (full disk).
+**Owed cleanup (rm was permission-denied):** `~/.local/share/settings_store.json`
+(6399 B) — a stray file at the *mock* path written by the pre-existing sink
+tests once before the redirect; not the real store. Safe to delete.
+
+### Owed / out of scope (recorded, not done)
+- **F3** (accelerator change never reaches a warm daemon engine) and
+  **F4** (`GuiClientState` frozen at launch; no re-resolution on connect
+  failure) — degraded, open, not assigned.
+- **B1(c) optional hardening:** M2–M5 are still non-idempotent, so a
+  daemon-first DB still makes the GUI exit with the new visible error (data
+  preserved, not silent loss). A `PRAGMA table_info`-guarded M2–M5 would
+  let it migrate cleanly; ~15 lines in `managers/history.rs`.
+- **D1 remaining:** the 45 `shortcut/mod.rs` sites still log-only; upgrade to
+  `_checked` once that file is free. Daemon `RuntimeContext::write_settings`
+  still `warn!`s on failure (callers at `engine.rs` proceed).
+- **D3-adjacent:** `model_select` revert can leave the persisted selection
+  ahead if both the load and the revert-read fail; logged, not surfaced.

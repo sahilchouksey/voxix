@@ -406,8 +406,10 @@ impl EngineRuntime for ManagersEngine {
 
     fn ensure_model_loaded(&self, model: Option<&str>) -> Result<EngineMediaFacts, String> {
         // Resolve the target model id (session snapshot → None means the
-        // selected model; empty is the same default).
-        let selected = self.settings.settings().selected_model;
+        // selected model; empty is the same default). An unreadable settings
+        // file is a request error naming the file (D3), never a silent
+        // "no model selected" over `AppSettings::default()`.
+        let selected = self.settings.try_settings()?.selected_model;
         let target = model
             .filter(|m| !m.is_empty())
             .unwrap_or(&selected)
@@ -697,11 +699,14 @@ impl EngineRuntime for ManagersEngine {
         if !info.is_downloaded {
             return Err("model_not_ready: model is not installed locally".to_string());
         }
-        let previous = self.settings.settings().selected_model;
+        // Read-modify-write against the file: refuse rather than persist a
+        // struct derived from defaults over a file this process could not
+        // read (D3).
+        let mut current = self.settings.try_settings()?;
+        let previous = current.selected_model.clone();
         if previous != model_id {
-            let mut updated = self.settings.settings();
-            updated.selected_model = model_id.to_string();
-            self.settings.write_settings(&updated);
+            current.selected_model = model_id.to_string();
+            self.settings.write_settings(&current);
         }
         let outcome = crate::service::engine::ModelSelectionOutcome {
             model_id: model_id.to_string(),
@@ -720,9 +725,19 @@ impl EngineRuntime for ManagersEngine {
             }),
             Err(e) => {
                 if previous != model_id {
-                    let mut revert = self.settings.settings();
-                    revert.selected_model = previous;
-                    self.settings.write_settings(&revert);
+                    match self.settings.try_settings() {
+                        Ok(mut revert) => {
+                            revert.selected_model = previous;
+                            self.settings.write_settings(&revert);
+                        }
+                        // The revert could not read the file; report both so
+                        // the persisted selection is not silently left ahead.
+                        Err(read_err) => {
+                            log::error!(
+                                "model_select: could not revert selection after a failed load: {read_err}"
+                            );
+                        }
+                    }
                 }
                 Err(e)
             }

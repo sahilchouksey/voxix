@@ -1521,6 +1521,18 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
                     }
                 }
             }
+            // Windows legacy path: apply the same foreground rules as the
+            // reliable path (cfg-gated; classification is pure and tested on
+            // every OS). Shell → no chord, transcript stays; RDP → longer
+            // pre-paste delay.
+            #[cfg(target_os = "windows")]
+            let (paste_method, paste_delay_ms) =
+                crate::paste_tx::windows_classify::adjust_legacy_paste(
+                    &app_handle,
+                    paste_method,
+                    paste_delay_ms,
+                    &text,
+                );
             paste_via_clipboard(
                 &text,
                 &app_handle,

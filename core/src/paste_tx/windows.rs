@@ -23,7 +23,7 @@ use tauri::Manager;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 
-use super::{evaluate, send_chord, TxState, WaitDecision};
+use super::{evaluate, send_chord, windows_classify, TxState, WaitDecision};
 use crate::clipboard::send_return_key;
 use crate::input::EnigoState;
 use crate::settings::{AutoSubmitKey, ClipboardHandling, PasteMethod};
@@ -53,6 +53,12 @@ const TIMER_INTERVAL_MS: u32 = 25;
 /// Skip clipboard formats larger than this when snapshotting.
 const MAX_FORMAT_BYTES: usize = 64 * 1024 * 1024;
 
+/// Remote-desktop clients forward a clipboard change to the remote session
+/// asynchronously and the remote fetches the text only when it pastes; a
+/// chord sent at once can reach the remote before the new clipboard does
+/// (hex REMOTE_DESKTOP_PASTE_DELAY, src/windows/paste.rs:25-28).
+const REMOTE_DESKTOP_PASTE_DELAY: Duration = Duration::from_millis(400);
+
 const IMAGE_BITMAP_TYPE: GDI_IMAGE_TYPE = GDI_IMAGE_TYPE(0);
 const LR_CREATEDIBSECTION_FLAG: IMAGE_FLAGS = IMAGE_FLAGS(0x2000);
 
@@ -73,7 +79,9 @@ pub(super) struct WinTxShared {
     auto_submit_key: AutoSubmitKey,
     /// ClipboardHandling::CopyToClipboard — settle by leaving the transcript
     /// on the clipboard as plain text instead of restoring the snapshot.
-    preserve_transcript: bool,
+    /// Also flipped at runtime when the chord is rejected (hex #2975): the
+    /// transcript must not be restored over when nothing was pasted.
+    preserve_transcript: Mutex<bool>,
 }
 
 /// The transaction currently holding the clipboard, if any. A new
@@ -82,6 +90,89 @@ static PENDING: Mutex<Option<Arc<WinTxShared>>> = Mutex::new(None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Reads the foreground window's class, its process-path file stem, and the
+/// keyboard-focused window's class — the inputs of the pure classifier
+/// (hex Foreground::read, src/windows/paste.rs:130-149). Any read failing
+/// yields None for that field; the classifier is total over that.
+pub(super) unsafe fn classify_foreground_window() -> windows_classify::PasteTarget {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+        GUITHREADINFO,
+    };
+
+    let window = GetForegroundWindow();
+    if window.is_invalid() || window.0 == 0 {
+        return windows_classify::PasteTarget::Shell;
+    }
+
+    let mut class_buf = [0u16; 256];
+    let class_len = GetClassNameW(window, &mut class_buf);
+    let window_class = if class_len > 0 {
+        Some(String::from_utf16_lossy(&class_buf[..class_len as usize]))
+    } else {
+        None
+    };
+
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    let process_stem = if pid != 0 {
+        OpenProcess(
+            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+        .ok()
+        .and_then(|handle| {
+            let mut path_buf = [0u16; 1024];
+            let mut len = path_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                windows::Win32::System::Threading::PROCESS_NAME_WIN32,
+                windows::core::PWSTR(path_buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            if ok {
+                std::path::PathBuf::from(String::from_utf16_lossy(&path_buf[..len as usize]))
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_lowercase())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let focus_class = {
+        let mut gui_thread_info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        GetGUIThreadInfo(0, &mut gui_thread_info).ok().and_then(|| {
+            let focus = gui_thread_info.hwndFocus;
+            if focus.is_invalid() || focus.0 == 0 {
+                return None;
+            }
+            let mut focus_buf = [0u16; 256];
+            let focus_len = GetClassNameW(focus, &mut focus_buf);
+            if focus_len > 0 {
+                Some(String::from_utf16_lossy(&focus_buf[..focus_len as usize]))
+            } else {
+                None
+            }
+        })
+    };
+
+    windows_classify::classify_foreground(
+        window_class.as_deref(),
+        process_stem.as_deref(),
+        focus_class.as_deref(),
+    )
 }
 
 unsafe fn shared_ptr(hwnd: HWND) -> *const WinTxShared {
@@ -242,7 +333,7 @@ fn flush_pending() {
 /// the concealed promise with plain transcript text, so clipboard history and
 /// managers record it and it survives this transaction's window going away.
 unsafe fn settle_clipboard(shared: &WinTxShared) {
-    if !shared.preserve_transcript {
+    if !*shared.preserve_transcript.lock().unwrap() {
         restore_snapshot(shared);
         return;
     }
@@ -574,6 +665,44 @@ pub(super) fn run(
     auto_submit_key: AutoSubmitKey,
     clipboard_handling: ClipboardHandling,
 ) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    // Foreground classification BEFORE the publish (hex resolves the target
+    // first, src/windows/paste.rs:283-289): a shell target never gets a
+    // chord, and remote-desktop timing/java shift suppression need the class
+    // before injection.
+    let target = classify_foreground_window();
+    if target == windows_classify::PasteTarget::Shell {
+        // Nothing in front takes a paste: leave the transcript for a manual
+        // Ctrl+V instead of sending it to the desktop/taskbar flyout and
+        // losing it (hex :344-363 — its copy path keeps the transcript too).
+        let message = "Copied to clipboard — the paste target is the Windows shell (desktop or taskbar), so no paste was sent. Press Ctrl+V to paste.";
+        warn!("[reliable-paste] {message}");
+        app_handle
+            .clipboard()
+            .write_text(text)
+            .map_err(|e| format!("Failed to keep transcription on clipboard: {e}"))?;
+        let _ = app_handle.emit("paste-error", format!("kept:{message}"));
+        return Ok(());
+    }
+    let is_remote_desktop = target == windows_classify::PasteTarget::RemoteDesktop;
+    let shift = match paste_method {
+        // CtrlShiftV expresses terminal paste; java targets force plain
+        // Ctrl+V (hex paste_with_shift_into, :50-56).
+        PasteMethod::CtrlShiftV => match target {
+            windows_classify::PasteTarget::JavaApp => PasteMethod::CtrlV,
+            other => other,
+        },
+        other => other,
+    };
+    let paste_method = &shift;
+    if is_remote_desktop {
+        // The remote forwards a clipboard change asynchronously and fetches
+        // the text only when it pastes: give the publish a head start (hex
+        // REMOTE_DESKTOP_PASTE_DELAY, :25-28).
+        std::thread::sleep(REMOTE_DESKTOP_PASTE_DELAY);
+    }
+
     let shared = Arc::new(WinTxShared {
         state: Mutex::new(TxState::new()),
         text: text.to_string(),
@@ -583,7 +712,7 @@ pub(super) fn run(
         app_handle: app_handle.clone(),
         auto_submit,
         auto_submit_key,
-        preserve_transcript: clipboard_handling == ClipboardHandling::CopyToClipboard,
+        preserve_transcript: Mutex::new(clipboard_handling == ClipboardHandling::CopyToClipboard),
     });
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -599,6 +728,26 @@ pub(super) fn run(
     }
     info!("[reliable-paste] published transcript (delayed render)");
 
+    // Sequence re-check before injection (hex :289-295): if the clipboard
+    // changed while the transcript was being prepared (a fast external copy
+    // between snapshot and publish), abort — restoring would clobber the
+    // user's copy, and injecting would paste the wrong thing. The transcript
+    // is left on the clipboard only if it actually won ownership; otherwise
+    // the error propagates to the caller's kept-transcript handling.
+    let published_sequence = *shared.sequence.lock().unwrap();
+    if unsafe { GetClipboardSequenceNumber() } != published_sequence {
+        let message =
+            "the clipboard changed while the transcript was being prepared; nothing was pasted";
+        warn!("[reliable-paste] {message}");
+        // The published promise must be torn down so it never renders over
+        // the user's newer content; flush marks it cancelled and settles.
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.cancelled = true;
+        }
+        return Err(message.to_string());
+    }
+
     // Mark injection *before* sending: enigo holds the chord for ~100ms and a
     // fast target may legitimately read while the chord is still held.
     shared.state.lock().unwrap().injected_at = Some(Instant::now());
@@ -607,10 +756,15 @@ pub(super) fn run(
             info!("[reliable-paste] paste chord sent ({paste_method:?})");
         }
         Err(e) => {
-            // Keep the transaction alive: the worker restores the clipboard
-            // after the short failed-injection timeout.
+            // Windows refused the chord (elevated window / security software,
+            // UIPI): nothing was pasted, so the transcript must stay on the
+            // clipboard for a manual Ctrl+V instead of the snapshot coming
+            // back over it (hex #2975 semantics, src/windows/paste.rs:596-605).
             shared.state.lock().unwrap().injection_failed = true;
+            *shared.preserve_transcript.lock().unwrap() = true;
             error!("[reliable-paste] failed to send paste chord: {e}");
+            let message = "Windows blocked the paste; the transcription stays on the clipboard. Press Ctrl+V to paste. Security software or an app running as administrator can cause this.";
+            let _ = app_handle.emit("paste-error", format!("kept:{message}"));
         }
     }
 

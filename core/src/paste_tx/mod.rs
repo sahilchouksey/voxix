@@ -47,6 +47,16 @@ use macos as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
+/// Pure foreground classification for Windows paste decisions. Compiled
+/// everywhere (unit tests run on any OS); consumed only by the Windows
+/// paste paths.
+pub(crate) mod windows_classify;
+
+/// Windows-only FFI helpers live in the platform module; the pure
+/// classifier calls into it from the legacy adjust hook.
+#[cfg(target_os = "windows")]
+pub(crate) use windows::classify_foreground_window;
+
 /// How long after the *last* observed read the transcript stays on the
 /// clipboard before restoring. Covers applications that read the clipboard
 /// several times per paste (e.g. Chromium probe-then-read).

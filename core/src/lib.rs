@@ -507,12 +507,14 @@ fn auto_start_service_daemon(app_handle: &AppHandle) {
         }
     }
 
-    // Drain stderr so the child never blocks on a full pipe.
+    // Drain stderr so the child never blocks on a full pipe. Each line is
+    // re-logged at the level the daemon gave it (ERROR stays ERROR), so a
+    // daemon error is visible in voxix.log at any Log Level >= it.
     if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
                 match line {
-                    Ok(line) => log::debug!("auto-start serve: {line}"),
+                    Ok(line) => service::log_forwarded_daemon_line("auto-start serve", &line),
                     Err(_) => break,
                 }
             }

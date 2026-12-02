@@ -453,13 +453,14 @@ pub async fn service_start(
             }
         });
     }
-    // Drain stderr so the child never blocks on a full pipe; content is
-    // already on the daemon's own logs when run from a terminal.
+    // Drain stderr so the child never blocks on a full pipe. Each line is
+    // re-logged at the level the daemon gave it (ERROR stays ERROR), so a
+    // daemon error is visible in voxix.log at any Log Level >= it.
     if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
                 match line {
-                    Ok(line) => log::debug!("voxix serve: {line}"),
+                    Ok(line) => crate::service::log_forwarded_daemon_line("voxix serve", &line),
                     Err(_) => break,
                 }
             }

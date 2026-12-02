@@ -359,6 +359,73 @@ impl log::Log for StderrLogger {
     }
 }
 
+/// The `log::Level` a forwarded daemon stderr line carries, for the GUI's
+/// pump so a daemon ERROR reaches `voxix.log` as ERROR. The daemon's
+/// `StderrLogger` writes `[time][target][LEVEL] message`; the level is the
+/// LAST bracketed field before the first space (the target never contains
+/// `]`, and the message starts after the tag). Lines that are not records
+/// — `eprintln!`s from the daemon, folded continuation lines — have no tag
+/// and fall back to `Debug`, the level the pump used for everything before
+/// (C1D2 review F2).
+pub(crate) fn forwarded_level(line: &str) -> log::Level {
+    // `[ts][ts][target][LEVEL] msg` → take up to the first `] ` and look
+    // at the final `[...]` group.
+    let Some((head, _rest)) = line.split_once("] ") else {
+        return log::Level::Debug;
+    };
+    let Some((_before, last)) = head.rsplit_once('[') else {
+        return log::Level::Debug;
+    };
+    // The tag is only a tag when everything before it is also
+    // bracket-structured (a record shape), so a message that merely
+    // contains "[ERROR]" is not mistaken for one.
+    if !_before.is_empty() && !_before.starts_with('[') {
+        return log::Level::Debug;
+    }
+    match last {
+        "ERROR" => log::Level::Error,
+        "WARN" => log::Level::Warn,
+        "INFO" => log::Level::Info,
+        "DEBUG" => log::Level::Debug,
+        "TRACE" => log::Level::Trace,
+        _ => log::Level::Debug,
+    }
+}
+
+/// Whether a parsed `RUST_LOG` spec contains NO level directive at all.
+/// `env_filter` accepts a bare non-level token (`RUST_LOG=eror`) as a
+/// MODULE directive at trace: it parses, `max_level` is TRACE, and no
+/// directive matches `service::*` — the daemon goes totally silent with
+/// no diagnostic (C1D2 review F1). A spec has a level directive when any
+/// comma-separated part is a bare level or ends in `=<level>`.
+pub(crate) fn rust_log_has_no_level_directive(spec: &str) -> bool {
+    let is_level = |token: &str| {
+        matches!(
+            token.trim().to_ascii_lowercase().as_str(),
+            "off" | "error" | "warn" | "info" | "debug" | "trace"
+        )
+    };
+    let has_level = spec.split(',').any(|part| {
+        let part = part.trim();
+        match part.split_once('=') {
+            // `target=level`: a level directive (a target filter).
+            Some((_, level)) => is_level(level),
+            // A bare level (a crate-wide directive); empty parts are not.
+            None => is_level(part),
+        }
+    });
+    !has_level
+}
+
+/// Forward one daemon stderr line into the GUI's log at the level the
+/// daemon gave it (see [`forwarded_level`]). Shared by both pumps (the
+/// auto-start path in `lib.rs` and the in-app restart in
+/// `commands/service.rs`) so the two cannot drift.
+pub(crate) fn log_forwarded_daemon_line(prefix: &str, line: &str) {
+    let level = forwarded_level(line);
+    log::log!(level, "{prefix}: {line}");
+}
+
 #[cfg(test)]
 mod stderr_logger_tests {
     use super::*;
@@ -437,6 +504,76 @@ mod stderr_logger_tests {
         logger.log(&multi);
         logger.flush();
     }
+
+    // ------------------------------------------------------------------
+    // C1D2 review F1/F2.
+    // ------------------------------------------------------------------
+
+    /// C1D2 F2: a forwarded daemon line must keep the level the daemon
+    /// gave it. The GUI pump re-tagged every line DEBUG, so at Log Level
+    /// Info every daemon ERROR vanished from `voxix.log`.
+    #[test]
+    fn forwarded_level_parses_the_daemon_tag() {
+        let line = |level: &str| {
+            format!("[2026-12-02][18:40:01][service::batch][{level}] job x engine failure")
+        };
+        assert_eq!(forwarded_level(&line("ERROR")), log::Level::Error);
+        assert_eq!(forwarded_level(&line("WARN")), log::Level::Warn);
+        assert_eq!(forwarded_level(&line("INFO")), log::Level::Info);
+        assert_eq!(forwarded_level(&line("DEBUG")), log::Level::Debug);
+        assert_eq!(forwarded_level(&line("TRACE")), log::Level::Trace);
+        // Non-record lines (eprintln! from the daemon, continuation lines)
+        // fall back to the level the pump used before: debug.
+        assert_eq!(
+            forwarded_level("warning: ignoring invalid RUST_LOG"),
+            log::Level::Debug
+        );
+        assert_eq!(forwarded_level(""), log::Level::Debug);
+        // The tag must be the record's bracketed field, not a word in the
+        // message: a user string containing "ERROR" stays debug.
+        assert_eq!(
+            forwarded_level("[2026-12-02][18:40:01][service::ws][INFO] ws said: ERROR to client"),
+            log::Level::Info
+        );
+    }
+
+    /// C1D2 F1: `RUST_LOG=<bare non-level token>` (a typo like `eror`) is
+    /// accepted by `env_filter` as a MODULE directive at trace, so nothing
+    /// in `service::*` matches and the daemon goes totally silent with no
+    /// diagnostic. The spec must be recognised so a warning can be printed.
+    #[test]
+    fn rust_log_without_a_level_directive_is_detected() {
+        // THE TRAP: parses fine, silences everything.
+        assert!(rust_log_has_no_level_directive("eror"));
+        assert!(rust_log_has_no_level_directive("service"));
+        assert!(rust_log_has_no_level_directive("service,voxix_app_lib"));
+        // A bare level anywhere is a level directive.
+        assert!(!rust_log_has_no_level_directive("debug"));
+        assert!(!rust_log_has_no_level_directive("warn,service::batch"));
+        assert!(!rust_log_has_no_level_directive(
+            "service::batch=debug,info"
+        ));
+        assert!(!rust_log_has_no_level_directive(
+            "voxix_app_lib=trace,error"
+        ));
+        // A `target=level` filter IS a level directive: the user chose to
+        // scope one target and accepts the default for the rest. Not a typo.
+        assert!(!rust_log_has_no_level_directive("service::batch=debug"));
+        assert!(!rust_log_has_no_level_directive(
+            "service::batch=debug,warn"
+        ));
+        // `off` is a level directive too (a deliberate "silence all").
+        assert!(!rust_log_has_no_level_directive("off"));
+        assert!(!rust_log_has_no_level_directive("service=off"));
+        // Case and surrounding space are tolerated, as env_filter does:
+        // a level in any case is still a level; a typo in any case is not.
+        assert!(!rust_log_has_no_level_directive(" INFO "));
+        assert!(!rust_log_has_no_level_directive(" ErRoR "));
+        assert!(rust_log_has_no_level_directive(" ErOr "));
+        // Whitespace-only is handled upstream as "unset"; it carries no
+        // level either way, so the predicate is trivially true.
+        assert!(rust_log_has_no_level_directive("   "));
+    }
 }
 
 /// Same contract as the GUI's `build_console_filter()` (lib.rs): `RUST_LOG`
@@ -456,6 +593,17 @@ fn build_daemon_filter(data_dir: &std::path::Path) -> env_filter::Filter {
                     "warning: ignoring invalid RUST_LOG value '{spec}': {err}. Falling back to info-level logging"
                 );
                 builder.filter_level(log::LevelFilter::Info);
+            } else if rust_log_has_no_level_directive(&spec) {
+                // The spec parsed, but as module-only directives: every
+                // target NOT named in it is filtered out, and `service::*`
+                // never is — so this is a silent daemon, not a filtered
+                // one. Say so on stderr (the only channel that exists
+                // before the logger installs).
+                eprintln!(
+                    "warning: RUST_LOG '{spec}' names no log level (e.g. `info` or \
+                     `service::batch=debug`); module-only directives silence every other \
+                     target, including service::*. Add a bare level, e.g. RUST_LOG='{spec},info'."
+                );
             }
         }
         _ => {

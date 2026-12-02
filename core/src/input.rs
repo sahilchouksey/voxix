@@ -263,14 +263,28 @@ pub fn send_paste_ctrl_shift_v(enigo: &mut Enigo, hold_ms: u64) -> Result<(), St
     Ok(())
 }
 
+/// The Insert key used by the Shift+Insert paste chord.
+///
+/// `Key::Other` is a keysym on Linux, not an evdev/X11 keycode. The old
+/// `Other(0x76)` was keysym `v`, so Shift+Insert typed an uppercase `V`
+/// instead of pasting. `Key::Insert` maps to XK_Insert on Linux and
+/// VK_INSERT on Windows.
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+fn insert_key() -> Key {
+    Key::Insert
+}
+
+#[cfg(target_os = "macos")]
+fn insert_key() -> Key {
+    // macOS has no Insert key and its default paste chord is Cmd+V.
+    Key::Other(0x76)
+}
+
 /// Sends a Shift+Insert paste command (Windows and Linux only).
 /// This is more universal for terminal applications and legacy software.
 /// Note: On Wayland, this may not work - callers should check for Wayland and use alternative methods.
 pub fn send_paste_shift_insert(enigo: &mut Enigo, hold_ms: u64) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let insert_key_code = Key::Other(0x2D); // VK_INSERT
-    #[cfg(not(target_os = "windows"))]
-    let insert_key_code = Key::Other(0x76); // XK_Insert (keycode 118 / 0x76, also used as fallback)
+    let insert_key_code = insert_key();
 
     // Press Shift + Insert
     enigo
@@ -310,6 +324,12 @@ mod tests {
         let keycode = super::macos::resolve_command_v_keycode()
             .expect("TIS scan must resolve Cmd+V on any working layout");
         assert!(keycode < 128, "keycode out of range: {keycode}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shift_insert_uses_insert_key_not_letter_v() {
+        assert_eq!(super::insert_key(), enigo::Key::Insert);
     }
 
     #[cfg(target_os = "linux")]

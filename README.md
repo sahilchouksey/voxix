@@ -8,6 +8,10 @@
 </p>
 <p align="center"><strong>local-first speech-to-text. Voice capture, on-device transcription, paste to anywhere. (vox = voice, xix = xix3r)</strong></p>
 
+<p align="center">
+  <img src="assets/intro.gif" alt="voxix intro — a single line moves when you speak and becomes the sentence: Say it. It's typed." width="880" />
+</p>
+
 voxix is a cross-platform desktop speech-to-text application. Press a keyboard shortcut, speak, and your words appear in whatever text field you are focused on — transcribed entirely on your own computer. No audio leaves the machine, and nothing is sent to a cloud service.
 
 ## How it works
@@ -44,15 +48,37 @@ Binary releases are built on every release in GitHub Actions for macOS (Apple Si
 
 v0.1.0 is the first release built after the repository went public.
 
+## Platform support
+
+Honest status per environment — "consume" means the hotkey is suppressed so it never reaches the focused app:
+
+| Environment                              | Register hotkey              | Consume hotkey                         | Status                            |
+| ---------------------------------------- | ---------------------------- | -------------------------------------- | --------------------------------- |
+| Linux X11 (GNOME, KDE, XFCE, tiling WMs) | ✅                           | ✅                                     | Works                             |
+| Hyprland (Wayland)                       | ✅                           | ✅ runtime `bind` + health reconcile   | Works                             |
+| KDE Plasma Wayland                       | ✅ portal / KGlobalAccel     | ✅                                     | Works                             |
+| GNOME Wayland 48+                        | ✅ portal (one-time consent) | ✅                                     | Works (banner guidance pending)   |
+| GNOME Wayland &lt;48                     | —                            | —                                      | Fail-closed banner                |
+| sway / niri / river / labwc / COSMIC     | ✅ passive evdev trigger     | Compositor bind suggested; not applied | Banner + config guidance          |
+| macOS 13+ (Intel & Apple Silicon)        | ✅ CGEventTap                | ✅ (+ Secure Input shadow fallback)    | Works                             |
+| Windows 10/11 (x64, ARM)                 | ✅ LL hooks / RegisterHotKey | ✅                                     | Works (untested on real hardware) |
+| Gamescope / Steam Deck                   | —                            | —                                      | Roadmap                           |
+
+Linux text delivery defaults to direct typing (`wtype` / `dotool` / `ydotool` / `kwtype`); GNOME and KDE Wayland need an external typing tool installed — voxix warns rather than failing silently.
+
 ### Verifying the downloads
 
-Every release attaches a `SHA256SUMS` file with the checksums of all artifacts. Download it alongside the artifact, then verify from the directory containing the files:
+Every release attaches a `SHA256SUMS` file, a minisign signature (public key at [`packaging/minisign.pub`](packaging/minisign.pub)), and a GitHub build-provenance attestation. Download them alongside the artifact, then verify from the directory containing the files:
 
 ```bash
-# macOS
+# checksums — macOS
 shasum -a 256 -c SHA256SUMS
-# Linux
+# checksums — Linux
 sha256sum -c SHA256SUMS
+# signature
+minisign -Vm <file> -p packaging/minisign.pub
+# build provenance
+gh attestation verify <file> --repo sahilchouksey/voxix
 ```
 
 To check a single file instead of the whole list: `grep <filename> SHA256SUMS | sha256sum -c`.
@@ -170,6 +196,6 @@ Community contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and
 
 voxix is MIT licensed. See [LICENSE](LICENSE).
 
-## Primary references (Handy & Hex)
+## Acknowledgements
 
-While building voxix, the primary reference implementations were **Handy** and **Hex**. At the time of voxix development, Hex was Mac-only — I built this for myself initially, locally, to use it on Linux; now I have ported it for macOS, Linux, and Windows (though it has not yet been fully tested).
+voxix started as a local Linux build for personal use and grew into a cross-platform dictation tool for macOS, Linux, and Windows.

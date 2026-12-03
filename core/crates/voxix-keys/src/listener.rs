@@ -55,13 +55,26 @@ impl KeyboardListener {
     /// other applications. The set can be modified after creation to add/remove
     /// hotkeys dynamically.
     ///
-    /// Note: On Linux this grabs keyboards exclusively and re-injects
-    /// non-blocked events through uinput, so it requires write access to
-    /// `/dev/uinput` (and fails with an actionable error without it).
-    /// Mouse-button hotkeys are detected but not blocked — pointer devices
-    /// are never grabbed (same behavior as Windows).
+    /// Blocking is disabled on Linux: EVIOCGRAB could freeze the entire
+    /// keyboard (especially with keyd, where Voxix becomes the sole path for
+    /// every keystroke). Linux uses passive observation plus a compositor key
+    /// sink instead, and this returns an actionable error.
+    ///
+    /// On macOS/Windows the native event tap / low-level hook is used.
     pub fn new_with_blocking(blocking_hotkeys: BlockingHotkeys) -> Result<Self> {
-        Self::new_internal(Some(blocking_hotkeys))
+        #[cfg(target_os = "linux")]
+        {
+            let _ = blocking_hotkeys;
+            Err(Error::Platform(
+                "blocking mode is disabled on Linux; use passive observation and a compositor key sink"
+                    .to_string(),
+            ))
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new_internal(Some(blocking_hotkeys))
+        }
     }
 
     fn new_internal(blocking_hotkeys: Option<BlockingHotkeys>) -> Result<Self> {

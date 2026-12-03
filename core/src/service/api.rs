@@ -394,6 +394,10 @@ pub struct BatchJobStatus {
     pub result: Option<BatchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<BatchJobError>,
+    /// `transcription_history.id` the service wrote for this job, if any
+    /// (`X-History-Mode: service`). Absent when the caller owns the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_entry_id: Option<i64>,
 }
 
 /// Successful batch result.
@@ -525,6 +529,12 @@ pub struct ServiceHistoryEntry {
     pub language: Option<String>,
     /// "batch" | "stream"
     pub source: String,
+    /// Display name of the client that submitted this transcription.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_label: Option<String>,
+    /// Emoji, unicode character, or image URL for the client's icon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_icon: Option<String>,
 }
 
 /// `GET /v1/history` paginated response.

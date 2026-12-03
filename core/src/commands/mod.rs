@@ -3,7 +3,7 @@ pub mod history;
 pub mod models;
 pub mod service;
 
-use crate::settings::{get_settings, write_settings, AppSettings, LogLevel};
+use crate::settings::{get_settings, write_settings_checked, AppSettings, LogLevel};
 use crate::utils::cancel_current_operation;
 use tauri::{AppHandle, Manager};
 
@@ -44,8 +44,7 @@ pub fn set_setting_value(app: AppHandle, key: String, value: String) -> Result<(
     map.insert(key, value);
     let updated: AppSettings =
         serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
-    write_settings(&app, updated);
-    Ok(())
+    write_settings_checked(&app, updated)
 }
 
 #[specta::specta]
@@ -61,9 +60,7 @@ pub fn set_log_level(app: AppHandle, level: LogLevel) -> Result<(), String> {
 
     let mut settings = get_settings(&app);
     settings.log_level = level;
-    write_settings(&app, settings);
-
-    Ok(())
+    write_settings_checked(&app, settings)
 }
 
 /// Try to initialize Enigo (keyboard/mouse simulation).
@@ -109,6 +106,10 @@ pub struct ShortcutsInitialized;
 #[specta::specta]
 #[tauri::command]
 pub fn initialize_shortcuts(app: AppHandle) -> Result<(), String> {
+    // The frontend defers this command until model readiness, but keep the
+    // backend check as the authoritative race-safe boundary.
+    crate::model_readiness::validate_selected_model_ready(&app)?;
+
     // Check if already initialized
     if app.try_state::<ShortcutsInitialized>().is_some() {
         log::debug!("Shortcuts already initialized");

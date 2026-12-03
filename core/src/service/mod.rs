@@ -37,6 +37,7 @@ use crate::service::discovery::DiscoveryDocument;
 use crate::service::engine::{EngineRuntime, ManagersEngine};
 use crate::service::state::ServiceState;
 use std::io::IsTerminal;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -138,14 +139,30 @@ pub fn build_engine(
 }
 
 /// Bind the configured address; port `0` resolves to the ephemeral port.
+/// When `cfg.bind_is_default` is true and the port is already in use,
+/// falls back to an OS-assigned loopback port so the daemon stays alive
+/// while something else (e.g. a local SOCKS proxy) holds the default port.
+/// The actual port is published in `discovery.json` so the GUI always finds it.
+/// Explicit `--bind` is never silently changed.
 pub async fn bind_listener(cfg: &ServiceConfig) -> Result<tokio::net::TcpListener, String> {
     let addr: std::net::SocketAddr = cfg
         .bind
         .parse()
         .map_err(|e| format!("invalid --bind '{}': {e}", cfg.bind))?;
-    tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("failed to bind {addr}: {e}"))
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => Ok(l),
+        Err(e) if cfg.bind_is_default && e.kind() == std::io::ErrorKind::AddrInUse => {
+            let fallback = std::net::SocketAddr::new(addr.ip(), 0);
+            eprintln!(
+                "warning: {addr} is already in use ({e}); \
+falling back to an ephemeral loopback port — discovery.json will carry the actual port"
+            );
+            tokio::net::TcpListener::bind(fallback)
+                .await
+                .map_err(|e2| format!("failed to bind fallback {fallback}: {e2}"))
+        }
+        Err(e) => Err(format!("failed to bind {addr}: {e}")),
+    }
 }
 
 /// SIGINT/SIGTERM shutdown trigger (Unix).
@@ -269,7 +286,10 @@ pub async fn serve_standalone(
     }
     eprintln!(
         "voxix serve listening on {} (pid {})",
-        cfg.bind,
+        listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| cfg.bind.clone()),
         std::process::id()
     );
 
@@ -299,6 +319,353 @@ pub async fn serve_standalone(
     }
 }
 
+/// Stderr sink for the daemon's `log` facade. The GUI-spawned daemon has
+/// its stderr piped and each line re-logged by the GUI's pump
+/// (`auto_start serve: {line}`), so a record must stay one line and carry
+/// its own level — the pump re-tags every forwarded line DEBUG. The
+/// `[time][target][LEVEL] message` shape matches the GUI's own records so
+/// daemon lines read natively inside `voxix.log`; under systemd the same
+/// lines land in the journal.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    // Gating lives in the wrapping `FilteredLog` (and the crate-wide
+    // `max_level` the `log!` macros check first); this sink only writes.
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let message = format!("{}", record.args());
+        // Fold embedded newlines so one record stays one pumped line.
+        let folded = message.replace('\n', "\n  ");
+        let line = format!(
+            "[{}][{}][{}] {}\n",
+            chrono::Local::now().format("%Y-%m-%d][%H:%M:%S"),
+            record.target(),
+            record.level(),
+            folded
+        );
+        // Stderr is shared by every worker thread; one locked write keeps
+        // records from interleaving.
+        let stderr = std::io::stderr();
+        let mut handle = stderr.lock();
+        let _ = handle.write_all(line.as_bytes());
+        let _ = handle.flush();
+    }
+
+    fn flush(&self) {
+        let _ = std::io::stderr().flush();
+    }
+}
+
+/// The `log::Level` a forwarded daemon stderr line carries, for the GUI's
+/// pump so a daemon ERROR reaches `voxix.log` as ERROR. The daemon's
+/// `StderrLogger` writes `[time][target][LEVEL] message`; the level is the
+/// LAST bracketed field before the first space (the target never contains
+/// `]`, and the message starts after the tag). Lines that are not records
+/// — `eprintln!`s from the daemon, folded continuation lines — have no tag
+/// and fall back to `Debug`, the level the pump used for everything before
+/// (C1D2 review F2).
+pub(crate) fn forwarded_level(line: &str) -> log::Level {
+    // `[ts][ts][target][LEVEL] msg` → take up to the first `] ` and look
+    // at the final `[...]` group.
+    let Some((head, _rest)) = line.split_once("] ") else {
+        return log::Level::Debug;
+    };
+    let Some((_before, last)) = head.rsplit_once('[') else {
+        return log::Level::Debug;
+    };
+    // The tag is only a tag when everything before it is also
+    // bracket-structured (a record shape), so a message that merely
+    // contains "[ERROR]" is not mistaken for one.
+    if !_before.is_empty() && !_before.starts_with('[') {
+        return log::Level::Debug;
+    }
+    match last {
+        "ERROR" => log::Level::Error,
+        "WARN" => log::Level::Warn,
+        "INFO" => log::Level::Info,
+        "DEBUG" => log::Level::Debug,
+        "TRACE" => log::Level::Trace,
+        _ => log::Level::Debug,
+    }
+}
+
+/// Whether a parsed `RUST_LOG` spec contains NO level directive at all.
+/// `env_filter` accepts a bare non-level token (`RUST_LOG=eror`) as a
+/// MODULE directive at trace: it parses, `max_level` is TRACE, and no
+/// directive matches `service::*` — the daemon goes totally silent with
+/// no diagnostic (C1D2 review F1). A spec has a level directive when any
+/// comma-separated part is a bare level or ends in `=<level>`.
+pub(crate) fn rust_log_has_no_level_directive(spec: &str) -> bool {
+    let is_level = |token: &str| {
+        matches!(
+            token.trim().to_ascii_lowercase().as_str(),
+            "off" | "error" | "warn" | "info" | "debug" | "trace"
+        )
+    };
+    let has_level = spec.split(',').any(|part| {
+        let part = part.trim();
+        match part.split_once('=') {
+            // `target=level`: a level directive (a target filter).
+            Some((_, level)) => is_level(level),
+            // A bare level (a crate-wide directive); empty parts are not.
+            None => is_level(part),
+        }
+    });
+    !has_level
+}
+
+/// Forward one daemon stderr line into the GUI's log at the level the
+/// daemon gave it (see [`forwarded_level`]). Shared by both pumps (the
+/// auto-start path in `lib.rs` and the in-app restart in
+/// `commands/service.rs`) so the two cannot drift.
+pub(crate) fn log_forwarded_daemon_line(prefix: &str, line: &str) {
+    let level = forwarded_level(line);
+    log::log!(level, "{prefix}: {line}");
+}
+
+#[cfg(test)]
+mod stderr_logger_tests {
+    use super::*;
+    // `log`/`flush` are `log::Log` trait methods; bring the trait into scope
+    // so the sink can be driven directly without a global logger.
+    use log::Log as _;
+
+    fn record(level: log::Level) -> log::Record<'static> {
+        log::Record::builder()
+            .level(level)
+            .target("service::batch")
+            .args(format_args!("job x engine failure"))
+            .build()
+    }
+
+    /// The `env_filter` layer is what gates records (it is what
+    /// `init_daemon_logger` installs). An Error site — the `batch.rs` BUG2
+    /// line, the worker-panic line, the engine download failures — must
+    /// pass even at the Error floor; a Debug record must not pass at Warn.
+    /// Pure: touches no global logger state, so it cannot race other tests.
+    #[test]
+    fn filter_passes_error_sites_at_every_level() {
+        let error_only = env_filter::Builder::new()
+            .filter_level(log::LevelFilter::Error)
+            .build();
+        assert!(error_only.matches(&record(log::Level::Error)));
+        assert!(!error_only.matches(&record(log::Level::Warn)));
+
+        let warn = env_filter::Builder::new()
+            .filter_level(log::LevelFilter::Warn)
+            .build();
+        assert!(warn.matches(&record(log::Level::Warn)));
+        assert!(warn.matches(&record(log::Level::Error)));
+        assert!(!warn.matches(&record(log::Level::Debug)));
+    }
+
+    /// `RUST_LOG=service::batch=debug` targets the explicit `target:` those
+    /// sites use, not the module path — confirm a per-target directive
+    /// reaches them.
+    #[test]
+    fn filter_honors_rust_log_target_directives() {
+        let mut builder = env_filter::Builder::new();
+        builder
+            .try_parse("warn,service::batch=debug")
+            .expect("valid RUST_LOG spec");
+        let filter = builder.build();
+        let batch_debug = log::Record::builder()
+            .level(log::Level::Debug)
+            .target("service::batch")
+            .args(format_args!("stage"))
+            .build();
+        let engine_debug = log::Record::builder()
+            .level(log::Level::Debug)
+            .target("service::engine")
+            .args(format_args!("stage"))
+            .build();
+        assert!(filter.matches(&batch_debug));
+        assert!(!filter.matches(&engine_debug));
+    }
+
+    /// The daemon filter shares the GUI's default noise directives: the
+    /// `ort::lifetime` TRACE firehose is silenced unless the user's RUST_LOG
+    /// explicitly re-enables it. Built exactly as `build_daemon_filter` does
+    /// (defaults first, then the spec), without touching the env.
+    #[test]
+    fn daemon_filter_silences_ort_lifetime_by_default_and_honors_rust_log() {
+        let ort_trace = log::Record::builder()
+            .level(log::Level::Trace)
+            .target("ort::lifetime")
+            .args(format_args!("+NEW Value"))
+            .build();
+        let svc_info = log::Record::builder()
+            .level(log::Level::Info)
+            .target("service::engine")
+            .args(format_args!("ready"))
+            .build();
+
+        let quiet = crate::build_filter_for(None, log::LevelFilter::Trace);
+        assert!(!quiet.matches(&ort_trace), "off by default");
+        assert!(quiet.matches(&svc_info), "other targets unaffected");
+
+        let loud =
+            crate::build_filter_for(Some("trace,ort::lifetime=trace"), log::LevelFilter::Info);
+        assert!(loud.matches(&ort_trace), "RUST_LOG overrides the default");
+    }
+
+    /// The sink must never panic the worker thread a `log::error!` fires
+    /// on, and a record with an embedded newline stays one pumped line
+    /// (folded, so the GUI's line-based pump keeps the level tag attached).
+    #[test]
+    fn log_never_panics_and_folds_multiline_records() {
+        let logger = StderrLogger;
+        let multi = log::Record::builder()
+            .level(log::Level::Error)
+            .target("service::engine")
+            .args(format_args!("managed download failed:\ncaused by: io"))
+            .build();
+        // Exercises the format+write path; assert on the fold directly since
+        // stderr is not capturable here without redirecting fd 2.
+        let folded = format!("{}", multi.args()).replace('\n', "\n  ");
+        assert_eq!(folded, "managed download failed:\n  caused by: io");
+        logger.log(&multi);
+        logger.flush();
+    }
+
+    // ------------------------------------------------------------------
+    // C1D2 review F1/F2.
+    // ------------------------------------------------------------------
+
+    /// C1D2 F2: a forwarded daemon line must keep the level the daemon
+    /// gave it. The GUI pump re-tagged every line DEBUG, so at Log Level
+    /// Info every daemon ERROR vanished from `voxix.log`.
+    #[test]
+    fn forwarded_level_parses_the_daemon_tag() {
+        let line = |level: &str| {
+            format!("[2026-12-02][18:40:01][service::batch][{level}] job x engine failure")
+        };
+        assert_eq!(forwarded_level(&line("ERROR")), log::Level::Error);
+        assert_eq!(forwarded_level(&line("WARN")), log::Level::Warn);
+        assert_eq!(forwarded_level(&line("INFO")), log::Level::Info);
+        assert_eq!(forwarded_level(&line("DEBUG")), log::Level::Debug);
+        assert_eq!(forwarded_level(&line("TRACE")), log::Level::Trace);
+        // Non-record lines (eprintln! from the daemon, continuation lines)
+        // fall back to the level the pump used before: debug.
+        assert_eq!(
+            forwarded_level("warning: ignoring invalid RUST_LOG"),
+            log::Level::Debug
+        );
+        assert_eq!(forwarded_level(""), log::Level::Debug);
+        // The tag must be the record's bracketed field, not a word in the
+        // message: a user string containing "ERROR" stays debug.
+        assert_eq!(
+            forwarded_level("[2026-12-02][18:40:01][service::ws][INFO] ws said: ERROR to client"),
+            log::Level::Info
+        );
+    }
+
+    /// C1D2 F1: `RUST_LOG=<bare non-level token>` (a typo like `eror`) is
+    /// accepted by `env_filter` as a MODULE directive at trace, so nothing
+    /// in `service::*` matches and the daemon goes totally silent with no
+    /// diagnostic. The spec must be recognised so a warning can be printed.
+    #[test]
+    fn rust_log_without_a_level_directive_is_detected() {
+        // THE TRAP: parses fine, silences everything.
+        assert!(rust_log_has_no_level_directive("eror"));
+        assert!(rust_log_has_no_level_directive("service"));
+        assert!(rust_log_has_no_level_directive("service,voxix_app_lib"));
+        // A bare level anywhere is a level directive.
+        assert!(!rust_log_has_no_level_directive("debug"));
+        assert!(!rust_log_has_no_level_directive("warn,service::batch"));
+        assert!(!rust_log_has_no_level_directive(
+            "service::batch=debug,info"
+        ));
+        assert!(!rust_log_has_no_level_directive(
+            "voxix_app_lib=trace,error"
+        ));
+        // A `target=level` filter IS a level directive: the user chose to
+        // scope one target and accepts the default for the rest. Not a typo.
+        assert!(!rust_log_has_no_level_directive("service::batch=debug"));
+        assert!(!rust_log_has_no_level_directive(
+            "service::batch=debug,warn"
+        ));
+        // `off` is a level directive too (a deliberate "silence all").
+        assert!(!rust_log_has_no_level_directive("off"));
+        assert!(!rust_log_has_no_level_directive("service=off"));
+        // Case and surrounding space are tolerated, as env_filter does:
+        // a level in any case is still a level; a typo in any case is not.
+        assert!(!rust_log_has_no_level_directive(" INFO "));
+        assert!(!rust_log_has_no_level_directive(" ErRoR "));
+        assert!(rust_log_has_no_level_directive(" ErOr "));
+        // Whitespace-only is handled upstream as "unset"; it carries no
+        // level either way, so the predicate is trivially true.
+        assert!(rust_log_has_no_level_directive("   "));
+    }
+}
+
+/// Same contract as the GUI's `build_console_filter()` (lib.rs): `RUST_LOG`
+/// wins when set, an invalid spec falls back to info, otherwise the level
+/// comes from the user's Log Level setting — the GUI applies that setting
+/// to its file target, which is exactly where the daemon's stderr lines end
+/// up once the pump forwards them. `data_dir` is the resolved service data
+/// directory, so the daemon reads the same settings file its engine will;
+/// unreadable settings fall back to info.
+fn build_daemon_filter(data_dir: &std::path::Path) -> env_filter::Filter {
+    let mut builder = env_filter::Builder::new();
+    // Default noise silencing first, so the user's RUST_LOG can override it.
+    crate::apply_quiet_log_targets(&mut builder);
+
+    match std::env::var("RUST_LOG") {
+        Ok(spec) if !spec.trim().is_empty() => {
+            if builder.try_parse(&spec).is_err() {
+                eprintln!(
+                    "warning: ignoring invalid RUST_LOG value '{spec}'. Falling back to info-level logging"
+                );
+                builder.filter_level(log::LevelFilter::Info);
+            } else if rust_log_has_no_level_directive(&spec) {
+                // The spec parsed, but as module-only directives: every
+                // target NOT named in it is filtered out, and `service::*`
+                // never is — so this is a silent daemon, not a filtered
+                // one. Say so on stderr (the only channel that exists
+                // before the logger installs).
+                eprintln!(
+                    "warning: RUST_LOG '{spec}' names no log level (e.g. `info` or \
+                     `service::batch=debug`); module-only directives silence every other \
+                     target, including service::*. Add a bare level, e.g. RUST_LOG='{spec},info'."
+                );
+            }
+        }
+        _ => {
+            // Same conversion chain the GUI uses for FILE_LOG_LEVEL.
+            let level = crate::settings::file_settings::load(
+                &data_dir.join(crate::settings::SETTINGS_STORE_PATH),
+            )
+            .map(|settings| {
+                log::Level::from(tauri_plugin_log::LogLevel::from(settings.log_level))
+                    .to_level_filter()
+            })
+            .unwrap_or(log::LevelFilter::Info);
+            builder.filter_level(level);
+        }
+    }
+
+    builder.build()
+}
+
+/// Install the daemon's logger. Must run before any service code: every
+/// per-request failure path (`batch.rs`, `engine.rs`, `models.rs`, `ws.rs`)
+/// reports through `log::`, and without a backend those records are
+/// dropped. Idempotent — a second call keeps the first logger rather than
+/// aborting.
+fn init_daemon_logger(data_dir: &std::path::Path) {
+    let filter = build_daemon_filter(data_dir);
+    let max_level = filter.filter();
+    let logger = env_filter::FilteredLog::new(StderrLogger, filter);
+    match log::set_boxed_logger(Box::new(logger)) {
+        Ok(()) => log::set_max_level(max_level),
+        Err(_) => {}
+    }
+}
+
 /// Entry point from main.rs: returns a process exit code. The function never
 /// initializes Tauri/Wry/GTK, windows, tray, overlay, cpal, shortcuts,
 /// Enigo, secure-input monitoring, paste, updater, or autostart.
@@ -313,6 +680,9 @@ pub fn run_serve_cli(options: ServeOptions) -> i32 {
             return EXIT_USAGE;
         }
     };
+
+    // Before the engine and its managers exist: they log from construction.
+    init_daemon_logger(&cfg.data_dir);
 
     // Process-policy gate (§15 G8): refuse a background-throttled service.
     if let Err(e) = notify::check_self_policy() {

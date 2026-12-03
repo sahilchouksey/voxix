@@ -370,22 +370,36 @@ const OVERLAY_STREAM_WIDTH: f64 = 400.0;
 const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
 
 // Wide pill for surfacing a short error line (below-transcribing context:
-// the settings window is usually hidden during dictation).
-const OVERLAY_ERROR_WIDTH: f64 = 320.0;
+// the settings window is usually hidden during dictation). First-frame width
+// must contain the card before the measured report arrives: 300px pill +
+// 2px borders + 20px wrapper gutter = 322px, plus 2px slack.
+const OVERLAY_ERROR_WIDTH: f64 = 324.0;
 const OVERLAY_ERROR_HEIGHT: f64 = 64.0;
 
-/// Conservative height for the error-pill window: the pill sizes to its text
-/// (15px line-height + 12px vertical padding + ~2px borders), so a fixed
-/// window clips multi-line messages top and bottom. Wraps are estimated at
-/// 44 chars/line, capped at 6 lines.
-fn estimate_error_height(text: &str) -> f64 {
+/// Trust-boundary bounds for frontend-reported content sizes (logical CSS
+/// pixels, which map 1:1 to Tauri logical pixels). The measured card must be
+/// at least one pill line tall, but a broken measurement must never produce
+/// a screen-sized surface.
+const OVERLAY_CONTENT_MIN: u32 = 24;
+const OVERLAY_CONTENT_MAX_WIDTH: u32 = 640;
+const OVERLAY_CONTENT_MAX_HEIGHT: u32 = 480;
+
+/// First-frame fallback height for the error-pill window. The frontend
+/// measures the rendered card and reports the authoritative size through
+/// `report_overlay_content_size`; this character-count estimate is fallback
+/// only — it sizes the initial frame (and covers a failed measurement) so
+/// the error never renders clipped for long. Wraps are estimated at
+/// 44 chars/line, capped at 6 lines (15px line-height + 14px padding/borders),
+/// which also bounds the fallback at 104px.
+fn fallback_error_height(text: &str) -> f64 {
     let cpl = 44usize;
     let lines = text.chars().count().div_ceil(cpl).clamp(1, 6) as f64;
     lines * 15.0 + 14.0
 }
 
 /// Overlay window size (logical) for a given UI state. For the error state an
-/// `error_height` override from [`estimate_error_height`] sizes the window to
+/// `error_height` override from [`fallback_error_height`] (first-frame
+/// fallback; the measured content size supersedes it) sizes the window to
 /// the message; `None` keeps the fixed default.
 fn overlay_dimensions(state: &str, error_height: Option<f64>) -> (f64, f64) {
     if state == "streaming" {
@@ -404,6 +418,39 @@ fn overlay_dimensions(state: &str, error_height: Option<f64>) -> (f64, f64) {
 /// `show_overlay_state` bumps it, which cancels a pending error auto-hide so
 /// a fresh recording started during the error window is never hidden early.
 static OVERLAY_ERROR_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// True while the overlay is currently showing the error card. The frontend
+/// reports the measured content size asynchronously; this guard rejects a
+/// late report once a newer non-error state or a hide has replaced the
+/// error, so a delayed measurement cannot resize a fresh compact recording.
+static OVERLAY_ERROR_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Validate a frontend-reported content size at the trust boundary.
+/// Returns the accepted dimensions as logical (f64) values, or `None` when
+/// the size is zero or would produce an unusable surface.
+fn validate_overlay_content_size(width: u32, height: u32) -> Option<(f64, f64)> {
+    if width < OVERLAY_CONTENT_MIN || height < OVERLAY_CONTENT_MIN {
+        return None;
+    }
+    if width > OVERLAY_CONTENT_MAX_WIDTH || height > OVERLAY_CONTENT_MAX_HEIGHT {
+        return None;
+    }
+    Some((width as f64, height as f64))
+}
+
+/// Combined stale-report + bounds guard for `report_overlay_content_size`.
+/// `None` means the report must be ignored: the error is no longer current,
+/// or the dimensions are out of bounds.
+fn accept_overlay_content_report(
+    error_active: bool,
+    width: u32,
+    height: u32,
+) -> Option<(f64, f64)> {
+    if !error_active {
+        return None;
+    }
+    validate_overlay_content_size(width, height)
+}
 
 /// True when `needle` occurs in `haystack` as a whole word: surrounded on
 /// both sides by the string's edges or non-alphanumeric characters. Used to
@@ -490,7 +537,7 @@ pub fn show_error_overlay(app_handle: &AppHandle, message: &str) {
     show_overlay_state(
         app_handle,
         "error",
-        Some(estimate_error_height(&short).max(80.0)),
+        Some(fallback_error_height(&short).max(80.0)),
     );
     let hide_handle = app_handle.clone();
     std::thread::spawn(move || {
@@ -975,6 +1022,121 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
+/// Apply a logical size to the overlay window for any state transition,
+/// including shrinking back to compact. Must run on the main thread.
+///
+/// macOS (and the X11 fallback) keep the existing Tauri `set_size` path. On
+/// Linux the real GTK/layer-shell surface is driven explicitly: Tauri's
+/// `set_size` reaches tao's `GtkWindow::resize`, but a mapped gtk-layer-shell
+/// surface on Hyprland can retain its previous (e.g. compact 100x48)
+/// allocation, so the GtkWindow is also resized and its size request
+/// replaced on every transition.
+#[allow(unused_variables)] // Windows sizes inside place_windows_overlay.
+fn apply_overlay_size(overlay_window: &tauri::webview::WebviewWindow, width: f64, height: f64) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
+    #[cfg(target_os = "linux")]
+    apply_linux_gtk_size(overlay_window, width, height);
+}
+
+/// Linux-only: force the GTK/layer-shell surface to allocate the requested
+/// logical size, and log what the compositor actually grants.
+///
+/// Two things keep a layer-shell surface stuck at its old allocation:
+/// 1. tao's resize request can be ignored by a surface the compositor has
+///    already sized (observed on Hyprland: the surface stayed 100x48 while
+///    the backend logged `set_size` for the error state);
+/// 2. gtk-layer-shell advertises the widget's size request to the compositor,
+///    so the request must be *replaced* on every transition — including the
+///    compact dimensions when shrinking back from an error card.
+#[cfg(target_os = "linux")]
+fn apply_linux_gtk_size(overlay_window: &tauri::webview::WebviewWindow, width: f64, height: f64) {
+    let window_clone = overlay_window.clone();
+    let _ = overlay_window.run_on_main_thread(move || {
+        let Ok(gtk_win) = window_clone.gtk_window() else {
+            log::warn!("overlay: cannot get GTK window to apply size");
+            return;
+        };
+        let w = width.max(1.0).round() as i32;
+        let h = height.max(1.0).round() as i32;
+        log::info!("overlay: requesting GTK size {}x{} (logical)", w, h);
+        gtk_win.resize(w, h);
+        // Replace (not just raise) the size request so gtk-layer-shell
+        // advertises the new dimensions instead of the previous state's.
+        gtk_win.set_size_request(w, h);
+        gtk_win.queue_resize();
+        // Log the *observed* allocation on every (re)allocation — evidence
+        // that the compositor accepted the request, not just that it was
+        // issued. Attached once for the window's lifetime.
+        if !LINUX_ALLOC_LOGGER_ATTACHED.swap(true, Ordering::Relaxed) {
+            gtk_win.connect_size_allocate(move |widget, alloc| {
+                log::info!(
+                    "overlay: GTK allocated {}x{} (logical) for '{}'",
+                    alloc.width(),
+                    alloc.height(),
+                    widget.widget_name()
+                );
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_ALLOC_LOGGER_ATTACHED: AtomicBool = AtomicBool::new(false);
+
+/// Frontend content-size handshake: the overlay reports the measured
+/// (logical CSS) size of the rendered error card, which becomes the
+/// authoritative overlay surface size — superseding the fallback estimate
+/// from [`fallback_error_height`]. Stale reports (the error was already
+/// replaced or hidden) and out-of-bounds dimensions are rejected so a
+/// delayed measurement cannot resize a fresh compact recording.
+#[tauri::command]
+#[specta::specta]
+pub fn report_overlay_content_size(app: AppHandle, width: u32, height: u32) -> Result<(), String> {
+    let error_active = OVERLAY_ERROR_ACTIVE.load(Ordering::SeqCst);
+    let (w, h) = match accept_overlay_content_report(error_active, width, height) {
+        Some(dims) => dims,
+        None => {
+            log::debug!(
+                "overlay: ignoring content-size report {}x{} (error_active={}, in_bounds={})",
+                width,
+                height,
+                error_active,
+                validate_overlay_content_size(width, height).is_some()
+            );
+            return Ok(());
+        }
+    };
+    log::info!(
+        "overlay: applying measured content size {}x{} (logical)",
+        w,
+        h
+    );
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(overlay_window) = handle.get_webview_window("recording_overlay") else {
+            return;
+        };
+        apply_overlay_size(&overlay_window, w, h);
+        // The measured card may be taller than the fallback first frame;
+        // reposition so the anchor and horizontal centering stay correct.
+        #[cfg(target_os = "windows")]
+        {
+            WINDOWS_OVERLAY_ERROR_HEIGHT.store(h.round() as u32, Ordering::Relaxed);
+            if let Err(error) = place_windows_overlay(&handle, &overlay_window, w, h) {
+                log::error!("overlay: failed to re-place after measured size: {error}");
+            }
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Some((x, y)) = calculate_overlay_position(&handle, w, h) {
+            let _ = overlay_window
+                .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+        }
+    });
+    Ok(())
+}
+
 fn show_overlay_state(app_handle: &AppHandle, state: &str, error_height: Option<f64>) {
     // Whether the overlay shows at all is governed by overlay_style; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
@@ -1003,6 +1165,9 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, error_height:
     if state != "error" {
         OVERLAY_ERROR_GEN.fetch_add(1, Ordering::SeqCst);
     }
+    // Track the error-active window for the frontend content-size handshake:
+    // measured reports are only honored while the error card is current.
+    OVERLAY_ERROR_ACTIVE.store(state == "error", Ordering::SeqCst);
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state, error_height);
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -1046,8 +1211,11 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, error_height:
         update_gtk_layer_shell_anchors(&overlay_window);
 
         let size_started = std::time::Instant::now();
-        #[cfg(not(target_os = "windows"))]
-        let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
+        // Single sizing entry point for every transition (compact, streaming,
+        // error, and shrinking back): on Linux this also drives the real
+        // GTK/layer-shell surface, which Tauri's set_size alone can leave at
+        // its previous allocation.
+        apply_overlay_size(&overlay_window, width, height);
         #[cfg(target_os = "windows")]
         WINDOWS_OVERLAY_MODE.store(
             match state {
@@ -1323,6 +1491,9 @@ fn update_overlay_position_on_main(app_handle: &AppHandle) {
 
 /// Hides the recording overlay window with fade-out animation
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    // A hidden overlay is no longer in error mode; reject any late
+    // content-size reports from the fading-out webview.
+    OVERLAY_ERROR_ACTIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -1379,39 +1550,85 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 mod tests {
     use super::*;
 
-    /// Height actually used by the error window (the call-site clamp).
-    fn clamped_error_height(text: &str) -> f64 {
-        estimate_error_height(text).max(80.0)
+    /// Height actually used for the error window's first frame (the
+    /// call-site clamp of the fallback estimate).
+    fn clamped_fallback_error_height(text: &str) -> f64 {
+        fallback_error_height(text).max(80.0)
     }
 
     #[test]
-    fn estimate_error_height_floors_short_messages_at_80() {
-        assert!(clamped_error_height("") >= 80.0);
+    fn fallback_error_height_floors_short_messages_at_80() {
+        assert!(clamped_fallback_error_height("") >= 80.0);
         let short = "Transcription failed — service unreachable";
         assert_eq!(short.chars().count(), 42);
-        let h = clamped_error_height(short);
+        let h = clamped_fallback_error_height(short);
         assert!((80.0..104.0).contains(&h), "got {}", h);
     }
 
     #[test]
-    fn estimate_error_height_grows_for_long_messages() {
+    fn fallback_error_height_grows_for_long_messages() {
         // ENIGO_UNAVAILABLE-style paste failure (~250 chars → 6 lines).
         let long: String = "x".repeat(250);
-        assert!(clamped_error_height(&long) >= 104.0);
+        assert!(clamped_fallback_error_height(&long) >= 104.0);
         // 200 chars → 5 lines → 89px, above the floor.
         let medium: String = "x".repeat(200);
-        assert!((89.0..104.0).contains(&clamped_error_height(&medium)));
+        assert!((89.0..104.0).contains(&clamped_fallback_error_height(&medium)));
     }
 
     #[test]
-    fn estimate_error_height_is_monotonic_in_length() {
+    fn fallback_error_height_is_monotonic_in_length() {
         let lengths = [0usize, 10, 44, 45, 100, 200, 260, 400];
         let mut prev = 0.0;
         for &len in &lengths {
-            let h = clamped_error_height(&"x".repeat(len));
+            let h = clamped_fallback_error_height(&"x".repeat(len));
             assert!(h >= prev, "non-monotonic at len {}: {} < {}", len, h, prev);
             prev = h;
         }
+    }
+
+    #[test]
+    fn fallback_error_height_is_bounded_at_six_lines() {
+        // No matter how long the message, the first-frame fallback stays at
+        // the 6-line cap: 6 * 15 + 14 = 104px. The measured report is what
+        // sizes longer cards authoritatively.
+        let huge = "x".repeat(100_000);
+        assert_eq!(fallback_error_height(&huge), 104.0);
+    }
+
+    #[test]
+    fn content_size_validation_accepts_measured_cards() {
+        // Short card: 300px pill + 2px borders + wrapper gutter, one line.
+        assert_eq!(validate_overlay_content_size(322, 54), Some((322.0, 54.0)));
+        // Long multi-line card.
+        assert_eq!(
+            validate_overlay_content_size(322, 160),
+            Some((322.0, 160.0))
+        );
+    }
+
+    #[test]
+    fn content_size_validation_rejects_zero_and_absurd_dimensions() {
+        assert_eq!(validate_overlay_content_size(0, 54), None);
+        assert_eq!(validate_overlay_content_size(322, 0), None);
+        assert_eq!(validate_overlay_content_size(10_000, 54), None);
+        assert_eq!(validate_overlay_content_size(322, 10_000), None);
+        assert_eq!(validate_overlay_content_size(10_000, 10_000), None);
+    }
+
+    #[test]
+    fn stale_content_reports_are_ignored_when_error_inactive() {
+        // Valid dimensions but the error is no longer current (hidden, or a
+        // newer recording/state replaced it): must be ignored so a delayed
+        // measurement cannot expand a fresh compact recording.
+        assert_eq!(accept_overlay_content_report(false, 322, 54), None);
+        // Out-of-bounds dimensions are ignored even while the error is active.
+        assert_eq!(accept_overlay_content_report(true, 0, 54), None);
+        assert_eq!(accept_overlay_content_report(true, 322, 10_000), None);
+        // Valid + active: accepted.
+        assert_eq!(
+            accept_overlay_content_report(true, 322, 54),
+            Some((322.0, 54.0))
+        );
     }
 
     #[test]

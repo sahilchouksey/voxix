@@ -15,6 +15,9 @@ struct ManagerState {
     next_id: u32,
     /// Track which hotkeys are currently pressed
     pressed_hotkeys: HashSet<HotkeyId>,
+    /// Rate-limit state for the modifier-mismatch diagnostic: (hotkey id, held
+    /// modifier bits) -> last logged instant.
+    mismatch_logged: HashMap<(HotkeyId, u32), std::time::Instant>,
 }
 
 impl ManagerState {
@@ -23,6 +26,7 @@ impl ManagerState {
             hotkeys: HashMap::new(),
             next_id: 0,
             pressed_hotkeys: HashSet::new(),
+            mismatch_logged: HashMap::new(),
         }
     }
 
@@ -49,6 +53,28 @@ impl ManagerState {
                     id,
                     state: HotkeyState::Pressed,
                 });
+            }
+
+            // Diagnostic for suppressed presses: a hotkey whose key matches
+            // but whose modifiers don't means the held modifier state differs
+            // from what the hotkey requires (e.g. a keyd remap or a different
+            // layout). Exact matching is preserved — this only makes the
+            // rejection visible. Rate-limited per (hotkey id, held bits).
+            if results.is_empty() {
+                if let Some(key) = event.key {
+                    let mismatched: Vec<HotkeyId> = self
+                        .hotkeys
+                        .iter()
+                        .filter(|(_, hotkey)| {
+                            hotkey.key == Some(key) && !hotkey.modifiers.matches(event.modifiers)
+                        })
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in mismatched {
+                        let hotkey = self.hotkeys[&id];
+                        self.log_modifier_mismatch(id, &hotkey, event);
+                    }
+                }
             }
         } else {
             // Check for hotkeys that should be released
@@ -78,6 +104,26 @@ impl ManagerState {
         }
 
         results
+    }
+
+    /// Emit the rate-limited modifier-mismatch diagnostic for a hotkey whose
+    /// key matched the event but whose modifier requirements did not.
+    fn log_modifier_mismatch(&mut self, id: HotkeyId, hotkey: &Hotkey, event: &KeyEvent) {
+        let rate_key = (id, event.modifiers.bits());
+        let now = std::time::Instant::now();
+        if let Some(last) = self.mismatch_logged.get(&rate_key) {
+            if now.duration_since(*last) < std::time::Duration::from_secs(5) {
+                return;
+            }
+        }
+        self.mismatch_logged.insert(rate_key, now);
+        eprintln!(
+            "voxix-keys: '{}' pressed with held modifiers [{}] while hotkey requires [{}] — \
+             modifier mismatch, hotkey suppressed (keyd remap? different layout?)",
+            event.key.unwrap(),
+            event.modifiers,
+            hotkey.modifiers
+        );
     }
 }
 
@@ -133,27 +179,42 @@ impl HotkeyManager {
     /// Note: On Linux, blocking requires write access to `/dev/uinput`
     /// and this fails with an actionable error without it.
     pub fn new_with_blocking() -> Result<Self> {
-        let blocking_hotkeys: BlockingHotkeys = Arc::new(Mutex::new(HashSet::new()));
-        let listener = KeyboardListener::new_with_blocking(blocking_hotkeys.clone())?;
+        // Linux blocking used EVIOCGRAB and could freeze the entire keyboard
+        // (notably with keyd, where Voxix became the sole path for every
+        // keystroke). It is disabled unconditionally; Wayland uses passive
+        // observation plus a compositor key sink instead.
+        #[cfg(target_os = "linux")]
+        {
+            Err(Error::Platform(
+                "blocking mode is disabled on Linux; use passive observation and a compositor key sink"
+                    .to_string(),
+            ))
+        }
 
-        let (tx, rx) = mpsc::channel();
-        let state = Arc::new(Mutex::new(ManagerState::new()));
-        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let blocking_hotkeys: BlockingHotkeys = Arc::new(Mutex::new(HashSet::new()));
+            let listener = KeyboardListener::new_with_blocking(blocking_hotkeys.clone())?;
 
-        let thread_state = Arc::clone(&state);
-        let thread_running = Arc::clone(&running);
+            let (tx, rx) = mpsc::channel();
+            let state = Arc::new(Mutex::new(ManagerState::new()));
+            let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
-        let handle = thread::spawn(move || {
-            Self::event_loop(listener, thread_state, tx, thread_running);
-        });
+            let thread_state = Arc::clone(&state);
+            let thread_running = Arc::clone(&running);
 
-        Ok(Self {
-            state,
-            event_receiver: rx,
-            _thread_handle: Some(handle),
-            running,
-            blocking_hotkeys: Some(blocking_hotkeys),
-        })
+            let handle = thread::spawn(move || {
+                Self::event_loop(listener, thread_state, tx, thread_running);
+            });
+
+            Ok(Self {
+                state,
+                event_receiver: rx,
+                _thread_handle: Some(handle),
+                running,
+                blocking_hotkeys: Some(blocking_hotkeys),
+            })
+        }
     }
 
     /// Event processing loop
@@ -627,6 +688,64 @@ mod tests {
             let event = make_key_event(Modifiers::CMD_RIGHT, Some(Key::K), true);
             let results = state.process_event(&event);
             assert_eq!(results.len(), 1);
+        }
+
+        #[test]
+        fn modifier_only_hotkey_ignores_extra_modifier() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            // Cmd+Shift held (e.g. Shift tapped while the Cmd-only hotkey is
+            // armed) — the extra group must not trigger the modifier-only
+            // hotkey.
+            let event = make_modifier_event(
+                Modifiers::CMD_LEFT | Modifiers::SHIFT_LEFT,
+                true,
+                Modifiers::SHIFT_LEFT,
+            );
+            let results = state.process_event(&event);
+
+            assert_eq!(results.len(), 0);
+            assert!(!state.pressed_hotkeys.contains(&id));
+        }
+
+        #[test]
+        fn modifier_only_hotkey_no_refire_while_held() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            let event = make_modifier_event(Modifiers::CMD_LEFT, true, Modifiers::CMD_LEFT);
+            let results = state.process_event(&event);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].state, HotkeyState::Pressed);
+
+            // Same event again (auto-repeat while held) — no second press.
+            let results = state.process_event(&event);
+            assert_eq!(results.len(), 0);
+        }
+
+        #[test]
+        fn modifier_only_unregister_stops_matching() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            let event = make_modifier_event(Modifiers::CMD_LEFT, true, Modifiers::CMD_LEFT);
+            assert_eq!(state.process_event(&event).len(), 1);
+
+            // Manager-level unregister removes the hotkey: the modifier must
+            // no longer match anything.
+            state.hotkeys.remove(&id);
+            state.pressed_hotkeys.clear();
+            let event = make_modifier_event(Modifiers::CMD_LEFT, true, Modifiers::CMD_LEFT);
+            let results = state.process_event(&event);
+
+            assert_eq!(results.len(), 0);
         }
     }
 }

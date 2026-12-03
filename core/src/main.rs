@@ -45,6 +45,9 @@ fn main() {
         let code = voxix_app_lib::service::run_serve_cli(options);
         use std::io::Write;
         let _ = std::io::stdout().flush();
+        // The daemon's log backend writes to stderr; flush it before `exit`
+        // skips every destructor.
+        log::logger().flush();
         let _ = std::io::stderr().flush();
         std::process::exit(code);
     }

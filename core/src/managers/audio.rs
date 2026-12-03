@@ -259,6 +259,35 @@ struct MuteState {
 
 /* ──────────────────────────────────────────────────────────────── */
 
+/// Candidate locations for the bundled Silero VAD model.
+///
+/// Tauri's resource dir is tried first by the caller. These fallbacks cover
+/// raw `cargo build` runs where the binary lives in `core/target/debug` and
+/// the repo's `resources/` tree was never staged next to it. `env!` below is
+/// compile-time: `std::env::var("CARGO_MANIFEST_DIR")` is not present in the
+/// runtime environment, which is why the old fallback missed the repo copy.
+fn vad_model_candidates(bin_dir: Option<&Path>) -> Vec<PathBuf> {
+    const VAD_REL: &str = "resources/models/silero_vad_v4.onnx";
+    let mut candidates = Vec::new();
+
+    if let Some(dir) = bin_dir {
+        candidates.push(dir.join(VAD_REL));
+        candidates.push(dir.join("..").join(VAD_REL));
+        // `core/target/{debug,release}` -> `core/resources`.
+        candidates.push(dir.join("..").join("..").join(VAD_REL));
+    }
+
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        candidates.push(Path::new(manifest).join(VAD_REL));
+    }
+
+    if let Ok(resource_dir) = std::env::var("VOXIX_RESOURCE_DIR") {
+        candidates.push(Path::new(&resource_dir).join(VAD_REL));
+    }
+
+    candidates
+}
+
 fn create_audio_recorder(
     vad_path: &Path,
     app_handle: &tauri::AppHandle,
@@ -334,11 +363,10 @@ impl AudioRecordingManager {
         stream_router: Arc<StreamRouter>,
     ) -> Result<Self, anyhow::Error> {
         let settings = get_settings(app);
-        let mode = if settings.always_on_microphone {
-            MicrophoneMode::AlwaysOn
-        } else {
-            MicrophoneMode::OnDemand
-        };
+        // Model onboarding owns activation of the interactive recording
+        // runtime. Start closed even when Always On was persisted, then let the
+        // frontend call `update_microphone_mode` after canonical readiness.
+        let mode = MicrophoneMode::OnDemand;
 
         let manager = Self {
             state: Arc::new(Mutex::new(RecordingState::Idle)),
@@ -355,9 +383,8 @@ impl AudioRecordingManager {
             cached_device: Arc::new(Mutex::new(None)),
         };
 
-        // Always-on?  Open immediately.
-        if matches!(mode, MicrophoneMode::AlwaysOn) {
-            manager.start_microphone_stream()?;
+        if settings.always_on_microphone {
+            debug!("Deferring always-on microphone until model readiness");
         }
 
         Ok(manager)
@@ -505,23 +532,16 @@ impl AudioRecordingManager {
             let vad_path = match resolved {
                 Ok(p) if p.exists() => p,
                 _ => {
-                    // Fallback: try relative to the binary (dev builds put resources next to the binary)
+                    // Fallback: try relative to the binary. `cargo build` puts
+                    // the binary at `core/target/{debug,release}/voxix` and
+                    // resources at `core/resources`, so the repo layout is two
+                    // levels up. `tauri dev`/packaged builds normally resolve
+                    // via the Tauri resource dir above; this only covers raw
+                    // `cargo build` runs.
                     let bin_dir = std::env::current_exe()
                         .ok()
                         .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-                    let candidates: Vec<PathBuf> =
-                        bin_dir
-                            .iter()
-                            .flat_map(|d| {
-                                [
-                                    d.join("resources/models/silero_vad_v4.onnx"),
-                                    d.join("../resources/models/silero_vad_v4.onnx"),
-                                ]
-                            })
-                            .chain(std::env::var("CARGO_MANIFEST_DIR").ok().map(|d| {
-                                PathBuf::from(d).join("resources/models/silero_vad_v4.onnx")
-                            }))
-                            .collect();
+                    let candidates = vad_model_candidates(bin_dir.as_deref());
                     candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
                         anyhow::anyhow!("Failed to resolve VAD path: model file not found")
                     })?
@@ -828,5 +848,29 @@ impl AudioRecordingManager {
             }
             RecordingState::Idle => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod vad_model_candidates_tests {
+    use super::*;
+
+    #[test]
+    fn includes_cargo_target_layout() {
+        let dir = Path::new("/tmp/voxix/core/target/debug");
+        let candidates: Vec<String> = vad_model_candidates(Some(dir))
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(candidates
+            .iter()
+            .any(|p| p.ends_with("core/target/debug/resources/models/silero_vad_v4.onnx")));
+        assert!(candidates
+            .iter()
+            .any(|p| p.ends_with("core/target/debug/../resources/models/silero_vad_v4.onnx")));
+        assert!(candidates
+            .iter()
+            .any(|p| p.ends_with("core/target/debug/../../resources/models/silero_vad_v4.onnx")));
     }
 }

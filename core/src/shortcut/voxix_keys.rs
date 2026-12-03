@@ -38,7 +38,9 @@ use std::thread::{self, JoinHandle};
 use tauri::{AppHandle, Emitter, Manager};
 use voxix_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
 
-use crate::settings::{self, get_settings, ShortcutBinding};
+#[cfg(not(target_os = "linux"))]
+use crate::settings::get_settings;
+use crate::settings::{self, ShortcutBinding};
 
 use super::handler::handle_shortcut_event;
 
@@ -54,6 +56,125 @@ enum ManagerCommand {
         response: Sender<Result<(), String>>,
     },
     Shutdown,
+}
+
+/// The manager thread's binding <-> hotkey bookkeeping.
+///
+/// Both maps are mutated only through this type so the contract they encode
+/// is unit-testable without an evdev device:
+///
+/// * **Id-keyed.** `remove(id)` drops whatever `HotkeyId` the id maps to
+///   *right now*. It never consults the accelerator string, because neither
+///   does the backend: `HotkeyManager::unregister` takes a `HotkeyId`, and
+///   the Linux rdev fallback removes by binding id. The Tauri
+///   global-shortcut plugin is the only accelerator-keyed backend.
+/// * **At most one hotkey per id.** `take_stale` hands back the id's current
+///   entry (and forgets it) so the caller can unregister it before inserting
+///   a replacement.
+///
+/// The documented invariant, stated so no caller repeats BUG1: for any id,
+/// `register(id, new)` followed by `unregister(id)` removes `new`. Callers
+/// that replace a binding must therefore **unregister the old listener
+/// first**, then register the new one
+/// (`linux_hotkey_sink::change_binding_transaction`, steps 3 and 4).
+#[derive(Debug, Default)]
+pub(super) struct HotkeyMaps {
+    binding_to_hotkey: HashMap<String, HotkeyId>,
+    /// (binding_id, hotkey_string)
+    hotkey_to_binding: HashMap<HotkeyId, (String, String)>,
+}
+
+impl HotkeyMaps {
+    /// Forget and return the hotkey currently registered under `binding_id`,
+    /// if any, so the caller can unregister it from the backend.
+    fn take_stale(&mut self, binding_id: &str) -> Option<HotkeyId> {
+        let old = self.binding_to_hotkey.remove(binding_id)?;
+        self.hotkey_to_binding.remove(&old);
+        Some(old)
+    }
+
+    /// Record `hotkey_id` as the one listener registered for
+    /// (`binding_id`, `hotkey_string`). Self-consistent: if the id already
+    /// mapped to another hotkey, that entry is evicted so it can no longer
+    /// dispatch (the caller is still expected to `take_stale` + unregister
+    /// it on the backend first).
+    fn insert(&mut self, binding_id: &str, hotkey_string: &str, hotkey_id: HotkeyId) {
+        if let Some(previous) = self
+            .binding_to_hotkey
+            .insert(binding_id.to_string(), hotkey_id)
+        {
+            self.hotkey_to_binding.remove(&previous);
+        }
+        self.hotkey_to_binding.insert(
+            hotkey_id,
+            (binding_id.to_string(), hotkey_string.to_string()),
+        );
+    }
+
+    /// Forget and return the listener registered under `binding_id` as
+    /// `(hotkey_id, hotkey_string)`. Id-keyed: the accelerator string is
+    /// whatever the id currently maps to. `pub(super)` so the A2 routing
+    /// test in `super` can exercise the production unregister op.
+    pub(super) fn remove(&mut self, binding_id: &str) -> Option<(HotkeyId, String)> {
+        let id = self.binding_to_hotkey.remove(binding_id)?;
+        let (_, hotkey_string) = self.hotkey_to_binding.remove(&id)?;
+        Some((id, hotkey_string))
+    }
+
+    /// The `(binding_id, hotkey_string)` a fired `HotkeyId` belongs to.
+    fn lookup(&self, hotkey_id: &HotkeyId) -> Option<(&str, &str)> {
+        self.hotkey_to_binding
+            .get(hotkey_id)
+            .map(|(binding_id, hotkey_string)| (binding_id.as_str(), hotkey_string.as_str()))
+    }
+
+    /// Number of listeners tracked (one per binding id). Test accessor.
+    /// `pub(super)` for the A2 routing test in `super`.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.binding_to_hotkey.len()
+    }
+
+    /// Test accessor. `pub(super)` for the A2 routing test in `super`.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.binding_to_hotkey.is_empty()
+    }
+
+    /// The accelerator string currently registered under `binding_id`.
+    /// Test accessor.
+    #[cfg(test)]
+    fn raw_of(&self, binding_id: &str) -> Option<&str> {
+        self.binding_to_hotkey
+            .get(binding_id)
+            .and_then(|id| self.hotkey_to_binding.get(id))
+            .map(|(_, hotkey_string)| hotkey_string.as_str())
+    }
+
+    /// Test-only seam for the routing tests in `super` (A2): record a
+    /// listener for `binding_id` under the next sequential `HotkeyId`, the
+    /// same ids `HotkeyManager::register` hands out in registration order.
+    /// Mints the id the way this module's own tests do (its `#[serde(transparent)]`
+    /// `Deserialize`); the `u32` field is crate-private to `voxix-keys`.
+    #[cfg(test)]
+    pub(super) fn record_for_test(&mut self, binding_id: &str, hotkey_string: &str) -> HotkeyId {
+        let next = self
+            .hotkey_to_binding
+            .keys()
+            .map(|id| id.as_u32())
+            .max()
+            .map_or(0, |max| max + 1);
+        let id =
+            serde_json::from_str(&next.to_string()).expect("HotkeyId deserializes from its u32");
+        self.insert(binding_id, hotkey_string, id);
+        id
+    }
+
+    /// Test accessor for `super` (A2): does `hotkey_id` still dispatch?
+    #[cfg(test)]
+    pub(super) fn dispatches(&self, hotkey_id: &HotkeyId) -> bool {
+        self.lookup(hotkey_id).is_some()
+    }
 }
 
 /// State for the voxix-keys shortcut manager
@@ -131,16 +252,22 @@ impl VoxixKeysState {
         ready_tx: mpsc::SyncSender<Result<(), String>>,
     ) {
         info!("voxix-keys manager thread started");
+        #[cfg(target_os = "linux")]
+        info!(
+            "voxix-keys using passive observation on Linux (no EVIOCGRAB; compositor key sink handles suppression)"
+        );
 
         // Create the HotkeyManager in this thread.
-        // NOTE: non-blocking mode on Linux only. new_with_blocking() grabs
-        // every keyboard exclusively via EVIOCGRAB (including remapper
-        // virtual outputs like keyd that feed the compositor) and re-injects
-        // through uinput — when any hop in that chain stalls, the whole
-        // system keyboard goes dead while the app runs. Passive observation
-        // can never break input; the only trade-off is a pressed hotkey also
-        // reaches the focused app. macOS/Windows keep blocking mode: there it
-        // is a safe CGEventTap/SendInput-level swallow with no device grabs.
+        //
+        // Linux is passive-only. EVIOCGRAB on Linux can freeze the entire
+        // keyboard (especially with keyd, where Voxix would become the sole
+        // path for every keystroke). On Wayland the compositor/desktop key
+        // sink (see linux_hotkey_sink) consumes the hotkey so it does not
+        // leak into the focused app.
+        //
+        // macOS and Windows keep their native suppression: an event tap and a
+        // low-level keyboard hook respectively. That is not EVIOCGRAB and must
+        // not be confused with the removed Linux blocking mode.
         #[cfg(target_os = "linux")]
         let manager = match HotkeyManager::new() {
             Ok(m) => m,
@@ -166,14 +293,15 @@ impl VoxixKeysState {
             return;
         }
 
-        // Maps binding IDs to HotkeyIds and hotkey strings
-        let mut binding_to_hotkey: HashMap<String, HotkeyId> = HashMap::new();
-        let mut hotkey_to_binding: HashMap<HotkeyId, (String, String)> = HashMap::new(); // (binding_id, hotkey_string)
+        // Maps binding IDs to HotkeyIds and hotkey strings, owned by the
+        // manager thread. Every mutation goes through `HotkeyMaps` so the
+        // id-keyed contract is unit-testable without an evdev device.
+        let mut maps = HotkeyMaps::default();
 
         loop {
             // Check for hotkey events (non-blocking)
             while let Some(event) = manager.try_recv() {
-                if let Some((binding_id, hotkey_string)) = hotkey_to_binding.get(&event.id) {
+                if let Some((binding_id, hotkey_string)) = maps.lookup(&event.id) {
                     debug!(
                         "voxix-keys event: binding={}, hotkey={}, state={:?}",
                         binding_id, hotkey_string, event.state
@@ -191,25 +319,15 @@ impl VoxixKeysState {
                         hotkey_string,
                         response,
                     } => {
-                        let result = Self::do_register(
-                            &manager,
-                            &mut binding_to_hotkey,
-                            &mut hotkey_to_binding,
-                            &binding_id,
-                            &hotkey_string,
-                        );
+                        let result =
+                            Self::do_register(&manager, &mut maps, &binding_id, &hotkey_string);
                         let _ = response.send(result);
                     }
                     ManagerCommand::Unregister {
                         binding_id,
                         response,
                     } => {
-                        let result = Self::do_unregister(
-                            &manager,
-                            &mut binding_to_hotkey,
-                            &mut hotkey_to_binding,
-                            &binding_id,
-                        );
+                        let result = Self::do_unregister(&manager, &mut maps, &binding_id);
                         let _ = response.send(result);
                     }
                     ManagerCommand::Shutdown => {
@@ -233,8 +351,7 @@ impl VoxixKeysState {
     /// Register a hotkey
     fn do_register(
         manager: &HotkeyManager,
-        binding_to_hotkey: &mut HashMap<String, HotkeyId>,
-        hotkey_to_binding: &mut HashMap<HotkeyId, (String, String)>,
+        maps: &mut HotkeyMaps,
         binding_id: &str,
         hotkey_string: &str,
     ) -> Result<(), String> {
@@ -242,60 +359,58 @@ impl VoxixKeysState {
             .parse()
             .map_err(|e| format!("Failed to parse hotkey '{}': {}", hotkey_string, e))?;
 
-        // Pure modifiers are served by the rdev backend on Linux, and a
-        // key-less hotkey left behind in the manager after a binding change
-        // would keep matching every press of that modifier (the
-        // stale-Super bug). On macOS and Windows the native listener
-        // supports modifier-only chords directly, so register them like any
-        // other hotkey.
+        // Modifier-only hotkeys are registered here on Linux: the manager matches
+        // them exactly (fires when exactly those modifiers go held, releases when
+        // the match breaks), and the evdev listener sees every real keyboard —
+        // including keyd's virtual device — regardless of Wayland/X11 focus. A
+        // key-less hotkey left behind by a binding change is removed by id in
+        // `do_unregister`/`do_register`'s self-heal, so it cannot keep matching
+        // every press of that modifier (the old stale-Super bug).
         #[cfg(target_os = "linux")]
         if hotkey.key.is_none() {
-            warn!(
-                "Not registering modifier-only hotkey '{}' for '{}': it is handled by the rdev backend",
+            info!(
+                "Registered modifier-only hotkey '{}' for '{}' (no key: fires while exactly these modifiers are held)",
                 hotkey_string, binding_id
             );
-            return Ok(());
         }
 
         // Self-heal: if a previous registration still sits under this binding
         // id (an older stale value, or a routing slip), drop it first so at
         // most one hotkey can ever exist per binding id.
-        if let Some(old) = binding_to_hotkey.remove(binding_id) {
+        if let Some(old) = maps.take_stale(binding_id) {
             if let Err(e) = manager.unregister(old) {
                 warn!("Failed to drop stale hotkey for '{}': {}", binding_id, e);
             }
-            hotkey_to_binding.remove(&old);
         }
 
         let id = manager
             .register(hotkey)
             .map_err(|e| format!("Failed to register hotkey: {}", e))?;
 
-        binding_to_hotkey.insert(binding_id.to_string(), id);
-        hotkey_to_binding.insert(id, (binding_id.to_string(), hotkey_string.to_string()));
+        maps.insert(binding_id, hotkey_string, id);
 
-        debug!(
-            "Registered voxix-keys shortcut: {} -> {:?}",
-            binding_id, hotkey
-        );
+        info!("voxix-keys: registered '{hotkey_string}' for '{binding_id}'");
         Ok(())
     }
 
     /// Unregister a hotkey
     fn do_unregister(
         manager: &HotkeyManager,
-        binding_to_hotkey: &mut HashMap<String, HotkeyId>,
-        hotkey_to_binding: &mut HashMap<HotkeyId, (String, String)>,
+        maps: &mut HotkeyMaps,
         binding_id: &str,
     ) -> Result<(), String> {
-        if let Some(id) = binding_to_hotkey.remove(binding_id) {
-            manager
-                .unregister(id)
-                .map_err(|e| format!("Failed to unregister hotkey: {}", e))?;
-            hotkey_to_binding.remove(&id);
-            debug!("Unregistered voxix-keys shortcut: {}", binding_id);
-        }
-        Ok(())
+        // Id-keyed: removes whatever accelerator the id currently maps to.
+        // A failed backend unregister must still leave the maps consistent
+        // with the backend (the hotkey may be gone), so the bookkeeping is
+        // done first and the error reported after.
+        let Some((id, raw)) = maps.remove(binding_id) else {
+            return Ok(());
+        };
+        let result = manager
+            .unregister(id)
+            .map_err(|e| format!("Failed to unregister hotkey: {}", e));
+        info!("voxix-keys: unregistered '{raw}' for '{binding_id}'");
+        result
     }
 
     /// Register a shortcut binding
@@ -338,8 +453,22 @@ impl VoxixKeysState {
         }
 
         // Create a new keyboard listener for recording
-        let listener = KeyboardListener::new()
-            .map_err(|e| format!("Failed to create keyboard listener: {}", e))?;
+        let listener = match KeyboardListener::new() {
+            Ok(listener) => {
+                log::info!(
+                    target: "voxix_app_lib::shortcut::voxix_keys",
+                    "capture listener created for binding '{binding_id}'"
+                );
+                listener
+            }
+            Err(e) => {
+                log::warn!(
+                    target: "voxix_app_lib::shortcut::voxix_keys",
+                    "capture listener failed for binding '{binding_id}': {e}"
+                );
+                return Err(format!("Failed to create keyboard listener: {e}"));
+            }
+        };
 
         {
             let mut recording = self
@@ -491,25 +620,68 @@ pub fn validate_shortcut(raw: &str) -> Result<(), String> {
     }
     // VoxixKeys accepts modifier-only, key-only, and modifier+key combos
     // Just verify the string is parseable
-    raw.parse::<Hotkey>()
+    let result = raw
+        .parse::<Hotkey>()
         .map(|_| ())
-        .map_err(|e| format!("Invalid shortcut for VoxixKeys: {}", e))
+        .map_err(|e| format!("Invalid shortcut for VoxixKeys: {}", e));
+
+    // Sequoia 15.0–15.1 option/shift-only chord guard: warn-only (log),
+    // registration proceeds — the ban was reverted in 15.2.
+    #[cfg(target_os = "macos")]
+    if result.is_ok() {
+        if let Some(warning) = super::sequoia_chord::sequoia_chord_warning_if_needed(raw) {
+            warn!("{}", warning);
+        }
+    }
+
+    result
+}
+
+/// Why the voxix-keys bulk init failed. The dispatcher in `super` treats a
+/// [`Self::Backend`] failure as "this backend is unusable, fall back to
+/// Tauri", while a [`Self::Binding`] failure means the backend is fine and
+/// one hotkey could not be registered — falling back would silently flip
+/// the user's configured backend for a per-binding problem.
+#[derive(Debug)]
+pub(crate) enum ShortcutInitError {
+    /// The hotkey manager itself could not be created.
+    Backend(String),
+    /// A user-facing binding failed to register. Each failure has already
+    /// been reported on the safety banner.
+    Binding(String),
+}
+
+impl std::fmt::Display for ShortcutInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Backend(m) | Self::Binding(m) => write!(f, "{m}"),
+        }
+    }
 }
 
 /// Initialize voxix-keys shortcuts
-pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
-    let state = VoxixKeysState::new(app.clone())?;
+pub fn init_shortcuts(app: &AppHandle) -> Result<(), ShortcutInitError> {
+    let state = VoxixKeysState::new(app.clone()).map_err(ShortcutInitError::Backend)?;
+
+    // Manage the state BEFORE the registration loop: the checked path routes
+    // registrations through `app.try_state::<VoxixKeysState>()` (the sink
+    // manager's registrar dispatches via the public unchecked primitives), so
+    // the state must already be resolvable when the first binding registers.
+    app.manage(state);
+    info!("voxix-keys shortcuts initialized");
 
     let default_bindings = settings::get_default_settings().bindings;
     let user_settings = settings::load_or_create_app_settings(app);
+    let post_process_enabled = user_settings.post_process_enabled;
 
     // Register all bindings except cancel (which is dynamic)
+    let mut outcomes: Vec<super::InitBindingOutcome> = Vec::new();
     for (id, default_binding) in default_bindings {
         if id == "cancel" {
             continue;
         }
         // Skip post-processing shortcut when the feature is disabled
-        if id == "transcribe_with_post_process" && !user_settings.post_process_enabled {
+        if id == "transcribe_with_post_process" && !post_process_enabled {
             continue;
         }
 
@@ -519,22 +691,39 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
             .cloned()
             .unwrap_or(default_binding);
 
-        if let Err(e) = state.register(&binding) {
+        // Checked path: on sink-managed platforms the Hyprland sink is
+        // verified per binding. A failure is reported on the safety banner
+        // (so the existing banner shows the dead hotkey) and aggregated so
+        // a failed transcribe binding fails init instead of leaving a
+        // silent dead hotkey with a "success" result.
+        let result = super::register_shortcut_checked_typed(app, &binding);
+        if let Err(e) = &result {
             error!(
                 "Failed to register voxix-keys shortcut {} during init: {}",
-                id, e
+                id,
+                e.message()
             );
+            super::emit_registration_failed(app, &binding, e);
         }
+        outcomes.push(super::InitBindingOutcome {
+            id: id.clone(),
+            user_facing: super::is_user_facing_transcribe_binding(&id, post_process_enabled),
+            error: result.as_ref().err().map(|e| e.message()),
+        });
     }
 
-    app.manage(state);
-    info!("voxix-keys shortcuts initialized");
-    Ok(())
+    super::init_outcome(&outcomes).map_err(ShortcutInitError::Binding)
 }
 
 /// Register the cancel shortcut (called when recording starts)
+///
+/// No-op on Linux: dynamic cancel-shortcut registration is disabled there
+/// due to instability, and the `cancel` binding is deliberately NOT shown
+/// in the UI on any platform (Settings renders only the `transcribe`
+/// recorder), so no user-facing control depends on it. Cancellation on
+/// Linux goes through the tray "Cancel" action and
+/// `utils::cancel_current_operation`.
 pub fn register_cancel_shortcut(app: &AppHandle) {
-    // Disabled on Linux due to instability
     #[cfg(target_os = "linux")]
     {
         let _ = app;
@@ -597,6 +786,10 @@ pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<
 #[tauri::command]
 #[specta::specta]
 pub fn start_voxix_keys_recording(app: AppHandle, binding_id: String) -> Result<(), String> {
+    log::info!(
+        target: "voxix_app_lib::shortcut::voxix_keys",
+        "start_voxix_keys_recording requested for binding '{binding_id}'"
+    );
     // While Secure Input is active the tap receives no KeyDown/KeyUp, so the
     // recorder would silently capture just the modifier and overwrite the
     // binding with it (issue #1578). Refuse instead; the frontend maps this
@@ -628,6 +821,16 @@ pub fn start_voxix_keys_recording(app: AppHandle, binding_id: String) -> Result<
     if result.is_err() {
         super::resume_all_shortcuts(&app);
     }
+    match &result {
+        Ok(()) => log::info!(
+            target: "voxix_app_lib::shortcut::voxix_keys",
+            "voxix-keys recording active"
+        ),
+        Err(e) => log::warn!(
+            target: "voxix_app_lib::shortcut::voxix_keys",
+            "voxix-keys recording refused: {e}"
+        ),
+    }
     result
 }
 
@@ -641,9 +844,218 @@ pub fn stop_voxix_keys_recording(app: AppHandle) -> Result<(), String> {
     };
 
     // Restore shortcuts from settings regardless of how recording ended.
-    // A commit has already registered the new binding via change_binding;
-    // re-registering it here fails cleanly and is ignored.
+    // The frontend stops recording BEFORE it commits the change
+    // (`HotKeyView::commit` awaits `stopCapture`, then `updateBinding`), so
+    // settings still hold the OLD raw here: this re-registers the old
+    // listener, and `change_binding` -> `change_binding_transaction` then
+    // replaces it (unregister old by id, register new) in one step. That
+    // old-listener re-register is one wasted register/unregister pair per
+    // change; skipping it is not required for correctness.
     let result = state.stop_recording();
     super::resume_all_shortcuts(&app);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HotkeyMaps;
+    use voxix_keys::HotkeyId;
+
+    /// Mint a `HotkeyId` without opening an evdev device: the type is
+    /// `#[serde(transparent)]` over its `u32`, and the real manager hands
+    /// out `HotkeyId(next_id++)`, so `id(0)`, `id(1)`, ... are exactly the
+    /// ids `HotkeyManager::register` would return in registration order.
+    fn id(n: u32) -> HotkeyId {
+        serde_json::from_str(&n.to_string()).expect("HotkeyId deserializes from its u32")
+    }
+
+    /// The exact sequence `do_register` performs against the backend for a
+    /// binding change on one id, with the two orders under test.
+    ///
+    /// Returns the accelerator the backend would hold a listener for at the
+    /// end (`None` = nothing registered, i.e. the hotkey is dead).
+    fn end_state_after_change(
+        unregister_old_first: bool,
+        old_raw: &str,
+        new_raw: &str,
+    ) -> Option<String> {
+        let mut maps = HotkeyMaps::default();
+        let mut backend: Vec<HotkeyId> = Vec::new();
+        let mut next = 0u32;
+
+        // do_register(id, old_raw): startup registration.
+        let register =
+            |maps: &mut HotkeyMaps, backend: &mut Vec<HotkeyId>, next: &mut u32, raw: &str| {
+                if let Some(stale) = maps.take_stale("transcribe") {
+                    backend.retain(|h| *h != stale);
+                }
+                let hotkey_id = id(*next);
+                *next += 1;
+                backend.push(hotkey_id);
+                maps.insert("transcribe", raw, hotkey_id);
+            };
+        register(&mut maps, &mut backend, &mut next, old_raw);
+
+        // do_unregister(id): id-keyed — removes whatever the id maps to now.
+        let unregister = |maps: &mut HotkeyMaps, backend: &mut Vec<HotkeyId>| {
+            if let Some((hotkey_id, _)) = maps.remove("transcribe") {
+                backend.retain(|h| *h != hotkey_id);
+            }
+        };
+
+        if unregister_old_first {
+            // The fixed transaction order (steps 3, 4).
+            unregister(&mut maps, &mut backend);
+            register(&mut maps, &mut backend, &mut next, new_raw);
+        } else {
+            // The BUG1 order: register new, THEN unregister "old" by id.
+            register(&mut maps, &mut backend, &mut next, new_raw);
+            unregister(&mut maps, &mut backend);
+        }
+
+        if backend.is_empty() {
+            None
+        } else {
+            Some(
+                maps.raw_of("transcribe")
+                    .unwrap_or("<unmapped>")
+                    .to_string(),
+            )
+        }
+    }
+
+    #[test]
+    fn hotkey_maps_register_then_unregister_id_removes_new() {
+        // THE documented invariant (BUG1): unregister(id) after
+        // register(id, new) removes NEW — the backend is id-keyed, so the
+        // string the unregister was "for" is never consulted.
+        let mut maps = HotkeyMaps::default();
+        maps.insert("transcribe", "alt", id(0));
+        maps.insert("transcribe", "super+/", id(1));
+        let removed = maps.remove("transcribe").expect("an entry exists");
+        assert_eq!(
+            removed,
+            (id(1), "super+/".to_string()),
+            "unregister(id) removes the NEW listener"
+        );
+        assert!(maps.is_empty(), "nothing is left registered for the id");
+        assert!(
+            maps.remove("transcribe").is_none(),
+            "a second unregister is a no-op"
+        );
+    }
+
+    #[test]
+    fn hotkey_maps_register_same_id_twice_keeps_only_the_latest() {
+        let mut maps = HotkeyMaps::default();
+        maps.insert("transcribe", "super+/", id(0));
+        maps.insert("transcribe", "super+.", id(1));
+        assert_eq!(maps.len(), 1, "at most one hotkey per binding id");
+        assert_eq!(maps.raw_of("transcribe"), Some("super+."));
+        assert_eq!(
+            maps.lookup(&id(0)),
+            None,
+            "the superseded id no longer dispatches"
+        );
+        assert_eq!(maps.lookup(&id(1)), Some(("transcribe", "super+.")));
+    }
+
+    #[test]
+    fn hotkey_maps_unregister_after_single_register_empties() {
+        let mut maps = HotkeyMaps::default();
+        maps.insert("transcribe", "super+/", id(0));
+        assert_eq!(
+            maps.remove("transcribe"),
+            Some((id(0), "super+/".to_string()))
+        );
+        assert!(maps.is_empty());
+        assert!(maps.lookup(&id(0)).is_none());
+    }
+
+    #[test]
+    fn hotkey_maps_take_stale_hands_back_the_current_entry_and_forgets_it() {
+        let mut maps = HotkeyMaps::default();
+        assert!(
+            maps.take_stale("transcribe").is_none(),
+            "nothing registered yet"
+        );
+        maps.insert("transcribe", "alt", id(0));
+        assert_eq!(maps.take_stale("transcribe"), Some(id(0)));
+        assert!(
+            maps.is_empty(),
+            "the stale entry is forgotten so the caller can unregister it"
+        );
+        assert!(
+            maps.lookup(&id(0)).is_none(),
+            "a taken id must not dispatch"
+        );
+    }
+
+    #[test]
+    fn hotkey_maps_lookup_is_per_hotkey_id_across_bindings() {
+        let mut maps = HotkeyMaps::default();
+        maps.insert("transcribe", "super+/", id(0));
+        maps.insert("transcribe_with_post_process", "ctrl+shift+space", id(1));
+        assert_eq!(maps.len(), 2);
+        assert_eq!(
+            maps.lookup(&id(1)),
+            Some(("transcribe_with_post_process", "ctrl+shift+space"))
+        );
+        // Removing one binding leaves the other's dispatch intact.
+        assert!(maps.remove("transcribe").is_some());
+        assert_eq!(
+            maps.lookup(&id(1)),
+            Some(("transcribe_with_post_process", "ctrl+shift+space"))
+        );
+        assert_eq!(maps.len(), 1);
+    }
+
+    #[test]
+    fn hotkey_maps_unregister_is_id_keyed_never_accelerator_keyed() {
+        // An unregister "for" a binding object still carrying the OLD raw
+        // string (exactly what the transaction hands the backend in step 3)
+        // removes the id's CURRENT accelerator, whatever it is.
+        let mut maps = HotkeyMaps::default();
+        maps.insert("transcribe", "super+/", id(0));
+        let removed = maps.remove("transcribe").expect("entry");
+        assert_eq!(
+            removed.1, "super+/",
+            "the accelerator reported is the one the backend held"
+        );
+    }
+
+    #[test]
+    fn bug1_old_first_order_leaves_exactly_the_new_listener() {
+        for (old_raw, new_raw) in [
+            ("alt", "super+/"),
+            ("super+/", "alt"),
+            ("super+/", "super+."),
+            ("ctrl+shift+space", "super+,"),
+        ] {
+            assert_eq!(
+                end_state_after_change(true, old_raw, new_raw),
+                Some(new_raw.to_string()),
+                "unregister-old-first must leave exactly the NEW listener for {old_raw} -> {new_raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug1_register_new_then_unregister_old_by_id_kills_the_new_listener() {
+        // The order the transaction had before the fix. Every same-id
+        // change ends with NOTHING registered: the user's "first set does
+        // nothing" report, reproduced on the pure maps.
+        for (old_raw, new_raw) in [
+            ("alt", "super+/"),
+            ("super+/", "alt"),
+            ("super+/", "super+."),
+            ("ctrl+shift+space", "super+,"),
+        ] {
+            assert_eq!(
+                end_state_after_change(false, old_raw, new_raw),
+                None,
+                "register-new-then-unregister-old must leave no listener for {old_raw} -> {new_raw}"
+            );
+        }
+    }
 }

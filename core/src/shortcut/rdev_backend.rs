@@ -174,14 +174,84 @@ impl RdevBackend {
     }
 }
 
-/// Extract the modifier name from a modifier-only binding
-fn binding_to_modifier(raw: &str) -> Result<String, String> {
+/// Extract the modifier name from a single-modifier binding.
+///
+/// Multi-modifier chords are NOT supported here: the rdev fallback only
+/// tracks one modifier per binding. Chords are served by the voxix-keys
+/// backend; reaching this function with a chord means voxix-keys was
+/// unavailable, and the error must surface to the user (fail closed) —
+/// never a silently dead binding.
+pub(crate) fn binding_to_modifier(raw: &str) -> Result<String, String> {
     let part = raw.trim().to_lowercase();
-    match part.as_str() {
-        "alt" | "option" => Ok("alt".to_string()),
-        "ctrl" | "control" => Ok("ctrl".to_string()),
-        "shift" => Ok("shift".to_string()),
-        "super" | "meta" | "cmd" | "command" | "win" | "windows" => Ok("super".to_string()),
-        _ => Err(format!("'{}' is not a recognized modifier", raw)),
+    let tokens: Vec<&str> = part
+        .split('+')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    match tokens.as_slice() {
+        ["alt"] | ["option"] => Ok("alt".to_string()),
+        ["ctrl"] | ["control"] => Ok("ctrl".to_string()),
+        ["shift"] => Ok("shift".to_string()),
+        ["super"] | ["meta"] | ["cmd"] | ["command"] | ["win"] | ["windows"] => {
+            Ok("super".to_string())
+        }
+        [] => Err(format!("'{}' is not a recognized modifier", raw)),
+        [_single] => Err(format!(
+            "'{}' is not a recognized modifier (valid: alt, ctrl, shift, super)",
+            raw
+        )),
+        _ => Err(format!(
+            "'{}' needs the voxix-keys keyboard backend; the rdev fallback supports single modifiers only",
+            raw
+        )),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_alt() {
+        assert_eq!(binding_to_modifier("alt"), Ok("alt".to_string()));
+        assert_eq!(binding_to_modifier(" Alt "), Ok("alt".to_string()));
+    }
+
+    #[test]
+    fn alias_option() {
+        assert_eq!(binding_to_modifier("option"), Ok("alt".to_string()));
+    }
+
+    #[test]
+    fn alias_super_family() {
+        assert_eq!(binding_to_modifier("meta"), Ok("super".to_string()));
+        assert_eq!(binding_to_modifier("cmd"), Ok("super".to_string()));
+        assert_eq!(binding_to_modifier("win"), Ok("super".to_string()));
+    }
+
+    #[test]
+    fn chord_ctrl_super_err() {
+        let err = binding_to_modifier("ctrl+super").unwrap_err();
+        assert!(
+            err.contains("voxix-keys"),
+            "chord error must name the voxix-keys backend, got: {err}"
+        );
+    }
+
+    #[test]
+    fn unknown_token_err() {
+        let err = binding_to_modifier("foo").unwrap_err();
+        assert!(
+            err.contains("not a recognized modifier"),
+            "unknown single-token error must keep the original shape, got: {err}"
+        );
+        // Two tokens where neither parses as a chord of known modifiers is
+        // still routed to the voxix-keys message (defense in depth: this
+        // string is normally rejected upstream by validate_shortcut).
+        let err = binding_to_modifier("super+foo").unwrap_err();
+        assert!(
+            err.contains("voxix-keys"),
+            "multi-token error must name the voxix-keys backend, got: {err}"
+        );
     }
 }

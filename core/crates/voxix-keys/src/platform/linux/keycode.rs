@@ -170,6 +170,103 @@ pub fn key_code_to_modifier(code: KeyCode) -> Option<Modifiers> {
     }
 }
 
+/// Reverse of [`key_code_to_key`] for the keys with a **stable physical
+/// position**: letters, digits, F1–F24, and the punctuation set the Hyprland
+/// sink supports. Media/jis/mouse/navigational keys return `None` and callers
+/// fall back to keysym binds (their evdev positions are not portable enough
+/// to bake into a compositor bind, or the sink has no keysym for them).
+///
+/// Used to derive `code:<xkb keycode>` runtime binds, which are
+/// keyboard-layout independent (xkb keycode = evdev code + 8).
+pub fn key_to_key_code(key: Key) -> Option<u32> {
+    let code = match key {
+        // Letters
+        Key::A => KeyCode::KEY_A,
+        Key::B => KeyCode::KEY_B,
+        Key::C => KeyCode::KEY_C,
+        Key::D => KeyCode::KEY_D,
+        Key::E => KeyCode::KEY_E,
+        Key::F => KeyCode::KEY_F,
+        Key::G => KeyCode::KEY_G,
+        Key::H => KeyCode::KEY_H,
+        Key::I => KeyCode::KEY_I,
+        Key::J => KeyCode::KEY_J,
+        Key::K => KeyCode::KEY_K,
+        Key::L => KeyCode::KEY_L,
+        Key::M => KeyCode::KEY_M,
+        Key::N => KeyCode::KEY_N,
+        Key::O => KeyCode::KEY_O,
+        Key::P => KeyCode::KEY_P,
+        Key::Q => KeyCode::KEY_Q,
+        Key::R => KeyCode::KEY_R,
+        Key::S => KeyCode::KEY_S,
+        Key::T => KeyCode::KEY_T,
+        Key::U => KeyCode::KEY_U,
+        Key::V => KeyCode::KEY_V,
+        Key::W => KeyCode::KEY_W,
+        Key::X => KeyCode::KEY_X,
+        Key::Y => KeyCode::KEY_Y,
+        Key::Z => KeyCode::KEY_Z,
+
+        // Numbers
+        Key::Num0 => KeyCode::KEY_0,
+        Key::Num1 => KeyCode::KEY_1,
+        Key::Num2 => KeyCode::KEY_2,
+        Key::Num3 => KeyCode::KEY_3,
+        Key::Num4 => KeyCode::KEY_4,
+        Key::Num5 => KeyCode::KEY_5,
+        Key::Num6 => KeyCode::KEY_6,
+        Key::Num7 => KeyCode::KEY_7,
+        Key::Num8 => KeyCode::KEY_8,
+        Key::Num9 => KeyCode::KEY_9,
+
+        // Function keys (F13-F24 = codes 183-194)
+        Key::F1 => KeyCode::KEY_F1,
+        Key::F2 => KeyCode::KEY_F2,
+        Key::F3 => KeyCode::KEY_F3,
+        Key::F4 => KeyCode::KEY_F4,
+        Key::F5 => KeyCode::KEY_F5,
+        Key::F6 => KeyCode::KEY_F6,
+        Key::F7 => KeyCode::KEY_F7,
+        Key::F8 => KeyCode::KEY_F8,
+        Key::F9 => KeyCode::KEY_F9,
+        Key::F10 => KeyCode::KEY_F10,
+        Key::F11 => KeyCode::KEY_F11,
+        Key::F12 => KeyCode::KEY_F12,
+        Key::F13 => KeyCode::KEY_F13,
+        Key::F14 => KeyCode::KEY_F14,
+        Key::F15 => KeyCode::KEY_F15,
+        Key::F16 => KeyCode::KEY_F16,
+        Key::F17 => KeyCode::KEY_F17,
+        Key::F18 => KeyCode::KEY_F18,
+        Key::F19 => KeyCode::KEY_F19,
+        Key::F20 => KeyCode::KEY_F20,
+        Key::F21 => KeyCode::KEY_F21,
+        Key::F22 => KeyCode::KEY_F22,
+        Key::F23 => KeyCode::KEY_F23,
+        Key::F24 => KeyCode::KEY_F24,
+
+        // Punctuation with a stable position across layouts (the same set
+        // the Hyprland sink maps to keysyms). Navigational/special keys are
+        // deliberately absent: XKB names them stably, so keysym binds are
+        // already safe there.
+        Key::Minus => KeyCode::KEY_MINUS,
+        Key::Equal => KeyCode::KEY_EQUAL,
+        Key::LeftBracket => KeyCode::KEY_LEFTBRACE,
+        Key::RightBracket => KeyCode::KEY_RIGHTBRACE,
+        Key::Backslash => KeyCode::KEY_BACKSLASH,
+        Key::Semicolon => KeyCode::KEY_SEMICOLON,
+        Key::Quote => KeyCode::KEY_APOSTROPHE,
+        Key::Comma => KeyCode::KEY_COMMA,
+        Key::Period => KeyCode::KEY_DOT,
+        Key::Slash => KeyCode::KEY_SLASH,
+        Key::Grave => KeyCode::KEY_GRAVE,
+
+        _ => return None,
+    };
+    Some(u32::from(code.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +343,148 @@ mod tests {
             key_code_to_modifier(KeyCode::KEY_LEFTMETA),
             Some(Modifiers::CMD_LEFT)
         );
+    }
+
+    #[test]
+    fn reverse_map_round_trips_every_stable_key() {
+        // Every key the forward map knows with a stable physical position
+        // must survive `key_to_key_code` -> `key_code_to_key` unchanged.
+        let stable = [
+            Key::A,
+            Key::B,
+            Key::C,
+            Key::D,
+            Key::E,
+            Key::F,
+            Key::G,
+            Key::H,
+            Key::I,
+            Key::J,
+            Key::K,
+            Key::L,
+            Key::M,
+            Key::N,
+            Key::O,
+            Key::P,
+            Key::Q,
+            Key::R,
+            Key::S,
+            Key::T,
+            Key::U,
+            Key::V,
+            Key::W,
+            Key::X,
+            Key::Y,
+            Key::Z,
+            Key::Num0,
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F9,
+            Key::F10,
+            Key::F11,
+            Key::F12,
+            Key::F13,
+            Key::F14,
+            Key::F15,
+            Key::F16,
+            Key::F17,
+            Key::F18,
+            Key::F19,
+            Key::F20,
+            Key::F21,
+            Key::F22,
+            Key::F23,
+            Key::F24,
+            Key::Minus,
+            Key::Equal,
+            Key::LeftBracket,
+            Key::RightBracket,
+            Key::Backslash,
+            Key::Semicolon,
+            Key::Quote,
+            Key::Comma,
+            Key::Period,
+            Key::Slash,
+            Key::Grave,
+        ];
+        for key in stable {
+            let code = key_to_key_code(key)
+                .unwrap_or_else(|| panic!("stable key {key:?} must have an evdev code"));
+            assert_eq!(
+                key_code_to_key(KeyCode::new(code as u16)),
+                Some(key),
+                "round trip failed for {key:?} (code {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_map_anchors() {
+        // Physical-position anchors: KEY_SLASH.0 == 53, KEY_A.0 == 30,
+        // KEY_F13.0 == 183 (the same anchor the forward-map test pins).
+        assert_eq!(key_to_key_code(Key::Slash), Some(53));
+        assert_eq!(key_to_key_code(Key::A), Some(30));
+        assert_eq!(key_to_key_code(Key::F13), Some(183));
+        assert_eq!(key_to_key_code(Key::F24), Some(194));
+    }
+
+    #[test]
+    fn reverse_map_rejects_unstable_keys() {
+        // Media, mouse, jis, navigational, and modifier-ish keys must NOT
+        // map: callers fall back to keysym binds for those.
+        let unstable = [
+            Key::PlayPause,
+            Key::Stop,
+            Key::PrevTrack,
+            Key::NextTrack,
+            Key::Space,
+            Key::Return,
+            Key::Tab,
+            Key::Escape,
+            Key::Delete,
+            Key::ForwardDelete,
+            Key::Insert,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+            Key::LeftArrow,
+            Key::RightArrow,
+            Key::UpArrow,
+            Key::DownArrow,
+            Key::Section,
+            Key::JisYen,
+            Key::JisUnderscore,
+            Key::MouseLeft,
+            Key::MouseRight,
+            Key::MouseMiddle,
+            Key::MouseX1,
+            Key::MouseX2,
+            Key::Keypad0,
+            Key::KeypadEnter,
+            Key::CapsLock,
+        ];
+        for key in unstable {
+            assert_eq!(
+                key_to_key_code(key),
+                None,
+                "{key:?} must not claim a stable evdev code"
+            );
+        }
     }
 }

@@ -179,17 +179,19 @@ fn load_tray_icon(resolved_icon_path: tauri::Result<PathBuf>) -> tauri::Result<I
         return Image::from_path(&resolved_icon_path).map(Image::to_owned);
     }
     // In dev mode, BaseDirectory::Resource may not resolve to core/.
-    // Fall back to trying the path relative to CARGO_MANIFEST_DIR.
-    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        let stem = resolved_icon_path
-            .file_name()
-            .map(|n| n.to_owned())
-            .unwrap_or_default();
-        let fallback = PathBuf::from(manifest).join("resources").join(&stem);
-        if fallback.exists() {
-            debug!("tray icon fallback: {:?}", fallback);
-            return Image::from_path(&fallback).map(Image::to_owned);
-        }
+    // Fall back to the repo copy. `CARGO_MANIFEST_DIR` is a compile-time
+    // variable; `std::env::var` is empty in a normal runtime environment and
+    // is why raw `cargo build` runs previously logged "tray icon not found".
+    let stem = resolved_icon_path
+        .file_name()
+        .map(|n| n.to_owned())
+        .unwrap_or_default();
+    let fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join(&stem);
+    if fallback.exists() {
+        debug!("tray icon fallback: {:?}", fallback);
+        return Image::from_path(&fallback).map(Image::to_owned);
     }
     Err(tauri::Error::Io(std::io::Error::new(
         std::io::ErrorKind::NotFound,
@@ -442,6 +444,8 @@ mod tests {
             post_processed_text: post_processed.map(|text| text.to_string()),
             post_process_prompt: None,
             post_process_requested: false,
+            client_label: None,
+            client_icon: None,
         }
     }
 

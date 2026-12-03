@@ -158,10 +158,3 @@ VoxiX started as a local Linux build for personal use and grew into a cross-plat
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
----
-
-<p align="center">
-  <a href="https://github.com/sahilchouksey/voxix"><strong>voxix.sahilchouksey.in</strong></a> → github.com/sahilchouksey/voxix<br>
-  <sub>MIT License · Updated Dec 2, 2026</sub>
-</p>

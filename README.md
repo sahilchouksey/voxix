@@ -1,6 +1,12 @@
 <p align="center">
-  <a href="docs/assets/intro.mp4"><img src="docs/assets/intro.gif" alt="VoxiX — say it, it's typed. On-device speech-to-text at 20× real-time" width="880" /></a><br>
-  <sub><a href="docs/assets/intro.mp4">▶ Watch the intro (mp4)</a> — smoother than the GIF; rendered from the app's own design tokens</sub>
+  <img src="core/icons/logo.png" alt="VoxiX logo" width="112" height="112" />
+</p>
+
+<h1 align="center">VoxiX</h1>
+
+<p align="center">
+  <strong>Press a hotkey. Speak. Your words appear — transcribed entirely on your machine.</strong><br>
+  <sub>On-device speech-to-text for Linux, macOS, and Windows. No cloud. No audio leaves your computer.</sub>
 </p>
 
 <p align="center">
@@ -9,11 +15,9 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-888888?style=flat-square&labelColor=0a0a0a"></a>
 </p>
 
-<h1 align="center">VoxiX</h1>
-
 <p align="center">
-  <strong>Press a hotkey. Speak. Your words appear — transcribed entirely on your machine.</strong><br>
-  <sub>On-device speech-to-text for Linux, macOS, and Windows. No cloud. No audio leaves your computer.</sub>
+  <a href="assets/intro.mp4"><img src="assets/intro.gif" alt="VoxiX intro — a single line moves when you speak and becomes the sentence: Say it. It's typed." width="880" /></a><br>
+  <sub><a href="assets/intro.mp4">▶ Watch the intro (mp4)</a> — smoother than the GIF</sub>
 </p>
 
 ---

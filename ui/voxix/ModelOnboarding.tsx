@@ -607,7 +607,11 @@ export const ModelOnboardingChecking = () => {
     // small top logo would double it up.
     <Shell flow noBrand>
       <div className="voxix-onboarding-boot" role="status" aria-live="polite">
-        <VxLogoGrid size={112} />
+        {/* Static: the boot screen lives ~0.8 s, shorter than the grid's
+            ~0.97 s reveal, so the animation could never finish. The brand
+            shows whole, instantly; the animated reveal stays on the
+            onboarding hero below. */}
+        <VxLogo size={112} />
         <div className="voxix-onboarding-boot-status">
           <span className="voxix-onboarding-boot-dots" aria-hidden="true">
             <i />

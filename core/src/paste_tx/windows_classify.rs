@@ -119,6 +119,9 @@ pub(crate) fn paste_wants_shift(target: &PasteTarget, terminal_paste: bool) -> b
 /// the longer pre-paste delay; a JavaApp target rewrites CtrlShiftV to
 /// plain CtrlV. Returns the possibly-rewritten method and delay.
 #[cfg(target_os = "windows")]
+use crate::settings::PasteMethod;
+
+#[cfg(target_os = "windows")]
 pub(crate) fn adjust_legacy_paste(
     app_handle: &tauri::AppHandle,
     paste_method: PasteMethod,
@@ -126,8 +129,9 @@ pub(crate) fn adjust_legacy_paste(
     text: &str,
 ) -> (PasteMethod, u64) {
     use tauri::Emitter;
+    use tauri_plugin_clipboard_manager::ClipboardExt;
 
-    let target = super::windows::classify_foreground_window();
+    let target = unsafe { super::windows::classify_foreground_window() };
     match target {
         PasteTarget::Shell => {
             let message = "Copied to clipboard — the paste target is the Windows shell (desktop or taskbar), so no paste was sent. Press Ctrl+V to paste.";

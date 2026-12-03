@@ -16,10 +16,11 @@
 
 use std::sync::{mpsc::Sender, Arc, Mutex, Once};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::{error, info, warn};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 
@@ -120,7 +121,7 @@ pub(super) unsafe fn classify_foreground_window() -> windows_classify::PasteTarg
     };
 
     let window = GetForegroundWindow();
-    if window.is_invalid() || window.0 == 0 {
+    if window.is_invalid() || window.0.is_null() {
         return windows_classify::PasteTarget::Shell;
     }
 
@@ -169,19 +170,21 @@ pub(super) unsafe fn classify_foreground_window() -> windows_classify::PasteTarg
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        GetGUIThreadInfo(0, &mut gui_thread_info).ok().and_then(|| {
-            let focus = gui_thread_info.hwndFocus;
-            if focus.is_invalid() || focus.0 == 0 {
-                return None;
-            }
-            let mut focus_buf = [0u16; 256];
-            let focus_len = GetClassNameW(focus, &mut focus_buf);
-            if focus_len > 0 {
-                Some(String::from_utf16_lossy(&focus_buf[..focus_len as usize]))
-            } else {
-                None
-            }
-        })
+        GetGUIThreadInfo(0, &mut gui_thread_info)
+            .ok()
+            .and_then(|()| {
+                let focus = gui_thread_info.hwndFocus;
+                if focus.is_invalid() || focus.0.is_null() {
+                    return None;
+                }
+                let mut focus_buf = [0u16; 256];
+                let focus_len = GetClassNameW(focus, &mut focus_buf);
+                if focus_len > 0 {
+                    Some(String::from_utf16_lossy(&focus_buf[..focus_len as usize]))
+                } else {
+                    None
+                }
+            })
     };
 
     windows_classify::classify_foreground(
@@ -747,7 +750,7 @@ pub(super) fn run(
     // first, src/windows/paste.rs:283-289): a shell target never gets a
     // chord, and remote-desktop timing/java shift suppression need the class
     // before injection.
-    let target = classify_foreground_window();
+    let target = unsafe { classify_foreground_window() };
     if target == windows_classify::PasteTarget::Shell {
         // Nothing in front takes a paste: leave the transcript for a manual
         // Ctrl+V instead of sending it to the desktop/taskbar flyout and
@@ -765,11 +768,10 @@ pub(super) fn run(
     let shift = match paste_method {
         // CtrlShiftV expresses terminal paste; java targets force plain
         // Ctrl+V (the reference paste_with_shift_into, :50-56).
-        PasteMethod::CtrlShiftV => match target {
-            windows_classify::PasteTarget::JavaApp => PasteMethod::CtrlV,
-            other => other,
-        },
-        other => other,
+        PasteMethod::CtrlShiftV if target == windows_classify::PasteTarget::JavaApp => {
+            PasteMethod::CtrlV
+        }
+        other => *other,
     };
     let paste_method = &shift;
     if is_remote_desktop {

@@ -13,7 +13,7 @@ use crate::utils;
 use log::{debug, error, info, warn};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
@@ -288,6 +288,48 @@ fn vad_model_candidates(bin_dir: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
+/// Locks `recorder`, recovering from a poisoned mutex instead of panicking.
+///
+/// A panic inside the recorder lock (e.g. the ORT init failure of GH run
+/// 47179650044) poisons the mutex; the old `lock().unwrap()` chain then
+/// panicked `preload_vad` too, killing the transcription coordinator and
+/// leaving every hotkey press on a closed channel. Recovering the guard
+/// degrades that to whatever the (still valid) inner data says — usually
+/// `None`, i.e. "no VAD this session".
+fn lock_recorder(
+    recorder: &Mutex<Option<AudioRecorder>>,
+) -> std::sync::MutexGuard<'_, Option<AudioRecorder>> {
+    recorder.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Resolve the bundled Silero VAD model, generic over the Tauri runtime so
+/// tests can drive it with the mock runtime. Tauri's resource dir is tried
+/// first; the `vad_model_candidates` fallbacks cover raw `cargo build` runs
+/// (see its docs). The `Err` this returns is what `preload_vad` propagates
+/// when no model resolves — the degraded "no VAD" outcome that a poisoned
+/// recorder lock must never be allowed to turn into a panic.
+fn resolve_vad_model_path<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, anyhow::Error> {
+    let resolved = app.path().resolve(
+        "resources/models/silero_vad_v4.onnx",
+        tauri::path::BaseDirectory::Resource,
+    );
+    match resolved {
+        Ok(p) if p.exists() => Ok(p),
+        _ => {
+            let bin_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+            let candidates = vad_model_candidates(bin_dir.as_deref());
+            candidates
+                .into_iter()
+                .find(|p| p.exists())
+                .ok_or_else(|| anyhow::anyhow!("Failed to resolve VAD path: model file not found"))
+        }
+    }
+}
+
 fn create_audio_recorder(
     vad_path: &Path,
     app_handle: &tauri::AppHandle,
@@ -338,7 +380,6 @@ pub struct AudioRecordingManager {
     state: Arc<Mutex<RecordingState>>,
     mode: Arc<Mutex<MicrophoneMode>>,
     app_handle: tauri::AppHandle,
-
     recorder: Arc<Mutex<Option<AudioRecorder>>>,
     is_open: Arc<Mutex<bool>>,
     is_recording: Arc<Mutex<bool>>,
@@ -523,30 +564,9 @@ impl AudioRecordingManager {
     }
 
     pub fn preload_vad(&self) -> Result<(), anyhow::Error> {
-        let mut recorder_opt = self.recorder.lock().unwrap();
+        let mut recorder_opt = lock_recorder(&self.recorder);
         if recorder_opt.is_none() {
-            let resolved = self.app_handle.path().resolve(
-                "resources/models/silero_vad_v4.onnx",
-                tauri::path::BaseDirectory::Resource,
-            );
-            let vad_path = match resolved {
-                Ok(p) if p.exists() => p,
-                _ => {
-                    // Fallback: try relative to the binary. `cargo build` puts
-                    // the binary at `core/target/{debug,release}/voxix` and
-                    // resources at `core/resources`, so the repo layout is two
-                    // levels up. `tauri dev`/packaged builds normally resolve
-                    // via the Tauri resource dir above; this only covers raw
-                    // `cargo build` runs.
-                    let bin_dir = std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-                    let candidates = vad_model_candidates(bin_dir.as_deref());
-                    candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
-                        anyhow::anyhow!("Failed to resolve VAD path: model file not found")
-                    })?
-                }
-            };
+            let vad_path = resolve_vad_model_path(&self.app_handle)?;
             *recorder_opt = Some(create_audio_recorder(
                 &vad_path,
                 &self.app_handle,
@@ -593,7 +613,7 @@ impl AudioRecordingManager {
         let vad_elapsed = vad_started.elapsed();
 
         let open_started = Instant::now();
-        let mut recorder_opt = self.recorder.lock().unwrap();
+        let mut recorder_opt = lock_recorder(&self.recorder);
         if let Some(rec) = recorder_opt.as_mut() {
             if let Err(first_err) = rec.open(selected_device.clone()) {
                 // A cached device or config may have gone stale (unplugged,
@@ -640,7 +660,7 @@ impl AudioRecordingManager {
             mute_guard.did_mute = false;
         }
 
-        if let Some(rec) = self.recorder.lock().unwrap().as_mut() {
+        if let Some(rec) = lock_recorder(&self.recorder).as_mut() {
             // If still recording, stop first.
             if *self.is_recording.lock().unwrap() {
                 let _ = rec.stop();
@@ -697,7 +717,7 @@ impl AudioRecordingManager {
                 }
             }
 
-            if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+            if let Some(rec) = lock_recorder(&self.recorder).as_ref() {
                 if rec.start(vad_policy).is_ok() {
                     *self.is_recording.lock().unwrap() = true;
                     *state = RecordingState::Recording {
@@ -767,7 +787,7 @@ impl AudioRecordingManager {
                     }
                 }
 
-                let samples = if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+                let samples = if let Some(rec) = lock_recorder(&self.recorder).as_ref() {
                     match rec.stop() {
                         Ok(buf) => buf,
                         Err(e) => {
@@ -812,8 +832,11 @@ impl AudioRecordingManager {
         }
     }
     pub fn is_recording(&self) -> bool {
+        // Poison-recovery: a poisoned `state` here must not take down the
+        // caller (hotkey path) — read the possibly-stale-but-valid inner data
+        // instead. See preload_vad for the poison chain this guards against.
         matches!(
-            *self.state.lock().unwrap(),
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
             RecordingState::Recording { .. } | RecordingState::Stopping
         )
     }
@@ -828,7 +851,7 @@ impl AudioRecordingManager {
                 *state = RecordingState::Idle;
                 drop(state);
 
-                if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
+                if let Some(rec) = lock_recorder(&self.recorder).as_ref() {
                     let _ = rec.stop(); // Discard the result
                 }
 
@@ -872,5 +895,136 @@ mod vad_model_candidates_tests {
         assert!(candidates
             .iter()
             .any(|p| p.ends_with("core/target/debug/../../resources/models/silero_vad_v4.onnx")));
+    }
+}
+
+#[cfg(test)]
+mod poisoned_recorder_mutex_tests {
+    use super::*;
+
+    /// A poisoned recorder `Mutex` must be recovered, not re-panicked on:
+    /// `lock_recorder` is the hardening that keeps the GH run 47179650044
+    /// failure chain (ORT panic → poisoned `recorder` mutex →
+    /// `preload_vad` unwrap panic → coordinator thread death → closed
+    /// channel on every later hotkey press) from propagating past the lock.
+    #[test]
+    fn lock_recorder_recovers_poisoned_guard() {
+        let recorder: Mutex<Option<AudioRecorder>> = Mutex::new(None);
+
+        // Poison exactly the way an in-lock panic does: a thread panicking
+        // while holding the guard.
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let _guard = recorder.lock().unwrap();
+                panic!("simulated in-lock panic (poisons the recorder mutex)");
+            });
+            let _ = handle.join();
+        });
+        assert!(recorder.is_poisoned(), "setup must poison the mutex");
+
+        // The old code (`lock().unwrap()`) panicked right here; the helper
+        // must recover the guard instead.
+        let guard = lock_recorder(&recorder);
+        assert!(guard.is_none(), "inner data survives poisoning");
+        std::mem::drop(guard);
+
+        // The recovered mutex is usable again: a second poison + recovery
+        // round-trip still yields the guard.
+        std::thread::scope(|s| {
+            let recorder_ref = &recorder;
+            let handle = s.spawn(move || {
+                let _guard = recorder_ref.lock().unwrap();
+                panic!("second in-lock panic");
+            });
+            let _ = handle.join();
+        });
+        assert!(recorder.is_poisoned());
+        let guard = lock_recorder(&recorder);
+        assert!(guard.is_none());
+    }
+
+    /// `preload_vad`'s lock site goes through the recovery helper. If
+    /// someone reintroduces a bare `.unwrap()` on `self.recorder` (the
+    /// GH-47179650044 poison amplifier), this fails and points them back at
+    /// `lock_recorder`. The test module itself is excluded from the scan so
+    /// this assertion doesn't match its own source.
+    #[test]
+    fn preload_vad_path_uses_recovery_helper() {
+        let production = include_str!("audio.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("file always has a non-test section");
+        let recorder_unwraps = production
+            .lines()
+            .filter(|l| l.contains("self.recorder.lock().unwrap()"))
+            .count();
+        assert_eq!(
+            recorder_unwraps, 0,
+            "no bare unwrap() on self.recorder is allowed; use lock_recorder()"
+        );
+    }
+
+    /// End-to-end over the exact `preload_vad` sequence: a poisoned
+    /// `recorder` mutex recovered through `lock_recorder`, then the VAD
+    /// path resolution and session construction — every outcome must be a
+    /// value (`Ok` = VAD loaded, `Err` = degraded "no VAD this session"),
+    /// never a panic. In the release `.deb` (GH run 47179650044) this chain
+    /// panicked instead: ORT init panic → poisoned mutex →
+    /// `lock().unwrap()` re-panic → coordinator thread death → closed
+    /// channel on every hotkey press.
+    #[test]
+    fn preload_vad_with_poisoned_mutex_returns_err_not_panic() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+
+        let recorder: Arc<Mutex<Option<AudioRecorder>>> = Arc::new(Mutex::new(None));
+        // Poison exactly the way the ORT panic did: a thread panicking while
+        // holding the recorder guard.
+        let poisoned = Arc::clone(&recorder);
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let _guard = poisoned.lock().unwrap();
+                panic!("simulated ORT-init panic inside the recorder lock");
+            });
+            let _ = handle.join();
+        });
+        assert!(recorder.is_poisoned(), "setup must poison the mutex");
+
+        // preload_vad's sequence against the poisoned mutex: recover the
+        // guard, see `None`, resolve the model. Every outcome must be a
+        // value — `Ok` (VAD ready, ORT initialized) or `Err` (degraded
+        // "no VAD this session", e.g. model not bundled in the test env) —
+        // never a panic, which is what killed the coordinator in the
+        // release .deb (GH run 47179650044).
+        let result = (|| -> Result<(), anyhow::Error> {
+            let mut recorder_opt = lock_recorder(&recorder);
+            if recorder_opt.is_none() {
+                let vad_path = resolve_vad_model_path(app.handle())?;
+                // `create_audio_recorder` needs the Wry handle the real
+                // manager holds (level-callback emission), which the mock
+                // runtime cannot provide. Its only failure source on this
+                // path is VAD session construction (ORT init) — exercise
+                // exactly that through vad-rs, mirroring
+                // `SileroVad::new` → `vad_rs::Vad::new`.
+                vad_rs::Vad::new(
+                    &vad_path,
+                    crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE as usize,
+                )
+                .map_err(|e| anyhow::anyhow!("Failed to create VAD: {e}"))?;
+            }
+            Ok(())
+        })();
+
+        // Either resolved value is acceptable; a panic is not (it would have
+        // aborted this test thread before reaching the asserts below).
+        match &result {
+            Ok(()) => debug!("preload_vad (poisoned) recovered: VAD loaded"),
+            Err(e) => debug!("preload_vad (poisoned) degraded to: {e}"),
+        }
+        // And the recovered mutex stays usable for the next attempt.
+        let guard = lock_recorder(&recorder);
+        assert!(guard.is_none(), "recovered mutex must remain lockable");
+        drop(guard);
     }
 }

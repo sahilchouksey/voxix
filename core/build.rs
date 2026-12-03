@@ -16,6 +16,9 @@ fn main() {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     build_apple_intelligence_bridge();
 
+    #[cfg(target_os = "macos")]
+    link_macos_frameworks();
+
     generate_tray_translations();
 
     // Linux ships transcribe-cpp as a shared libtranscribe + loadable ggml
@@ -391,6 +394,17 @@ fn escape_string(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+}
+
+/// Emit the macOS framework links the Rust core itself needs, unconditionally
+/// for every macOS target (both architectures). The Apple Intelligence
+/// bridge below also links Foundation, but only when that whole aarch64
+/// feature builds; the Sequoia chord guard's `NSProcessInfo` FFI
+/// (shortcut/sequoia_chord.rs) references Foundation on every macOS build,
+/// so it must not depend on that block running.
+#[cfg(target_os = "macos")]
+fn link_macos_frameworks() {
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

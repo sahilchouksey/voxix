@@ -216,6 +216,21 @@ tao-macros = { path = "crates/tao/tao-macros" }
 # codec, dropping the external base-16 codec dependency from its auth
 # path. Manifest and handshake behavior are otherwise 5.13.2.
 zbus = { path = "crates/zbus" }
+# Vendored ort-sys patch: hard-caps ONNX_RUNTIME_API at 23. `ort` 2.0.0-rc.12's
+# default feature set includes `api-24`, and features are additive across the
+# dependency graph — transcribe-rs (crates.io) enables ort's defaults, so no
+# per-edge `default-features = false` in this manifest can turn `api-24` off.
+# With `api-24` active the binary calls `OrtApiBase::GetApi(24)`, but the ONNX
+# Runtime builds voxix bundles are 1.23.2 (Linux, macOS x86_64, Windows x64),
+# whose GetApi(24) returns null — `ort::api()` then panics ("Failed to
+# initialize ORT API"), poisoning AudioManager's recorder mutex and killing the
+# transcription coordinator (release .deb, GH run 47179650044). The vendored
+# fork deletes the `api-24` feature and the 24 API-24-only OrtApi fields, so
+# every consumer requests GetApi(23), which all bundled runtimes support.
+# (Windows ARM64's 1.24.4 runtime also serves GetApi(23) fine.) Drop this
+# patch only when ALL bundled ORT wheels are >= 1.24 — including macOS x86_64,
+# whose PyPI wheels stop at 1.23.2.
+ort-sys = { path = "crates/ort-sys" }
 
 [dev-dependencies]
 tempfile = "3"

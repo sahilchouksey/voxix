@@ -266,7 +266,7 @@ fn paste_via_clipboard(
     // marking is lost).
     #[cfg(target_os = "windows")]
     let write_result = unsafe {
-        crate::paste_tx::windows::write_text_excluding_history(text).or_else(|e| {
+        crate::paste_tx::write_text_excluding_history(text).or_else(|e| {
             log::warn!("Exclusion-marked transcript write failed ({e}); writing unmarked");
             clipboard
                 .write_text(text)

@@ -58,9 +58,11 @@ pub(crate) mod windows_classify;
 pub(crate) mod macos_classify;
 
 /// Windows-only FFI helpers live in the platform module; the pure
-/// classifier calls into it from the legacy adjust hook.
+/// classifier calls into it from the legacy adjust hook, and the legacy
+/// clipboard write reaches the Win+V exclusion helper through here (the
+/// `windows` module itself is private).
 #[cfg(target_os = "windows")]
-pub(crate) use windows::classify_foreground_window;
+pub(crate) use windows::write_text_excluding_history;
 
 /// How long after the *last* observed read the transcript stays on the
 /// clipboard before restoring. Covers applications that read the clipboard

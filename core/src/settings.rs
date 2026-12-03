@@ -998,6 +998,7 @@ struct FileStamp {
 }
 
 fn stamp(path: &std::path::Path) -> FileStamp {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(path) {
         Ok(meta) => FileStamp {

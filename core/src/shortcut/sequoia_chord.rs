@@ -74,37 +74,97 @@ pub(crate) fn sequoia_chord_warning(raw: &str) -> String {
     )
 }
 
-/// Real version probe via `NSProcessInfo.operatingSystemVersion` FFI.
-/// Compile-gated; unit tests inject [`OsVersion`] directly instead.
+/// FFI for the real version probe. Kept at module level (a `#[link]` on an
+/// extern block declared inside a function body is not honored for every
+/// codegen unit that references the symbols) and compile-gated; unit tests
+/// inject [`OsVersion`] directly instead.
+///
+/// `NSProcessInfo` is an Objective-C **class**, not a C function — Foundation
+/// exports `_OBJC_CLASS_$_NSProcessInfo` and no library answers a plain
+/// `_NSProcessInfo` C symbol (the macOS CI link failed exactly there, with
+/// `-framework Foundation` already on the command line). The class is
+/// therefore fetched through the Objective-C runtime (`objc_getClass`),
+/// so the link only needs libobjc and never depends on which CGU Foundation
+/// was linked into.
 #[cfg(target_os = "macos")]
-pub(crate) fn current_os_version() -> OsVersion {
+mod ffi {
+    /// `NSProcessInfo.operatingSystemVersion` — 3 × NSUInteger (24 bytes),
+    /// returned in memory on both arm64 and x86_64.
     #[repr(C)]
-    struct NSOperatingSystemVersion {
-        major_version: usize,
-        minor_version: usize,
-        patch_version: usize,
-    }
-
-    #[link(name = "Foundation", kind = "framework")]
-    extern "C" {
-        fn NSProcessInfo() -> *mut std::ffi::c_void;
+    pub(crate) struct NSOperatingSystemVersion {
+        pub major_version: usize,
+        pub minor_version: usize,
+        pub patch_version: usize,
     }
 
     #[link(name = "objc", kind = "dylib")]
     extern "C" {
-        fn objc_msgSend(
+        pub(crate) fn objc_getClass(name: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
+        pub(crate) fn objc_msgSend(
             receiver: *mut std::ffi::c_void,
-            op: *const std::os::raw::c_char,
+            op: *mut std::ffi::c_void,
             ...
-        ) -> NSOperatingSystemVersion;
-        fn sel_registerName(name: *const std::os::raw::c_char) -> *const std::os::raw::c_char;
+        ) -> *mut std::ffi::c_void;
+        pub(crate) fn sel_registerName(name: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
+        // x86_64 System V only: `operatingSystemVersion` returns a 24-byte
+        // struct in memory, which must be messaged through `_stret` (plain
+        // `objc_msgSend` would read the hidden sret pointer as the receiver).
+        // arm64 returns it through the hidden sret register instead, so the
+        // plain msgSend ABI already matches and `_stret` is not declared.
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn objc_msgSend_stret(
+            result: *mut NSOperatingSystemVersion,
+            receiver: *mut std::ffi::c_void,
+            op: *mut std::ffi::c_void,
+        );
     }
+}
+
+/// `-[NSProcessInfo operatingSystemVersion]`, ABI-correct per architecture.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn send_operating_system_version(
+    receiver: *mut std::ffi::c_void,
+    op: *mut std::ffi::c_void,
+) -> ffi::NSOperatingSystemVersion {
+    // arm64 carries a large struct return in the hidden sret register (x8),
+    // which objc_msgSend leaves untouched, so the plain msgSend ABI matches.
+    type MsgSendVersion = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+    ) -> ffi::NSOperatingSystemVersion;
+    let msg_send_version: MsgSendVersion = std::mem::transmute(ffi::objc_msgSend as *const ());
+    msg_send_version(receiver, op)
+}
+
+/// x86_64 twin of [`send_operating_system_version`].
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+unsafe fn send_operating_system_version(
+    receiver: *mut std::ffi::c_void,
+    op: *mut std::ffi::c_void,
+) -> ffi::NSOperatingSystemVersion {
+    let mut version = std::mem::MaybeUninit::<ffi::NSOperatingSystemVersion>::uninit();
+    ffi::objc_msgSend_stret(version.as_mut_ptr(), receiver, op);
+    version.assume_init()
+}
+
+/// Real version probe via `NSProcessInfo.operatingSystemVersion` FFI.
+#[cfg(target_os = "macos")]
+pub(crate) fn current_os_version() -> OsVersion {
+    use ffi::{objc_getClass, objc_msgSend, sel_registerName};
 
     unsafe {
-        let info = NSProcessInfo();
-        let sel =
-            sel_registerName(b"operatingSystemVersion\0".as_ptr() as *const std::os::raw::c_char);
-        let version = objc_msgSend(info, sel);
+        // `[[NSProcessInfo processInfo] operatingSystemVersion]` — the class
+        // is looked up at runtime, so no Foundation C symbol is needed at
+        // link time (there is no `_NSProcessInfo` C symbol to link against).
+        let cls = objc_getClass(b"NSProcessInfo\0".as_ptr() as *const std::os::raw::c_char);
+        let info = objc_msgSend(
+            cls,
+            sel_registerName(b"processInfo\0".as_ptr() as *const std::os::raw::c_char),
+        );
+        let version = send_operating_system_version(
+            info,
+            sel_registerName(b"operatingSystemVersion\0".as_ptr() as *const std::os::raw::c_char),
+        );
         OsVersion {
             major: version.major_version as u32,
             minor: version.minor_version as u32,

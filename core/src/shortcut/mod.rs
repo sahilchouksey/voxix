@@ -9,8 +9,15 @@
 //! The active implementation is determined by the `keyboard_implementation`
 //! setting and can be changed at runtime.
 
+/// Compositor-agnostic sink driver contract and the sway i3-IPC driver:
+/// Unix-socket compositor IPC, consumed only by the Linux-gated manager.
+#[cfg(target_os = "linux")]
 mod compositor_sink;
 mod handler;
+/// Linux key-sink discovery, Hyprland/sway runtime bind management, and the
+/// process-managed sink manager. Gated to Linux: bind classification, the
+/// evdev keycode mapping, and the sway/portal IPC all assume a Linux session.
+#[cfg(target_os = "linux")]
 pub mod linux_hotkey_sink;
 /// GlobalShortcuts portal backend (Batch C; the gate branch that drives it
 /// lands with C-integration).
@@ -22,6 +29,8 @@ pub mod rdev_backend;
 /// pieces inside; the pure classification is unit-tested everywhere.
 #[cfg(target_os = "macos")]
 pub(crate) mod sequoia_chord;
+/// sway i3-IPC sink driver: Unix-socket IPC, Linux-only like the manager.
+#[cfg(target_os = "linux")]
 mod sway_hotkey_sink;
 pub mod tauri_impl;
 pub mod voxix_keys;
@@ -122,6 +131,7 @@ use crate::settings::{
     OverlayStyle, PasteMethod, ShortcutBinding, SoundTheme, Theme, TypingTool,
     APPLE_INTELLIGENCE_PROVIDER_ID,
 };
+#[cfg(target_os = "linux")]
 use crate::shortcut::linux_hotkey_sink::ChangeOutcome;
 use crate::tray;
 
@@ -504,7 +514,8 @@ fn portal_gate(app: &AppHandle, binding: &ShortcutBinding, compositor: &str) -> 
 pub(crate) enum CheckedRegistrationError {
     /// A sink-managed failure: the manager's typed `HotkeySafetyError`.
     /// Never emitted by the manager on this path, so the caller owns the
-    /// banner.
+    /// banner. Linux-only: the sink manager exists only there.
+    #[cfg(target_os = "linux")]
     Sink(crate::shortcut::linux_hotkey_sink::HotkeySafetyError),
     /// The fail-closed session gate refused the binding. The gate already
     /// emitted its own Blocked event with the precise code
@@ -520,6 +531,7 @@ impl CheckedRegistrationError {
     /// The message every `String`-returning caller already expects.
     pub(crate) fn message(&self) -> String {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Sink(e) => e.message.clone(),
             Self::Gate { message } | Self::Listener { message } => message.clone(),
         }
@@ -534,6 +546,7 @@ impl CheckedRegistrationError {
     /// The typed error for the safety banner. A sink error is passed through
     /// unchanged (its code is already precise: `Conflict`, `ApplyFailed`,
     /// ...); a listener failure becomes `RegistrationFailed`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn safety_error(
         &self,
         binding: &ShortcutBinding,
@@ -570,16 +583,16 @@ pub(crate) fn register_shortcut_checked_typed(
                 return Err(CheckedRegistrationError::Gate { message });
             }
         }
-    }
-    if let Some(manager) = sink_manager(app) {
-        return manager.register_checked(binding).map_err(|e| match e {
-            crate::shortcut::linux_hotkey_sink::SinkError::Safety(e) => {
-                CheckedRegistrationError::Sink(e)
-            }
-            other => CheckedRegistrationError::Listener {
-                message: other.message(),
-            },
-        });
+        if let Some(manager) = sink_manager(app) {
+            return manager.register_checked(binding).map_err(|e| match e {
+                crate::shortcut::linux_hotkey_sink::SinkError::Safety(e) => {
+                    CheckedRegistrationError::Sink(e)
+                }
+                other => CheckedRegistrationError::Listener {
+                    message: other.message(),
+                },
+            });
+        }
     }
     register_shortcut_unchecked(app, binding)
         .map_err(|message| CheckedRegistrationError::Listener { message })
@@ -596,7 +609,17 @@ pub(crate) fn emit_registration_failed(
     if !error.needs_safety_event() {
         return;
     }
+    #[cfg(target_os = "linux")]
     crate::shortcut::linux_hotkey_sink::emit_safety_blocked(app, error.safety_error(binding));
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Off Linux the only failures reaching here are Listener ones
+        // (no manager, no gate), which callers already log; the sink
+        // banner event does not exist on these platforms.
+        let _ = app;
+        let _ = binding;
+        let _ = error;
+    }
 }
 
 /// A binding that must work for the product to be usable: the transcribe
@@ -661,6 +684,7 @@ pub fn unregister_shortcut_checked(
     app: &AppHandle,
     binding: &ShortcutBinding,
 ) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
     if let Some(manager) = sink_manager(app) {
         return manager.unregister_checked(binding);
     }
@@ -874,7 +898,9 @@ pub fn change_binding(
     // platforms: ensure/verify the NEW sink while the old listener stays
     // active, swap listeners, swap the manager mapping, and release the old
     // sink — all fail-closed. On unaffected platforms (no manager) the
-    // legacy unregister→validate→register flow runs unchanged.
+    // legacy unregister→validate→register flow runs unchanged. Linux-only:
+    // the sink manager does not exist elsewhere.
+    #[cfg(target_os = "linux")]
     if let Some(manager) = sink_manager(&app) {
         let mut updated = binding_to_modify.clone();
         updated.current_binding = binding.clone();
@@ -1033,6 +1059,8 @@ fn restore_registration(app: &AppHandle, binding: &ShortcutBinding) {
 /// strings differ, so the transaction's "same effective key" fast path left
 /// the old listener registered and never started the new one. The manager
 /// already handles sink-backed keys; this covers exactly the no-sink pair.
+/// Linux-only: the transaction it feeds runs only where a manager exists.
+#[cfg(target_os = "linux")]
 fn needs_listener_swap(old_raw: &str, new_raw: &str) -> bool {
     if old_raw == new_raw {
         return false;
@@ -1059,6 +1087,9 @@ pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, Stri
 /// by the recording lifecycle. On sink-managed platforms the manager keeps
 /// sink ownership intact so resume can re-verify in place.
 pub fn suspend_all_shortcuts(app: &AppHandle) {
+    // The manager exists only on Linux; elsewhere the None arm (plain
+    // unregister) always ran and still does.
+    #[cfg(target_os = "linux")]
     let manager = sink_manager(app);
     for (id, binding) in settings::get_bindings(app) {
         if id == "cancel" {
@@ -1069,6 +1100,7 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
             id,
             binding.current_binding
         );
+        #[cfg(target_os = "linux")]
         let result = match &manager {
             Some(manager) => {
                 manager.suspend_binding(&id, &binding);
@@ -1076,6 +1108,8 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
             }
             None => unregister_shortcut(app, binding.clone()),
         };
+        #[cfg(not(target_os = "linux"))]
+        let result = unregister_shortcut(app, binding.clone());
         if let Err(e) = result {
             warn!(
                 "suspend_all_shortcuts: could not unregister '{}': {}",
@@ -1091,6 +1125,9 @@ pub fn suspend_all_shortcuts(app: &AppHandle) {
 /// sink-managed platforms each binding goes through the checked path, so a
 /// shortcut never comes back active without a verified sink.
 pub fn resume_all_shortcuts(app: &AppHandle) {
+    // The manager exists only on Linux; elsewhere the None arm (checked
+    // registration → the same fail-closed gate) always ran and still does.
+    #[cfg(target_os = "linux")]
     let manager = sink_manager(app);
     let settings = get_settings(app);
     for (id, binding) in &settings.bindings {
@@ -1105,6 +1142,7 @@ pub fn resume_all_shortcuts(app: &AppHandle) {
             id,
             binding.current_binding
         );
+        #[cfg(target_os = "linux")]
         let result = match &manager {
             Some(manager) => manager.resume_binding(binding).map_err(|e| e.message()),
             // Manager-absent: the same fail-closed gate as registration —
@@ -1120,6 +1158,17 @@ pub fn resume_all_shortcuts(app: &AppHandle) {
                     Err(e)
                 }
             },
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = match register_shortcut_checked(app, binding) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                warn!(
+                    "resume_all_shortcuts: could not register '{}' ({}) once: {}",
+                    id, binding.current_binding, e
+                );
+                Err(e)
+            }
         };
         if let Err(e) = result {
             warn!("resume_all_shortcuts: could not register '{}': {}", id, e);
@@ -1903,6 +1952,7 @@ mod tests {
         assert!(!is_modifier_only("escape"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn needs_listener_swap_cases() {
         // Modifier-only -> modifier-only: transaction is metadata-only, the
@@ -1932,6 +1982,7 @@ mod tests {
     /// routing through `classify_sink_support` + the printable check (the
     /// exact inputs `gate_unsupported_session` feeds it), holding
     /// ENV_TEST_LOCK while the desktop env is mutated.
+    #[cfg(target_os = "linux")]
     #[test]
     fn gate_routing_blocks_printable_wayland_allows_modifier_only() {
         use crate::utils::{restore_desktop_env, save_desktop_env};
@@ -1999,6 +2050,7 @@ mod tests {
     /// The gate's Pending path uses the state machine's pending message
     /// (retryable, names System Settings + the bounded budget) and
     /// records the binding in the managed pending set.
+    #[cfg(target_os = "linux")]
     #[test]
     fn portal_gate_pending_message_and_state_bookkeeping() {
         use crate::shortcut::portal_backend::{portal_pending_message, PortalGateState};
@@ -2022,6 +2074,7 @@ mod tests {
     /// The Unavailable arm emits `portal_unavailable_message` (the §4.3
     /// class text naming the interface and version floor), not the
     /// Batch-A `blocked_no_sink_message` ("support is coming" is gone).
+    #[cfg(target_os = "linux")]
     #[test]
     fn portal_gate_unavailable_message_fixture() {
         use crate::shortcut::portal_backend::portal_unavailable_message;
@@ -2190,6 +2243,7 @@ mod tests {
     /// lands PortalFailed semantics: retryable runtime failure after a
     /// grant existed (the state machine's edges; the emission text is
     /// the failed-message fixture).
+    #[cfg(target_os = "linux")]
     #[test]
     fn portal_failed_path_semantics() {
         use crate::shortcut::portal_backend::{
@@ -2226,6 +2280,9 @@ mod tests {
         }
     }
 
+    /// Linux-only: its only caller tests the `Sink` arm of
+    /// `CheckedRegistrationError`.
+    #[cfg(target_os = "linux")]
     fn binding(id: &str, raw: &str) -> ShortcutBinding {
         ShortcutBinding {
             id: id.to_string(),
@@ -2310,6 +2367,7 @@ mod tests {
     /// A listener failure maps to `RegistrationFailed` and must be emitted;
     /// the session gate already emitted its own event so it must not be
     /// re-emitted; a sink error keeps its precise code.
+    #[cfg(target_os = "linux")]
     #[test]
     fn checked_registration_error_maps_to_safety_codes() {
         use crate::shortcut::linux_hotkey_sink::HotkeySafetyCode;

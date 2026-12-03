@@ -41,6 +41,48 @@ use specta_typescript::{BigIntExportBehavior, Typescript};
 use std::path::PathBuf;
 use tauri_specta::{collect_commands, collect_events, Builder};
 
+/// The app's command set, with the Linux-only sink diagnostics appended.
+/// `collect_commands!` takes bare paths (no per-entry `#[cfg]`), so the
+/// Linux gate lives on this wrapper pair — same reason
+/// `macos_permissions` compiles everywhere (see its module doc).
+/// Forwarded as token trees: a `path` metavariable cannot be re-matched
+/// by the nested macro's `ident` rule.
+#[cfg(target_os = "linux")]
+macro_rules! app_commands {
+    ($($tt:tt)*) => {
+        collect_commands![
+            $($tt)*
+            shortcut::linux_hotkey_sink::get_hotkey_sink_info,
+            shortcut::linux_hotkey_sink::apply_hotkey_sink,
+            shortcut::linux_hotkey_sink::remove_hotkey_sink,
+        ]
+    };
+}
+#[cfg(not(target_os = "linux"))]
+macro_rules! app_commands {
+    ($($tt:tt)*) => {
+        collect_commands![$($tt)*]
+    };
+}
+
+/// The app's event set with the Linux-only safety banner appended (see
+/// [`app_commands`] for why the gate lives here).
+#[cfg(target_os = "linux")]
+macro_rules! app_events {
+    ($($tt:tt)*) => {
+        collect_events![
+            $($tt)*
+            shortcut::linux_hotkey_sink::HotkeySafetyChanged,
+        ]
+    };
+}
+#[cfg(not(target_os = "linux"))]
+macro_rules! app_events {
+    ($($tt:tt)*) => {
+        collect_events![$($tt)*]
+    };
+}
+
 use env_filter::Builder as EnvFilterBuilder;
 use managers::audio::AudioRecordingManager;
 use managers::history::HistoryManager;
@@ -739,6 +781,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // `initialize_shortcuts` runs so the checked registration paths can route
     // through it. It self-gates to Hyprland + Wayland sessions (inert
     // elsewhere) and starts its event monitor only where the policy applies.
+    #[cfg(target_os = "linux")]
     app_handle.manage(
         shortcut::linux_hotkey_sink::HotkeySinkManager::<tauri::Wry>::new(app_handle.clone()),
     );
@@ -1242,12 +1285,9 @@ pub fn run(cli_args: CliArgs) {
     let console_filter = build_console_filter();
 
     let specta_builder = Builder::<tauri::Wry>::new()
-        .commands(collect_commands![
+        .commands(app_commands![
             shortcut::change_binding,
             shortcut::reset_binding,
-            shortcut::linux_hotkey_sink::get_hotkey_sink_info,
-            shortcut::linux_hotkey_sink::apply_hotkey_sink,
-            shortcut::linux_hotkey_sink::remove_hotkey_sink,
             shortcut::change_ptt_setting,
             shortcut::change_audio_feedback_setting,
             shortcut::change_audio_feedback_volume_setting,
@@ -1335,11 +1375,10 @@ pub fn run(cli_args: CliArgs) {
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
         ])
-        .events(collect_events![
+        .events(app_events![
             managers::history::HistoryUpdatePayload,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,
-            shortcut::linux_hotkey_sink::HotkeySafetyChanged,
         ]);
 
     #[cfg(debug_assertions)] // <- Only export on non-release builds
@@ -1651,7 +1690,9 @@ pub fn run(cli_args: CliArgs) {
                 }
                 // Stop the hotkey-sink monitor, unregister listeners, and
                 // remove process-owned Hyprland sinks (external binds are
-                // never touched). No-op where the manager was not managed.
+                // never touched). No-op where the manager was not managed;
+                // the state only exists on Linux.
+                #[cfg(target_os = "linux")]
                 if let Some(manager) =
                     app.try_state::<Arc<shortcut::linux_hotkey_sink::HotkeySinkManager>>()
                 {

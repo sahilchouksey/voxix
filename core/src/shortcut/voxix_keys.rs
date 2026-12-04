@@ -55,6 +55,11 @@ enum ManagerCommand {
         binding_id: String,
         response: Sender<Result<(), String>>,
     },
+    /// Liveness probe: does the manager's map hold `binding_id`?
+    Contains {
+        binding_id: String,
+        response: Sender<bool>,
+    },
     Shutdown,
 }
 
@@ -126,6 +131,12 @@ impl HotkeyMaps {
         self.hotkey_to_binding
             .get(hotkey_id)
             .map(|(binding_id, hotkey_string)| (binding_id.as_str(), hotkey_string.as_str()))
+    }
+
+    /// Whether a listener is currently registered for `binding_id` — the
+    /// id-keyed liveness answer behind the re-verify probe.
+    fn contains(&self, binding_id: &str) -> bool {
+        self.binding_to_hotkey.contains_key(binding_id)
     }
 
     /// Number of listeners tracked (one per binding id). Test accessor.
@@ -330,6 +341,14 @@ impl VoxixKeysState {
                         let result = Self::do_unregister(&manager, &mut maps, &binding_id);
                         let _ = response.send(result);
                     }
+                    ManagerCommand::Contains {
+                        binding_id,
+                        response,
+                    } => {
+                        // The map entry is the registration: present iff
+                        // the backend holds a live listener for the id.
+                        let _ = response.send(maps.contains(&binding_id));
+                    }
                     ManagerCommand::Shutdown => {
                         info!("voxix-keys manager thread shutting down");
                         break;
@@ -444,6 +463,38 @@ impl VoxixKeysState {
 
         rx.recv()
             .map_err(|_| "Failed to receive unregister response")?
+    }
+
+    /// Whether the manager currently holds a listener for `binding_id`.
+    ///
+    /// This is the honest liveness answer for the evdev backend: the
+    /// manager thread's `HotkeyMaps` entry IS the registration (the entry
+    /// exists only while the `HotkeyManager` holds the matching listener,
+    /// and the thread owning the maps is the thread dispatching events).
+    /// A dropped backend registration would have removed the entry, and a
+    /// dead manager thread cannot serve events at all.
+    pub fn binding_is_active(&self, binding_id: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .command_sender
+            .lock()
+            .map_err(|_| false)
+            .ok()
+            .and_then(|sender| {
+                sender
+                    .send(ManagerCommand::Contains {
+                        binding_id: binding_id.to_string(),
+                        response: tx,
+                    })
+                    .ok()
+            })
+            .is_none()
+        {
+            // A dead or locked manager thread cannot dispatch events: the
+            // binding is not live, whatever the maps once said.
+            return false;
+        }
+        rx.recv().unwrap_or(false)
     }
 
     /// Start recording mode for a specific binding
@@ -659,6 +710,26 @@ impl std::fmt::Display for ShortcutInitError {
     }
 }
 
+/// The state a bulk-init registration reports for one binding, logged with
+/// the shared structured line (outcome first, cause when failed).
+fn log_init_outcome(
+    id: &str,
+    binding: &ShortcutBinding,
+    result: &Result<(), super::CheckedRegistrationError>,
+) {
+    let state = match result {
+        Ok(()) => super::RegistrationState::Registered,
+        Err(e) => super::RegistrationState::Failed(e.message()),
+    };
+    super::log_registration_outcome(
+        "init",
+        id,
+        &binding.current_binding,
+        &state,
+        super::LivenessConfidence::Confirmed,
+    );
+}
+
 /// Initialize voxix-keys shortcuts
 pub fn init_shortcuts(app: &AppHandle) -> Result<(), ShortcutInitError> {
     let state = VoxixKeysState::new(app.clone()).map_err(ShortcutInitError::Backend)?;
@@ -697,6 +768,7 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), ShortcutInitError> {
         // a failed transcribe binding fails init instead of leaving a
         // silent dead hotkey with a "success" result.
         let result = super::register_shortcut_checked_typed(app, &binding);
+        log_init_outcome(&id, &binding, &result);
         if let Err(e) = &result {
             error!(
                 "Failed to register voxix-keys shortcut {} during init: {}",
@@ -780,6 +852,16 @@ pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<
         .try_state::<VoxixKeysState>()
         .ok_or("VoxixKeysState not initialized")?;
     state.unregister(&binding)
+}
+
+/// Whether the voxix-keys manager currently holds a live listener for
+/// `binding_id`. No state (backend never started, or the thread died) is
+/// by definition not live.
+pub fn binding_is_active(app: &AppHandle, binding_id: &str) -> bool {
+    match app.try_state::<VoxixKeysState>() {
+        Some(state) => state.binding_is_active(binding_id),
+        None => false,
+    }
 }
 
 /// Start key recording mode

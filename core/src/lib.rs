@@ -796,6 +796,13 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     #[cfg(target_os = "linux")]
     app_handle.manage(shortcut::portal_backend::PortalGateState::default());
 
+    // Backend-side re-verify triggers (Linux: logind resume-from-suspend).
+    // Best-effort monitors that heal silently-dropped listeners through the
+    // shared re-verify pass; the frontend focus/visibility triggers cover
+    // the rest.
+    #[cfg(target_os = "linux")]
+    shortcut::system_triggers::start_reverify_monitors(app_handle);
+
     // Set up signal handlers for toggling transcription. On Linux, SIGUSR1 is
     // deliberately not handled — it belongs to WebKitGTK's garbage collector
     // (#1660) — see signal_handle.rs.
@@ -1341,6 +1348,7 @@ pub fn run(cli_args: CliArgs) {
             commands::set_log_level,
             commands::initialize_enigo,
             commands::initialize_shortcuts,
+            commands::verify_shortcuts,
             commands::set_setting_value,
             macos_permissions::macos_permission_status_command,
             commands::models::get_available_models,

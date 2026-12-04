@@ -13,6 +13,24 @@ use crate::settings::{self, ShortcutBinding};
 
 use super::handler::handle_shortcut_event;
 
+/// Whether the Tauri global-shortcut plugin currently holds a live
+/// registration for any shortcut mapped to `binding_id`. The plugin's
+/// shortcut map is the OS-level truth: a missing entry means the hotkey
+/// cannot fire, whatever the bookkeeping claims.
+///
+/// Ids are not tracked per registered shortcut by the plugin, so this
+/// walks the plugin's registered set and matches against the persisted
+/// binding's raw string (what `register_shortcut` registered for the id).
+pub fn binding_is_active(app: &AppHandle, binding_id: &str) -> bool {
+    let Some(binding) = settings::get_bindings(app).remove(binding_id) else {
+        return false;
+    };
+    let Ok(shortcut) = binding.current_binding.parse::<Shortcut>() else {
+        return false;
+    };
+    app.global_shortcut().is_registered(shortcut)
+}
+
 /// Initialize shortcuts using Tauri's global-shortcut plugin.
 /// Registers every binding, reports each failure on the safety banner, and
 /// fails when a user-facing transcribe binding could not be registered so
@@ -51,6 +69,16 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
         // keeps the hotkey disabled instead of leaking the key). Each
         // failure is also reported on the safety banner.
         let result = super::register_shortcut_checked_typed(app, &binding);
+        super::log_registration_outcome(
+            "init",
+            &id,
+            &binding.current_binding,
+            &match &result {
+                Ok(()) => super::RegistrationState::Registered,
+                Err(e) => super::RegistrationState::Failed(e.message()),
+            },
+            super::LivenessConfidence::Confirmed,
+        );
         if let Err(e) = &result {
             error!(
                 "Failed to register shortcut {} during init: {}",

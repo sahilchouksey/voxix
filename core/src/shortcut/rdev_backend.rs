@@ -165,6 +165,24 @@ impl RdevBackend {
         Ok(())
     }
 
+    /// Whether the fallback currently holds `binding_id`, and thus whether
+    /// modifier events for it are being dispatched.
+    ///
+    /// rdev's passive listener has no queryable OS handle to confirm, so
+    /// the honest liveness answer here is "listener thread alive + binding
+    /// present in the map" — the callers report it as exactly that, never
+    /// as an OS-level confirmation.
+    pub fn binding_is_active(&self, binding_id: &str) -> bool {
+        let thread_alive = self.running.load(Ordering::Relaxed);
+        let in_map = self
+            .bindings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == binding_id);
+        thread_alive && in_map
+    }
+
     /// Stop the listener thread
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);

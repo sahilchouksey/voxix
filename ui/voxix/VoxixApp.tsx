@@ -28,6 +28,7 @@ import {
 import { VxLogo } from "./VxLogo";
 import { VxLogoGrid } from "./VxLogoGrid";
 import { introSpeed, setIntroSpeed } from "./introFlow";
+import { runPostReadyInit } from "./postReadyInit";
 import { DeveloperTab } from "./DeveloperTab";
 import { ModelStatusChip } from "./ModelStatusChip";
 import { ModelOnboarding, ModelOnboardingChecking } from "./ModelOnboarding";
@@ -272,6 +273,10 @@ export const VoxixApp = () => {
   // no permission prompt, device probe or recording trigger exists behind the
   // gate. A later loss of readiness (deletion) resets the epoch so a returning
   // readiness re-initializes exactly once.
+  //
+  // The two backend inits run independently with bounded backoff
+  // (postReadyInit.ts): one failing never skips the other, and a transient
+  // failure retries itself before the banner + Retry affordance appear.
   const ready = readiness.kind === "ready";
   const [postReadyError, setPostReadyError] = useState<string | null>(null);
   // `retryToken` only re-triggers the effect; `epoch` enforces once-per-epoch.
@@ -292,15 +297,7 @@ export const VoxixApp = () => {
       // activation it implies) is deferred to here by design.
       refreshAudio();
       refreshOutput();
-      const [enigoRes, shortcutsRes] = await Promise.all([
-        commands.initializeEnigo(),
-        commands.initializeShortcuts(),
-      ]);
-      const failures: string[] = [];
-      if (enigoRes.status === "error")
-        failures.push(`input system: ${enigoRes.error}`);
-      if (shortcutsRes.status === "error")
-        failures.push(`shortcuts: ${shortcutsRes.error}`);
+      const { failures } = await runPostReadyInit(commands);
       // `onboarding_completed` is owned by the backend's model selection and is
       // deliberately NOT written here.
       setPostReadyError(failures.length > 0 ? failures.join("; ") : null);
@@ -309,6 +306,40 @@ export const VoxixApp = () => {
       setPostReadyError(e instanceof Error ? e.message : String(e));
     });
   }, [ready, retryToken, refreshAudio, refreshOutput]);
+
+  // ── Re-verify on window focus / visibility ─────────────────────────────
+  // A binding that died while the window was hidden (OS dropped a listener,
+  // suspend cycle) is re-armed the moment the user returns. `verify_shortcuts`
+  // is idempotent and never touches live listeners, so a healthy layer is
+  // left alone; debounced so focus storms cannot hammer the backend.
+  useEffect(() => {
+    if (!ready) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let lastRun = 0;
+    const requestVerify = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (Date.now() - lastRun < 5000) return;
+        lastRun = Date.now();
+        void commands.verifyShortcuts().then((res) => {
+          if (res.status === "error") {
+            console.warn("verify_shortcuts failed:", res.error);
+          }
+        });
+      }, 300);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") requestVerify();
+    };
+    window.addEventListener("focus", requestVerify);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", requestVerify);
+      document.removeEventListener("visibilitychange", onVisible);
+      if (timer) clearTimeout(timer);
+    };
+  }, [ready]);
 
   // ── Exclusive render: never tabs while not ready ───────────────────────
   // Developer preview (dev/debug only): the Developer tab can force a gated

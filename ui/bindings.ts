@@ -21,30 +21,6 @@ async resetBinding(id: string) : Promise<Result<BindingResponse, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async getHotkeySinkInfo() : Promise<Result<HotkeySinkInfo, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("get_hotkey_sink_info") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async applyHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("apply_hotkey_sink") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-async removeHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("remove_hotkey_sink") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async changePttSetting(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_ptt_setting", { enabled }) };
@@ -488,6 +464,20 @@ async initializeShortcuts() : Promise<Result<null, string>> {
 }
 },
 /**
+ * Re-verify every persisted shortcut binding: probe liveness, re-register
+ * anything the backend dropped, report the outcome. Idempotent and safe to
+ * call on any trigger (window focus, timer, resume); it never tears down a
+ * live listener, so a healthy layer is left untouched.
+ */
+async verifyShortcuts() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("verify_shortcuts") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Generic patch for simple settings that need no side effects beyond
  * persistence. `key` must be a top-level AppSettings field name; `value` is a
  * JSON-encoded value applied by merging into the serialized settings struct.
@@ -799,6 +789,30 @@ async updateHistoryLimit(limit: number) : Promise<Result<null, string>> {
 async updateRecordingRetentionPeriod(period: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("update_recording_retention_period", { period }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getHotkeySinkInfo() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_hotkey_sink_info") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async applyHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("apply_hotkey_sink") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async removeHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_hotkey_sink") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

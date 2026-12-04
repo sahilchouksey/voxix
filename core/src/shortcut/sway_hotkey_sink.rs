@@ -983,6 +983,18 @@ mod tests {
     }
 
     impl ShortcutRegistrar<tauri::test::MockRuntime> for RecordingRegistrar {
+        fn is_active(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            binding_id: &str,
+        ) -> bool {
+            self.inner
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == binding_id)
+        }
+
         fn register(
             &self,
             _app: &tauri::AppHandle<tauri::test::MockRuntime>,

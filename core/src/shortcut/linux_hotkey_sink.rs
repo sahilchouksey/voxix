@@ -1608,6 +1608,21 @@ pub(crate) fn emit_safety_blocked<R: Runtime>(app: &AppHandle<R>, error: HotkeyS
     );
 }
 
+/// Emit the re-verify pass's Healthy result: every probed binding is live
+/// again, so a stale Blocked banner from an earlier failure can clear.
+/// `healed_ids` names the bindings this pass (re-)registered; an empty list
+/// (nothing needed healing) still reports Healthy for the probed set.
+pub(crate) fn emit_verified_healthy<R: Runtime>(app: &AppHandle<R>, healed_ids: &[String]) {
+    let _ = app.emit(
+        SAFETY_EVENT,
+        HotkeySafetyChanged {
+            status: HotkeySafetyStatus::Healthy,
+            affected_binding_ids: healed_ids.to_vec(),
+            error: None,
+        },
+    );
+}
+
 impl Default for HyprctlControl {
     fn default() -> Self {
         Self {
@@ -1874,6 +1889,11 @@ impl CompositorSinkDriver for HyprlandDriver {
 pub(crate) trait ShortcutRegistrar<R: Runtime>: Send + Sync {
     fn register(&self, app: &AppHandle<R>, binding: &ShortcutBinding) -> Result<(), String>;
     fn unregister(&self, app: &AppHandle<R>, binding: &ShortcutBinding) -> Result<(), String>;
+    /// Whether the backend actually holds a live listener for `binding_id`
+    /// right now. Where a backend cannot truly confirm (the rdev passive
+    /// listener has no queryable OS handle), the map presence IS the honest
+    /// answer: listener thread alive + binding in the map.
+    fn is_active(&self, app: &AppHandle<R>, binding_id: &str) -> bool;
 }
 
 pub(crate) struct BackendRegistrar;
@@ -1896,6 +1916,10 @@ impl ShortcutRegistrar<tauri::Wry> for BackendRegistrar {
         binding: &ShortcutBinding,
     ) -> Result<(), String> {
         super::unregister_shortcut_unchecked(app, binding)
+    }
+
+    fn is_active(&self, app: &AppHandle<tauri::Wry>, binding_id: &str) -> bool {
+        super::backend_binding_is_active(app, binding_id)
     }
 }
 
@@ -3149,13 +3173,32 @@ impl<R: Runtime> HotkeySinkManager<R> {
         );
     }
 
-    /// Re-verify the sink and re-register after a capture session. Uses the
-    /// checked path so a shortcut never becomes active without a verified
-    /// sink.
+    /// Whether the backend actually holds a live listener for `binding_id`
+    /// right now — the re-verify liveness probe. This is a *check*, not an
+    /// assumption: sink-managed platforms consult the manager's active set
+    /// (maintained through the checked path, which is the only route to a
+    /// live listener here); elsewhere the registrar seam reports per-backend
+    /// truth via `BackendRegistrar::is_active`. A manager bookkeeping entry
+    /// without a backend listener is exactly the "shows assigned but does
+    /// nothing" defect, so the backend wins on disagreement.
+    pub fn binding_is_active(&self, binding_id: &str) -> bool {
+        let state = self.inner.lock().unwrap();
+        self.binding_is_active_locked(&state, binding_id)
+    }
+
+    fn binding_is_active_locked(&self, state: &SinkState, binding_id: &str) -> bool {
+        state.active.contains(binding_id) && self.registrar.is_active(&self.app, binding_id)
+    }
+
+    /// Re-verify the sink and re-register after a capture session (or any
+    /// re-verify trigger). Uses the checked path so a shortcut never becomes
+    /// active without a verified sink. Idempotent: a binding whose listener
+    /// is already live short-circuits; one the backend dropped (OS cleared
+    /// the tap, crashed listener) is re-ensured and re-registered.
     pub fn resume_binding(&self, binding: &ShortcutBinding) -> Result<(), SinkError> {
         let mut state = self.inner.lock().unwrap();
         state.suspended = false;
-        if state.active.contains(&binding.id) {
+        if self.binding_is_active_locked(&state, &binding.id) {
             return Ok(());
         }
         if let Err(e) = self.ensure_locked(&mut state, &binding.id, &binding.current_binding) {
@@ -4971,6 +5014,16 @@ mod tests {
         fn fail_register_after(&self, n: usize) {
             self.inner.lock().unwrap().fail_register_after = Some(n);
         }
+        /// Simulate the OS silently dropping one binding's listener: the
+        /// backend loses the id while the manager's bookkeeping keeps
+        /// believing it is active (the re-verify scenario).
+        fn simulate_drop(&self, id: &str) {
+            self.inner
+                .lock()
+                .unwrap()
+                .registered
+                .retain(|(rid, _)| rid != id);
+        }
         /// Bring `register` back up after `fail_register_after`.
         fn restore_register(&self) {
             self.inner.lock().unwrap().fail_register_after = None;
@@ -4978,6 +5031,14 @@ mod tests {
     }
 
     impl ShortcutRegistrar<tauri::test::MockRuntime> for FakeRegistrar {
+        fn is_active(
+            &self,
+            _app: &tauri::AppHandle<tauri::test::MockRuntime>,
+            binding_id: &str,
+        ) -> bool {
+            self.has(binding_id)
+        }
+
         fn register(
             &self,
             _app: &tauri::AppHandle<tauri::test::MockRuntime>,
@@ -5237,6 +5298,8 @@ mod tests {
             .expect("initial registration");
         assert!(h.registrar.has("transcribe"));
         assert!(!h.control.bind_calls().is_empty());
+        // The re-verify liveness probe agrees with the listener state.
+        assert!(h.manager.binding_is_active("transcribe"));
 
         // Simulate `hyprctl reload`: runtime binds are wiped.
         h.control.set_binds(vec![]);
@@ -5253,12 +5316,67 @@ mod tests {
 
         // The listener was re-registered and the Healthy event emitted.
         assert!(h.registrar.has("transcribe"));
+        assert!(
+            h.manager.binding_is_active("transcribe"),
+            "after a healing reconcile the binding must report active"
+        );
         let events = h.emitter.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status, HotkeySafetyStatus::Healthy);
         assert!(events[0]
             .affected_binding_ids
             .contains(&"transcribe".to_string()));
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario: re-verify heals a silently dropped listener. The simulate
+    // seam models the "OS dropped the tap" case: backend state cleared
+    // without the manager's bookkeeping knowing.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn reverify_re_registers_a_dropped_listener() {
+        let h = Harness::hyprland_no_monitor();
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial registration");
+        assert!(h.registrar.has("transcribe"));
+        assert!(h.manager.binding_is_active("transcribe"));
+
+        // The OS silently dropped the listener: the backend no longer holds
+        // the id, while the manager still believes it is active.
+        h.registrar.simulate_drop("transcribe");
+        assert!(
+            !h.manager.binding_is_active("transcribe"),
+            "the liveness probe must consult the backend, not the bookkeeping"
+        );
+
+        // Resume through the manager: re-verify + re-register (fail closed:
+        // the sink is re-ensured first).
+        h.manager
+            .resume_binding(&binding("transcribe", "super+/"))
+            .expect("resume re-registers");
+        assert!(h.registrar.has("transcribe"));
+        assert!(
+            h.manager.binding_is_active("transcribe"),
+            "after the re-register the binding reports live again"
+        );
+    }
+
+    /// A still-live binding is a no-op on resume: no duplicate listener.
+    #[test]
+    fn resume_binding_is_idempotent_for_live_bindings() {
+        let h = Harness::hyprland_no_monitor();
+        h.manager
+            .register_checked(&binding("transcribe", "super+/"))
+            .expect("initial registration");
+
+        // Second call with the binding still live: nothing changes.
+        h.manager
+            .resume_binding(&binding("transcribe", "super+/"))
+            .expect("idempotent resume");
+        assert_eq!(h.registrar.registered().len(), 1, "no duplicate listener");
+        assert!(h.manager.binding_is_active("transcribe"));
     }
 
     // ------------------------------------------------------------------

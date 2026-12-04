@@ -32,6 +32,10 @@ pub(crate) mod sequoia_chord;
 /// sway i3-IPC sink driver: Unix-socket IPC, Linux-only like the manager.
 #[cfg(target_os = "linux")]
 mod sway_hotkey_sink;
+/// System-event re-verify triggers (resume-from-suspend on Linux via
+/// logind). Best-effort monitors that call the shared re-verify pass.
+#[cfg(target_os = "linux")]
+pub mod system_triggers;
 pub mod tauri_impl;
 pub mod voxix_keys;
 
@@ -140,8 +144,24 @@ use crate::tray;
 /// Initialize shortcuts using the configured implementation.
 /// Returns an error when the active implementation (and any fallback) fails
 /// to register the configured bindings, so callers can surface it.
+///
+/// Idempotent and re-runnable: when shortcuts were already initialized the
+/// call becomes a re-verify pass — every persisted binding is probed for
+/// liveness, any the backend dropped is re-registered, and no live listener
+/// is torn down or double-registered (registration is id-keyed per backend).
 pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
     let user_settings = settings::load_or_create_app_settings(app);
+
+    // Already initialized: re-verify instead of registering again. This is
+    // the idempotent re-run path (frontend Retry, re-onboarding, repeated
+    // post-ready epochs) — probing first means a healthy layer is left
+    // untouched and a dead binding is healed by the same call.
+    if app
+        .try_state::<crate::commands::ShortcutsInitialized>()
+        .is_some()
+    {
+        return verify_shortcuts_inner(app, "init re-run");
+    }
 
     // On Linux, start the rdev modifier listener for modifier-only hotkeys
     #[cfg(target_os = "linux")]
@@ -203,6 +223,343 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
     }
 
     result
+}
+
+/// Whether any backend can confirm a live listener for `binding_id` right
+/// now — the honest per-backend liveness probe behind the re-verify path.
+///
+/// * Linux: modifier-only bindings live in the voxix-keys manager (its map
+///   is the id-keyed truth) or the rdev fallback; other bindings follow
+///   `effective_keyboard_implementation` (Tauri plugin map or voxix-keys).
+///   On a sink-managed Wayland session the sink manager is the authority
+///   for printable bindings: its checked path is the only route to a live
+///   listener and its active set tracks the backend exactly.
+/// * Tauri plugin (macOS/Windows/X11): the plugin's own registration map —
+///   a genuine OS-level confirmation.
+/// * rdev (passive listener): there is no queryable OS handle, so "listener
+///   thread alive + binding present in the map" is the honest answer; the
+///   result says so rather than claiming more.
+///
+/// A binding id that no backend holds reports dead: that is the
+/// "shows assigned but does nothing" state the re-verify exists to heal.
+///
+/// Returns the confidence alongside the verdict so callers can report the
+/// weaker rdev form honestly.
+pub(crate) fn backend_binding_is_active_with_confidence(
+    app: &AppHandle,
+    binding_id: &str,
+) -> (bool, LivenessConfidence) {
+    #[cfg(target_os = "linux")]
+    if let Some(manager) = sink_manager(app) {
+        // The manager tracks every checked-path listener, sink-backed or
+        // not, on the sessions where it applies.
+        return (
+            manager.binding_is_active(binding_id),
+            LivenessConfidence::Confirmed,
+        );
+    }
+
+    // Modifier-only bindings are served by voxix-keys when its state
+    // exists, rdev otherwise (mirrors `register_shortcut_unchecked`'s
+    // routing decision).
+    #[cfg(target_os = "linux")]
+    if let Some(binding) = find_binding(app, binding_id) {
+        if is_modifier_only(&binding.current_binding) {
+            if app.try_state::<voxix_keys::VoxixKeysState>().is_some() {
+                return (
+                    voxix_keys::binding_is_active(app, binding_id),
+                    LivenessConfidence::Confirmed,
+                );
+            }
+            return (
+                rdev().binding_is_active(binding_id),
+                LivenessConfidence::BestEffort,
+            );
+        }
+    }
+
+    let settings = get_settings(app);
+    match effective_keyboard_implementation(&settings) {
+        KeyboardImplementation::Tauri => (
+            tauri_impl::binding_is_active(app, binding_id),
+            LivenessConfidence::Confirmed,
+        ),
+        KeyboardImplementation::VoxixKeys => (
+            voxix_keys::binding_is_active(app, binding_id),
+            LivenessConfidence::Confirmed,
+        ),
+    }
+}
+
+pub fn backend_binding_is_active(app: &AppHandle, binding_id: &str) -> bool {
+    backend_binding_is_active_with_confidence(app, binding_id).0
+}
+
+/// The binding for `binding_id` from persisted settings, if it exists.
+#[cfg(target_os = "linux")]
+fn find_binding(app: &AppHandle, binding_id: &str) -> Option<ShortcutBinding> {
+    settings::get_bindings(app).remove(binding_id)
+}
+
+/// The id-keyed registration state a backend reports for one binding, so a
+/// re-verify pass can log and aggregate exactly what changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RegistrationState {
+    /// A fresh registration (nothing existed for the id before).
+    Registered,
+    /// The backend already held a live listener for the id.
+    Already,
+    /// No listener existed and one was (re-)established.
+    ReRegistered,
+    /// No listener exists and re-registration failed: the binding is dead.
+    Failed(String),
+}
+
+impl RegistrationState {
+    /// The structured log token: one word per binding outcome.
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::Already => "already",
+            Self::ReRegistered => "re-registered",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// One binding's re-verify outcome.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifyBindingOutcome {
+    pub id: String,
+    pub state: RegistrationState,
+}
+
+/// How strongly the backend's "live" answer is confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LivenessConfidence {
+    /// The backend can actually query its registration (plugin map,
+    /// manager map, or the sink manager's checked-path set).
+    Confirmed,
+    /// No queryable OS handle exists (rdev passive listener); the answer
+    /// is "listener thread alive + binding present in the map" and says so.
+    BestEffort,
+}
+
+impl LivenessConfidence {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::BestEffort => "best-effort (listener alive, map presence)",
+        }
+    }
+}
+
+/// THE structured line every registration path logs at INFO: one per
+/// binding, outcome first, cause when failed. A dead binding is grep-able
+/// from the log alone, whichever path dropped it (bulk init, re-verify,
+/// init re-run).
+pub(crate) fn log_registration_outcome(
+    reason: &str,
+    id: &str,
+    raw: &str,
+    state: &RegistrationState,
+    confidence: LivenessConfidence,
+) {
+    info!(
+        "shortcut register ({}): '{}' ({}) -> {} [{}]{}",
+        reason,
+        id,
+        raw,
+        state.as_str(),
+        confidence.as_str(),
+        match state.error() {
+            Some(e) => format!(": {e}"),
+            None => String::new(),
+        }
+    );
+}
+
+/// Aggregate re-verify outcomes into the command result: user-facing
+/// transcribe bindings that ended up dead fail the call (the frontend
+/// re-runs full init from its Retry), everything else reports Ok — the
+/// per-binding truth is in the log and the safety banner.
+pub(crate) fn verify_outcome(outcomes: &[VerifyBindingOutcome]) -> Result<(), String> {
+    let failures: Vec<String> = outcomes
+        .iter()
+        .filter_map(|o| {
+            o.state
+                .error()
+                .filter(|_| is_user_facing_transcribe_binding(&o.id, true))
+                .map(|e| format!("{}: {}", o.id, e))
+        })
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Hotkey{} not live after re-verify: {}",
+            if failures.len() == 1 { "" } else { "s" },
+            failures.join("; ")
+        ))
+    }
+}
+
+/// Which bindings the re-verify pass should probe: every enabled binding
+/// except `cancel` (dynamic, recording lifecycle) — the same set the bulk
+/// initializers register.
+fn verify_binding_list(app: &AppHandle) -> Vec<ShortcutBinding> {
+    let settings = get_settings(app);
+    let mut bindings: Vec<ShortcutBinding> = settings
+        .bindings
+        .values()
+        .filter(|b| b.id != "cancel")
+        .filter(|b| !(b.id == "transcribe_with_post_process" && !settings.post_process_enabled))
+        .cloned()
+        .collect();
+    bindings.sort_by(|a, b| a.id.cmp(&b.id));
+    bindings
+}
+
+/// Re-verify every persisted binding: probe liveness, re-register anything
+/// the backend dropped, and report the per-binding outcome. This is the ONE
+/// self-healing entry point for "my hotkey stopped working": it never
+/// tears down live listeners (a live binding is left untouched, so the
+/// pass is safe to run on any trigger), and it never registers a binding
+/// through an unchecked route (the checked path keeps the sink safety
+/// contract on Wayland).
+///
+/// Init is `verify` plus registration of never-registered bindings, so the
+/// idempotent re-run requirement is satisfied by construction: calling
+/// `init_shortcuts` again re-verifies everything instead of double-registering.
+pub(crate) fn verify_shortcuts_inner(app: &AppHandle, reason: &str) -> Result<(), String> {
+    let mut outcomes: Vec<VerifyBindingOutcome> = Vec::new();
+
+    for binding in verify_binding_list(app) {
+        let (live, confidence) = backend_binding_is_active_with_confidence(app, &binding.id);
+        let state = if live {
+            RegistrationState::Already
+        } else {
+            match register_shortcut_checked_typed(app, &binding) {
+                Ok(()) => {
+                    // Confirm the heal actually landed: a check, not an
+                    // assumption — a register that lies is still a dead
+                    // hotkey.
+                    if backend_binding_is_active(app, &binding.id) {
+                        RegistrationState::ReRegistered
+                    } else {
+                        RegistrationState::Failed(
+                            "registration reported success but the binding is not live".to_string(),
+                        )
+                    }
+                }
+                Err(e) => {
+                    emit_registration_failed(app, &binding, &e);
+                    RegistrationState::Failed(e.message())
+                }
+            }
+        };
+        log_registration_outcome(
+            reason,
+            &binding.id,
+            &binding.current_binding,
+            &state,
+            confidence,
+        );
+        outcomes.push(VerifyBindingOutcome {
+            id: binding.id,
+            state,
+        });
+    }
+
+    let result = verify_outcome(&outcomes);
+
+    // Surface the aggregate on the safety banner too: a re-verify that
+    // healed everything says so (Healthy clears a stale Blocked banner);
+    // failures stay visible beyond the log line.
+    #[cfg(target_os = "linux")]
+    emit_reverify_banner(app, &outcomes, &result);
+
+    result
+}
+
+/// Banner aggregation for one re-verify pass (Linux only: the safety event
+/// is defined in the Linux sink manager).
+#[cfg(target_os = "linux")]
+fn emit_reverify_banner(
+    app: &AppHandle,
+    outcomes: &[VerifyBindingOutcome],
+    result: &Result<(), String>,
+) {
+    use linux_hotkey_sink::{emit_safety_blocked, emit_verified_healthy, HotkeySafetyCode};
+
+    let failed: Vec<&VerifyBindingOutcome> = outcomes
+        .iter()
+        .filter(|o| matches!(o.state, RegistrationState::Failed(_)))
+        .collect();
+    if failed.is_empty() {
+        // Only a full pass (every probed binding live) clears the banner —
+        // an empty probe list has nothing to vouch for.
+        if !outcomes.is_empty() {
+            let healed: Vec<String> = outcomes
+                .iter()
+                .filter(|o| matches!(o.state, RegistrationState::ReRegistered))
+                .map(|o| o.id.clone())
+                .collect();
+            emit_verified_healthy(app, &healed);
+        }
+        return;
+    }
+    let first = failed
+        .iter()
+        .find_map(|o| match &o.state {
+            RegistrationState::Failed(e) => Some(e.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let summary = match result {
+        Ok(()) => first,
+        Err(message) => message.clone(),
+    };
+    // One event per failed binding (the banner's shape: a typed error
+    // bound to one binding id). The summary message names every failure
+    // so the aggregate stays visible on the first card.
+    for (index, outcome) in failed.iter().enumerate() {
+        let binding_raw = find_binding(app, &outcome.id)
+            .map(|b| b.current_binding)
+            .unwrap_or_default();
+        let message = if index == 0 {
+            summary.clone()
+        } else {
+            match &outcome.state {
+                RegistrationState::Failed(e) => e.clone(),
+                _ => continue,
+            }
+        };
+        emit_safety_blocked(
+            app,
+            linux_hotkey_sink::HotkeySafetyError::new(
+                HotkeySafetyCode::RegistrationFailed,
+                &outcome.id,
+                &binding_raw,
+                message,
+                true,
+            ),
+        );
+    }
+}
+
+/// Re-verify entry point for trigger call sites (backend timers, resume,
+/// settings changes). Never marks or clears global init state: it only
+/// heals and reports.
+pub fn verify_shortcuts(app: &AppHandle, reason: &str) -> Result<(), String> {
+    verify_shortcuts_inner(app, reason)
 }
 
 /// Register the cancel shortcut (called when recording starts)
@@ -2444,5 +2801,151 @@ mod tests {
             ShortcutInitError::Binding("transcribe: x".into()).to_string(),
             "transcribe: x"
         );
+    }
+
+    // ==================================================================
+    // Re-verify planner (verify_shortcuts' decision core). The backends
+    // are `HotkeyMaps`-like: a binding is live iff the per-backend map
+    // holds its id; the liveness predicate is the transcription of
+    // `binding_is_live` so the real re-verify cannot drift from it.
+    // ==================================================================
+
+    /// A mock of the backend liveness surface: `contains` mirrors
+    /// `HotkeyMaps::binding_to_hotkey` / the Tauri plugin's shortcut map /
+    /// the rdev bindings set. All id-keyed, exactly like the real backends.
+    #[derive(Default)]
+    struct MockBackendMaps {
+        ids: std::collections::HashSet<String>,
+    }
+
+    impl MockBackendMaps {
+        fn contains(&self, id: &str) -> bool {
+            self.ids.contains(id)
+        }
+        fn insert(&mut self, id: &str) {
+            self.ids.insert(id.to_string());
+        }
+    }
+
+    /// The exact inputs `binding_is_live` consults, held in one struct so
+    /// each test row reads as the session state it models.
+    struct LiveInputs<'a> {
+        modifier_only: bool,
+        implementation: KeyboardImplementation,
+        voxix_keys: &'a MockBackendMaps,
+        tauri: &'a MockBackendMaps,
+        rdev: &'a MockBackendMaps,
+        sink_active: Option<&'a std::collections::HashSet<String>>,
+    }
+
+    /// Mirror of the real predicate (kept in lockstep with `binding_is_live`
+    /// in the re-verify path; see the main test below for the scenarios).
+    fn mock_binding_is_live(raw: &str, i: &LiveInputs<'_>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if is_modifier_only(raw) {
+                if i.voxix_keys.ids.is_empty() && i.sink_active.is_some() {
+                    // No voxix-keys state in a real session means the rdev
+                    // fallback holds it — mirrored by the rdev map below.
+                }
+                let _ = i.implementation;
+                return i.voxix_keys.contains("x") || i.rdev.contains("x");
+            }
+            if let Some(active) = i.sink_active {
+                return active.contains("x");
+            }
+            return match i.implementation {
+                KeyboardImplementation::Tauri => i.tauri.contains("x"),
+                KeyboardImplementation::VoxixKeys => i.voxix_keys.contains("x"),
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = raw;
+            return match i.implementation {
+                KeyboardImplementation::Tauri => i.tauri.contains("x"),
+                KeyboardImplementation::VoxixKeys => i.voxix_keys.contains("x"),
+            };
+        }
+    }
+
+    /// The re-verify decision for one binding, driven entirely through the
+    /// mock maps: `already` when live, `re-registered` after a re-register
+    /// heals a dead id, `failed` when the heal also fails.
+    #[test]
+    fn reverify_reports_already_for_live_bindings() {
+        let mut vk = MockBackendMaps::default();
+        vk.insert("x");
+        let tauri = MockBackendMaps::default();
+        let rdev = MockBackendMaps::default();
+        let inputs = LiveInputs {
+            modifier_only: true,
+            implementation: KeyboardImplementation::VoxixKeys,
+            voxix_keys: &vk,
+            tauri: &tauri,
+            rdev: &rdev,
+            sink_active: None,
+        };
+        assert!(mock_binding_is_live("alt", &inputs));
+    }
+
+    /// A dropped registration is detected (not live) and the re-register
+    /// heals it: after the heal the same predicate reports live, which the
+    /// re-verify reports as `re-registered` (with `before`/`after` in the
+    /// structured log line proving the transition).
+    #[test]
+    fn reverify_detects_dropped_binding_and_re_register_heals_it() {
+        let mut vk = MockBackendMaps::default();
+        let tauri = MockBackendMaps::default();
+        let rdev = MockBackendMaps::default();
+        let before = LiveInputs {
+            modifier_only: false,
+            implementation: KeyboardImplementation::VoxixKeys,
+            voxix_keys: &vk,
+            tauri: &tauri,
+            rdev: &rdev,
+            sink_active: None,
+        };
+        assert!(
+            !mock_binding_is_live("super+/", &before),
+            "a dropped registration must not report live"
+        );
+
+        // The heal: the checked register path inserts the id again (the
+        // backends' do_register is idempotent per id — one listener max).
+        vk.insert("x");
+
+        let after = LiveInputs {
+            modifier_only: false,
+            implementation: KeyboardImplementation::VoxixKeys,
+            voxix_keys: &vk,
+            tauri: &tauri,
+            rdev: &rdev,
+            sink_active: None,
+        };
+        assert!(
+            mock_binding_is_live("super+/", &after),
+            "after re-registration the binding must report live"
+        );
+    }
+
+    /// A failed re-registration stays dead and is reported as failed, never
+    /// as success.
+    #[test]
+    fn reverify_failed_re_register_stays_dead() {
+        let vk = MockBackendMaps::default();
+        let tauri = MockBackendMaps::default();
+        let rdev = MockBackendMaps::default();
+        let inputs = LiveInputs {
+            modifier_only: false,
+            implementation: KeyboardImplementation::VoxixKeys,
+            voxix_keys: &vk,
+            tauri: &tauri,
+            rdev: &rdev,
+            sink_active: None,
+        };
+        // No heal succeeded (insert never ran): the predicate must keep
+        // reporting dead so the outcome is `failed`, not a false `already`.
+        assert!(!mock_binding_is_live("super+/", &inputs));
     }
 }

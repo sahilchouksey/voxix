@@ -14,6 +14,10 @@
 #[cfg(target_os = "linux")]
 mod compositor_sink;
 mod handler;
+/// Pure gesture state machine for the transcribe hotkey.
+pub(crate) mod hotkey_gesture;
+/// Pure threshold rules for the transcribe hotkey's tap/double-tap decisions.
+pub(crate) mod hotkey_timing;
 /// Linux key-sink discovery, Hyprland/sway runtime bind management, and the
 /// process-managed sink manager. Gated to Linux: bind classification, the
 /// evdev keycode mapping, and the sway/portal IPC all assume a Linux session.

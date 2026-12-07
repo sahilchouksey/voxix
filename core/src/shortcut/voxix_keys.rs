@@ -36,7 +36,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use tauri::{AppHandle, Emitter, Manager};
-use voxix_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
+use voxix_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener, ManagerEvent};
 
 #[cfg(not(target_os = "linux"))]
 use crate::settings::get_settings;
@@ -310,15 +310,31 @@ impl VoxixKeysState {
         let mut maps = HotkeyMaps::default();
 
         loop {
-            // Check for hotkey events (non-blocking)
+            // Check for manager events (non-blocking)
             while let Some(event) = manager.try_recv() {
-                if let Some((binding_id, hotkey_string)) = maps.lookup(&event.id) {
-                    debug!(
-                        "voxix-keys event: binding={}, hotkey={}, state={:?}",
-                        binding_id, hotkey_string, event.state
-                    );
-                    let is_pressed = event.state == HotkeyState::Pressed;
-                    handle_shortcut_event(&app, binding_id, hotkey_string, is_pressed);
+                match event {
+                    ManagerEvent::Hotkey(event) => {
+                        if let Some((binding_id, hotkey_string)) = maps.lookup(&event.id) {
+                            debug!(
+                                "voxix-keys event: binding={}, hotkey={}, state={:?}",
+                                binding_id, hotkey_string, event.state
+                            );
+                            let at = std::time::Instant::now();
+                            let is_pressed = event.state == HotkeyState::Pressed;
+                            handle_shortcut_event(&app, binding_id, hotkey_string, is_pressed, at);
+                        }
+                    }
+                    ManagerEvent::OtherKey { modifier } => {
+                        // A key that matched no registered hotkey. It never
+                        // touches the recording; it only blocks a double-tap
+                        // from going hands-free by accident.
+                        let at = std::time::Instant::now();
+                        if let Some(coordinator) =
+                            app.try_state::<crate::TranscriptionCoordinator>()
+                        {
+                            coordinator.notify_other_key(modifier, at);
+                        }
+                    }
                 }
             }
 

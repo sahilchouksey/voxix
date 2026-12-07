@@ -74,7 +74,7 @@ const HotkeySection = () => {
   const updateSetting = useSettingsStore((s) => s.updateSetting);
   const binding = settings?.bindings?.transcribe?.current_binding ?? "";
   const modOnly = isModifierOnly(binding);
-  const minTime = settings?.minimum_key_time ?? 0;
+  const minTime = settings?.minimum_key_time ?? 0.2;
   const holdToTalk = settings?.push_to_talk !== false;
   const lockEnabled = settings?.double_tap_lock_enabled ?? true;
   // The double-tap lock is implemented in the coordinator's push-to-talk
@@ -142,7 +142,7 @@ const HotkeySection = () => {
       <Row
         icon={<ClockIcon size={16} />}
         title={`Ignore below ${minTime.toFixed(1)}s`}
-        caption="Taps shorter than this are ignored for the double-tap lock."
+        caption="Shorter taps are discarded. Double-tapping still locks regardless of this value."
         control={
           <Slider
             value={minTime}

@@ -483,14 +483,14 @@ fn default_true() -> bool {
     true
 }
 
-/// Accidental-tap floor for the double-tap lock. `0.0` by default: a natural
-/// double tap is ~70-120ms per tap, so a 0.2s default made both taps of every
-/// double tap ineligible (discarded silently, no lock and no transcription).
-/// The floor only gates modifier-only bindings (see
-/// `transcription_coordinator::tap_settings`); modifier-only users who want
-/// it can raise it in Settings.
+/// Accidental-tap floor: a tap shorter than this is discarded instead of
+/// transcribed. The double-tap lock does not depend on this value — a
+/// discarded tap still arms the lock window — so a natural ~70ms double tap
+/// works out of the box. Stored values are honored as-is, except for the one
+/// legacy `2.0` slider maximum migrated in schema 3 (see
+/// `apply_settings_migrations`).
 fn default_minimum_key_time() -> f64 {
-    0.0
+    0.2
 }
 
 fn default_word_removal_patterns() -> Vec<String> {
@@ -504,7 +504,7 @@ fn default_model() -> String {
     "".to_string()
 }
 
-const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
 
 fn default_settings_schema_version() -> u32 {
     CURRENT_SETTINGS_SCHEMA_VERSION
@@ -1407,6 +1407,19 @@ pub(crate) fn apply_settings_migrations(
         updated = true;
     }
 
+    if stored_schema_version < 3 {
+        // `minimum_key_time` used to be exposed as a slider whose maximum was
+        // 2.0 s. The slider is gone, but stores written on that build can still
+        // hold `2.0`, which would silently discard every normal hold. Migrate
+        // only that exact legacy maximum, and only once (schema < 3); every
+        // other stored value is preserved exactly.
+        if (settings.minimum_key_time - 2.0).abs() < f64::EPSILON {
+            settings.minimum_key_time = default_minimum_key_time();
+        }
+        settings.settings_schema_version = CURRENT_SETTINGS_SCHEMA_VERSION;
+        updated = true;
+    }
+
     // One-time overlay migration (only while the new key is absent): the retired
     // overlay_position `none` meant "hide the overlay" → OverlayStyle::None; any
     // other position had it visible → Live. The position enum no longer has a
@@ -1511,20 +1524,83 @@ mod tests {
         assert!(settings.bindings.is_empty());
     }
 
-    /// The double-tap lock must work out of the box for a printable chord:
-    /// a natural double tap is ~70-120ms per tap, so a 0.2s floor made every
-    /// tap ineligible. Fresh installs get `0.0`; the floor is modifier-only
-    /// in the coordinator regardless. Existing stores keep their stored
-    /// value (no schema bump — the default only fills a missing key).
+    /// Fresh installs get the 0.2s accidental-tap floor. A stored value is
+    /// never rewritten by the default — every existing install keeps what it
+    /// had — and the user can change it in Settings at any time.
     #[test]
-    fn minimum_key_time_defaults_to_zero() {
-        assert_eq!(get_default_settings().minimum_key_time, 0.0);
+    fn minimum_key_time_defaults_to_0_2() {
+        assert_eq!(get_default_settings().minimum_key_time, 0.2);
         let from_empty: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(from_empty.minimum_key_time, 0.0);
-        // A stored value is never rewritten by the default.
+        assert_eq!(from_empty.minimum_key_time, 0.2);
+        // A stored value is honored as-is.
         let stored: AppSettings =
-            serde_json::from_value(serde_json::json!({ "minimum_key_time": 0.2 })).unwrap();
-        assert_eq!(stored.minimum_key_time, 0.2);
+            serde_json::from_value(serde_json::json!({ "minimum_key_time": 0.5 })).unwrap();
+        assert_eq!(stored.minimum_key_time, 0.5);
+        let old_default: AppSettings =
+            serde_json::from_value(serde_json::json!({ "minimum_key_time": 0.0 })).unwrap();
+        assert_eq!(old_default.minimum_key_time, 0.0);
+    }
+
+    /// The legacy slider maximum (2.0 s) is a hidden trap: it silently
+    /// discards every normal hold. It is rewritten once for stores from a
+    /// pre-v3 schema, and never again.
+    #[test]
+    fn schema_v3_migrates_legacy_minimum_key_time_maximum() {
+        for schema in [0, 1, 2] {
+            let mut settings = get_default_settings();
+            settings.minimum_key_time = 2.0;
+            let raw = serde_json::json!({
+                "settings_schema_version": schema,
+                "minimum_key_time": 2.0
+            });
+
+            assert!(
+                apply_settings_migrations(&mut settings, &raw),
+                "schema {schema} must migrate"
+            );
+            assert_eq!(
+                settings.minimum_key_time, 0.2,
+                "the legacy 2.0 maximum becomes the 0.2 default"
+            );
+            assert_eq!(settings.settings_schema_version, 3);
+        }
+    }
+
+    /// Every value other than the exact legacy maximum is preserved exactly.
+    #[test]
+    fn schema_v3_migration_preserves_other_minimum_key_times() {
+        for value in [0.0, 0.1, 0.5, 1.9, 2.1] {
+            let mut settings = get_default_settings();
+            settings.minimum_key_time = value;
+            let raw = serde_json::json!({
+                "settings_schema_version": 2,
+                "minimum_key_time": value
+            });
+
+            assert!(apply_settings_migrations(&mut settings, &raw));
+            assert_eq!(
+                settings.minimum_key_time, value,
+                "schema v3 must not rewrite {value}"
+            );
+        }
+    }
+
+    /// A store already stamped schema 3 keeps 2.0: the migration is one-time
+    /// and must not fight a deliberate (or future) value.
+    #[test]
+    fn schema_v3_does_not_rewrite_a_2_0_from_schema_3() {
+        let mut settings = get_default_settings();
+        settings.minimum_key_time = 2.0;
+        let raw = serde_json::json!({
+            "settings_schema_version": 3,
+            "minimum_key_time": 2.0,
+            "onboarding_completed": true,
+            "whats_new_last_seen_version": "",
+            "overlay_style": "live"
+        });
+
+        apply_settings_migrations(&mut settings, &raw);
+        assert_eq!(settings.minimum_key_time, 2.0);
     }
 
     /// Frozen snapshot of a real v0.9.0-era settings store, as written to

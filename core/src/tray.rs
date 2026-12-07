@@ -5,7 +5,7 @@ use crate::settings;
 use crate::tray_i18n::get_tray_translations;
 use log::{debug, error, info, warn};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIcon;
@@ -124,7 +124,48 @@ pub fn get_icon_path(theme: AppTheme, state: TrayIconState, warning: bool) -> &'
     }
 }
 
+/// Request a tray icon/menu update without blocking the caller.
+///
+/// Tauri's tray setters marshal to the main thread; if the main thread is
+/// stuck (e.g. an unresponsive app or a slow compositor) a synchronous call
+/// would wedge whichever thread made it — historically the transcription
+/// coordinator. Updates are queued to a dedicated worker that coalesces any
+/// backlog to the newest state before applying it, so neither the hotkey
+/// decision loop nor the executor can ever block on the tray.
 pub fn change_tray_icon(app: &AppHandle, icon: TrayIconState) {
+    // Keep the state bookkeeping synchronous so menu builders and
+    // `refresh_tray_icon` read the latest intent immediately; only the actual
+    // icon/menu work is deferred to the worker.
+    app.state::<CurrentTrayIconState>().set(icon);
+    let worker = tray_worker();
+    if worker.send((app.clone(), icon)).is_err() {
+        // The worker thread is gone: fall back to a best-effort inline update
+        // rather than silently dropping the state change.
+        change_tray_icon_sync(app, icon);
+    }
+}
+
+fn tray_worker() -> &'static mpsc::Sender<(AppHandle, TrayIconState)> {
+    static WORKER: OnceLock<mpsc::Sender<(AppHandle, TrayIconState)>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(AppHandle, TrayIconState)>();
+        let _ = std::thread::Builder::new()
+            .name("voxix-tray".into())
+            .spawn(move || {
+                while let Ok((app, mut icon)) = rx.recv() {
+                    // Coalesce a backlog: only the latest requested state
+                    // matters by the time the main thread is reachable again.
+                    while let Ok((_, newer)) = rx.try_recv() {
+                        icon = newer;
+                    }
+                    change_tray_icon_sync(&app, icon);
+                }
+            });
+        tx
+    })
+}
+
+fn change_tray_icon_sync(app: &AppHandle, icon: TrayIconState) {
     // No tray managed (e.g. host without a system tray): keep the icon-state
     // bookkeeping so the rest of the app behaves, but skip tray-only work.
     let tray = match app.try_state::<TrayIcon>() {

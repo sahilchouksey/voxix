@@ -109,7 +109,13 @@ impl RdevBackend {
                                 binding_id
                             );
                             fired_bindings.remove(binding_id);
-                            handle_shortcut_event(&app, binding_id, mod_name, false);
+                            handle_shortcut_event(
+                                &app,
+                                binding_id,
+                                mod_name,
+                                false,
+                                std::time::Instant::now(),
+                            );
                         }
                     }
                 } else {
@@ -121,7 +127,13 @@ impl RdevBackend {
                         if *mod_name == modifier && !fired_bindings.contains(binding_id) {
                             debug!("rdev: modifier pressed, dispatching {} press", binding_id);
                             fired_bindings.insert(binding_id.clone());
-                            handle_shortcut_event(&app, binding_id, mod_name, true);
+                            handle_shortcut_event(
+                                &app,
+                                binding_id,
+                                mod_name,
+                                true,
+                                std::time::Instant::now(),
+                            );
                         }
                     }
                 }

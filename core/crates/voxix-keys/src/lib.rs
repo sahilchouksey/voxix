@@ -32,9 +32,16 @@
 //!
 //!     println!("Registered hotkeys: {:?}, {:?}", id, id2);
 //!
-//!     // Wait for hotkey events
+//!     // Wait for hotkey and other-key events
 //!     while let Ok(event) = manager.recv() {
-//!         println!("Hotkey triggered: {:?}", event.id);
+//!         match event {
+//!             voxix_keys::ManagerEvent::Hotkey(hotkey) => {
+//!                 println!("Hotkey triggered: {:?}", hotkey.id);
+//!             }
+//!             voxix_keys::ManagerEvent::OtherKey { .. } => {
+//!                 println!("A non-hotkey key was pressed");
+//!             }
+//!         }
 //!     }
 //!
 //!     Ok(())
@@ -142,7 +149,7 @@ mod types;
 
 pub use error::{Error, Result};
 pub use listener::{BlockingHotkeys, KeyboardListener};
-pub use manager::HotkeyManager;
+pub use manager::{HotkeyManager, ManagerEvent};
 pub use types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, Key, KeyEvent, Modifiers};
 
 #[cfg(target_os = "macos")]

@@ -42,7 +42,7 @@
       "files": {},
       "hardenedRuntime": true,
       "minimumSystemVersion": "10.15",
-      "signingIdentity": "Apple Development: Sahil Chouksey (HPVQTBS635)",
+      "signingIdentity": "-",
       "entitlements": "Entitlements.plist"
     },
     "linux": {

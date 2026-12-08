@@ -75,6 +75,11 @@ const MICROPHONE_PERMISSION_MESSAGE: &str =
 /// run, so holding or re-pressing the transcribe binding doesn't stack windows.
 static MICROPHONE_SETTINGS_OPENED: AtomicBool = AtomicBool::new(false);
 
+/// Ensures the System Settings Accessibility pane is opened at most once per
+/// app run (paste pre-flight refusal), so repeated paste failures don't stack
+/// windows — mirrors the microphone settings-open guard.
+static MACOS_ACCESSIBILITY_SETTINGS_OPENED: AtomicBool = AtomicBool::new(false);
+
 /// Gate the recording flow on macOS microphone permission. Returns `true` when
 /// capture may proceed (non-macOS, or the app is authorized). Otherwise fires
 /// the system prompt when the status is undetermined, shows an actionable pill,
@@ -1004,6 +1009,20 @@ impl ShortcutAction for TranscribeAction {
                                         Err(e) => {
                                             paste_failed = true;
                                             error!("Failed to paste transcription: {}", e);
+                                            #[cfg(target_os = "macos")]
+                                            {
+                                                if e == crate::clipboard::MACOS_POST_EVENT_REFUSED
+                                                    && !MACOS_ACCESSIBILITY_SETTINGS_OPENED
+                                                        .swap(true, Ordering::SeqCst)
+                                                {
+                                                    if let Err(err) = std::process::Command::new("open")
+                                                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                                                        .output()
+                                                    {
+                                                        error!("Failed to open the Accessibility System Settings pane: {}", err);
+                                                    }
+                                                }
+                                            }
                                             let message = if e == crate::clipboard::ENIGO_UNAVAILABLE {
                                                 "Accessibility permission is missing, so voxix could not paste. The transcription was copied to your clipboard — grant voxix permission in System Settings → Privacy & Security → Accessibility, or press Cmd+V to paste it manually.".to_string()
                                             } else {

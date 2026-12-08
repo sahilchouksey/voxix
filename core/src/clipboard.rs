@@ -36,14 +36,17 @@ fn lock_enigo(state: &EnigoState) -> Result<std::sync::MutexGuard<'_, Enigo>, St
 /// this to keep the transcription on the clipboard instead of restoring over it.
 pub(crate) const ENIGO_UNAVAILABLE: &str = "Enigo is not initialized";
 
-/// macOS keystroke-posting refusal, raised BEFORE anything touches the
-/// clipboard: macOS 27.3+ silently drops ⌘V from a process without the
-/// posting grant, which would otherwise look like a paste that landed while
-/// the clipboard was already clobbered (refuse-before-clipboard ordering,
-/// src/paste/macos.rs:276-283, :44-52). The transcript never reaches the
-/// pasteboard, so the refusal says exactly that. Emitted with the
-/// "refused:" tag so the UI shows it sticky (item 11).
-pub(crate) const MACOS_POST_EVENT_REFUSED: &str = "macOS isn't letting voxix paste. Grant voxix the keystroke-posting permission in System Settings → Privacy & Security, then restart voxix. The transcription was not copied to the clipboard.";
+/// macOS Accessibility paste refusal, raised BEFORE anything touches the
+/// clipboard: paste through enigo delivers keystrokes with `CGEventPost`, which
+/// on macOS requires the **Accessibility** grant — the exact surface
+/// `AXIsProcessTrusted()` reads. The earlier `IOHIDCheckAccess(PostEvent)`
+/// preflight did not map cleanly to Accessibility on macOS 26 and could refuse
+/// even when Accessibility was granted, blocking every paste. Refuse before the
+/// clipboard is touched so the transcript never reaches the pasteboard and the
+/// refusal says exactly that (refuse-before-clipboard ordering,
+/// src/paste/macos.rs:276-283, :44-52). Emitted with the "refused:" tag so the
+/// UI shows it sticky (item 11).
+pub(crate) const MACOS_POST_EVENT_REFUSED: &str = "Grant VoxiX Accessibility permission in System Settings → Privacy & Security → Accessibility, then restart VoxiX. The transcription was not copied to the clipboard.";
 
 /// Makes sure the managed Enigo state exists. The frontend initializes Enigo
 /// once at mount; if that failed (e.g. the Accessibility permission had not been
@@ -114,19 +117,26 @@ fn read_back_trusted(current: &Result<String, ()>) -> bool {
 }
 
 /// Refusal decision for the macOS paste pre-flight (reference
-/// ensure_keystroke_access pattern, src/paste/macos.rs:276-283 + :517-523):/// only an explicit Denied refuses. NotDetermined must never block — a stale
-/// or missing read would otherwise gate every paste; the reference applies the same
-/// rule (below the 27.3 split nothing changes). Granted passes. Returns the
-/// refusal text when the paste must not touch the clipboard.
+/// ensure_keystroke_access pattern, src/paste/macos.rs:276-283 + :517-523).
+/// Paste through enigo delivers keystrokes with `CGEventPost`, which on macOS
+/// requires the **Accessibility** grant — the exact surface
+/// `AXIsProcessTrusted()` reads. The earlier `IOHIDCheckAccess(PostEvent)`
+/// preflight did not map cleanly to Accessibility on macOS 26 and could refuse
+/// even when Accessibility was granted, blocking every paste.
+/// `AXIsProcessTrusted` cannot distinguish denied from not-determined, so both
+/// mean "not granted" here; only Granted passes. Returns the refusal text when
+/// the paste must not touch the clipboard.
 #[cfg(target_os = "macos")]
 fn keystroke_preflight_refusal(
-    event_posting: crate::macos_permissions::MacosGrant,
+    accessibility: crate::macos_permissions::MacosGrant,
 ) -> Option<String> {
-    match event_posting {
-        crate::macos_permissions::MacosGrant::Denied => Some(MACOS_POST_EVENT_REFUSED.to_string()),
-        crate::macos_permissions::MacosGrant::Granted => None,
-        crate::macos_permissions::MacosGrant::NotDetermined => None,
+    // Only an explicitly Granted Accessibility passes; a missing grant
+    // (Denied or NotDetermined) refuses before the clipboard is touched.
+    // The transcript is preserved until delivery is actually possible.
+    if accessibility == crate::macos_permissions::MacosGrant::Granted {
+        return None;
     }
+    Some(MACOS_POST_EVENT_REFUSED.to_string())
 }
 
 /// Actionable failure text: the transcript is on the clipboard, the chord
@@ -1489,13 +1499,14 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert => {
             // macOS pre-flight (the reference ensure_keystroke_access ordering,
             // src/paste/macos.rs:281): refuse BEFORE the clipboard is
-            // touched, so a posting-permission refusal never leaves the
+            // touched, so a paste-permission refusal never leaves the
             // transcript on the pasteboard nor clobbers the user's content.
-            // Only an explicit Denied refuses; NotDetermined passes (a stale
-            // preflight must not block, the reference :517-523).
+            // CGEventPost delivery requires Accessibility - the surface
+            // AXIsProcessTrusted() reads - so the preflight gates on the
+            // accessibility grant, not on an IOKit posting read.
             #[cfg(target_os = "macos")]
             if let Some(refusal) = keystroke_preflight_refusal(
-                crate::macos_permissions::macos_permission_status().event_posting,
+                crate::macos_permissions::macos_permission_status().accessibility,
             ) {
                 return Err(refusal);
             }
@@ -1953,27 +1964,33 @@ mod tests {
     // macOS keystroke pre-flight trichotomy (the reference ensure_keystroke_access)
     // ==================================================================
 
-    /// Only an explicit Denied refuses; a stale NotDetermined must never
-    /// block a paste (the reference :517-523) and Granted passes.
+    /// Only an explicitly Granted Accessibility passes; a missing grant
+    /// (Denied or NotDetermined, which AXIsProcessTrusted cannot tell apart)
+    /// refuses: CGEventPost paste cannot be delivered without it.
     #[cfg(target_os = "macos")]
     #[test]
-    fn keystroke_preflight_refuses_only_on_denied() {
+    fn keystroke_preflight_refuses_when_accessibility_missing() {
         use crate::macos_permissions::MacosGrant;
+        assert_eq!(keystroke_preflight_refusal(MacosGrant::Granted), None);
         assert_eq!(
             keystroke_preflight_refusal(MacosGrant::Denied),
             Some(MACOS_POST_EVENT_REFUSED.to_string())
         );
-        assert_eq!(keystroke_preflight_refusal(MacosGrant::Granted), None);
-        assert_eq!(keystroke_preflight_refusal(MacosGrant::NotDetermined), None);
+        assert_eq!(
+            keystroke_preflight_refusal(MacosGrant::NotDetermined),
+            Some(MACOS_POST_EVENT_REFUSED.to_string())
+        );
     }
 
     /// The refusal text must say the clipboard was never touched — the whole
     /// point of refusing before the write (reference ordering, :281).
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_refusal_names_settings_and_says_clipboard_untouched() {
+    fn macos_refusal_names_accessibility_and_says_clipboard_untouched() {
+        assert!(MACOS_POST_EVENT_REFUSED.contains("Accessibility"));
         assert!(MACOS_POST_EVENT_REFUSED.contains("Privacy & Security"));
         assert!(MACOS_POST_EVENT_REFUSED.contains("not copied to the clipboard"));
+        assert!(!MACOS_POST_EVENT_REFUSED.contains("keystroke-posting"));
     }
 
     // ==================================================================

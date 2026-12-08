@@ -1056,7 +1056,9 @@ impl ShortcutAction for TranscribeAction {
                                             // shown), "kept:" = transcript preserved
                                             // on the clipboard (warning-grade), plain
                                             // = the historical shape.
-                                            let tagged = if message == crate::clipboard::MACOS_POST_EVENT_REFUSED {
+                                            let tagged = if message == crate::clipboard::MACOS_POST_EVENT_REFUSED
+                                                || message.contains("Secure Input is active")
+                                            {
                                                 format!("refused:{message}")
                                             } else if message.contains("Copied to clipboard — press") {
                                                 format!("kept:{message}")

@@ -48,6 +48,15 @@ pub(crate) const ENIGO_UNAVAILABLE: &str = "Enigo is not initialized";
 /// UI shows it sticky (item 11).
 pub(crate) const MACOS_POST_EVENT_REFUSED: &str = "Grant VoxiX Accessibility permission in System Settings → Privacy & Security → Accessibility, then restart VoxiX. The transcription was not copied to the clipboard.";
 
+/// macOS Secure Input paste refusal, raised BEFORE the paste chord is sent
+/// (ordering mirrors the Accessibility preflight above). While Secure Event
+/// Input is active the target (e.g. a password field) swallows the
+/// CGEventPost-injected paste chord, so the paste would land nowhere while the
+/// app still reported success. Refuse honestly before sending; the transcript
+/// written by the caller stays on the clipboard (no restore runs on refusal).
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_SECURE_INPUT_PASTE_REFUSED: &str = "Secure Input is active in the frontmost app; voxix will not send the paste chord while secure keyboard entry is enabled. The transcription was kept on the clipboard — it can be pasted manually once Secure Input is disabled.";
+
 /// Makes sure the managed Enigo state exists. The frontend initializes Enigo
 /// once at mount; if that failed (e.g. the Accessibility permission had not been
 /// granted yet) a later grant would otherwise only take effect after an app
@@ -139,6 +148,17 @@ fn keystroke_preflight_refusal(
     Some(MACOS_POST_EVENT_REFUSED.to_string())
 }
 
+/// Human label of the manual-paste shortcut for a paste method, used in
+/// user-facing "press X to paste" guidance (Ctrl+V / Ctrl+Shift+V /
+/// Shift+Insert).
+fn paste_shortcut_label(paste_method: &PasteMethod) -> &'static str {
+    match paste_method {
+        PasteMethod::CtrlShiftV => "Ctrl+Shift+V",
+        PasteMethod::ShiftInsert => "Shift+Insert",
+        _ => "Ctrl+V",
+    }
+}
+
 /// Actionable failure text: the transcript is on the clipboard, the chord
 /// didn't land, say both (transcript-preserved semantics).
 fn chord_failure_message(paste_method: &PasteMethod, err: &str) -> String {
@@ -148,11 +168,7 @@ fn chord_failure_message(paste_method: &PasteMethod, err: &str) -> String {
     if err == ENIGO_UNAVAILABLE {
         return err.to_string();
     }
-    let shortcut = match paste_method {
-        PasteMethod::CtrlShiftV => "Ctrl+Shift+V",
-        PasteMethod::ShiftInsert => "Shift+Insert",
-        _ => "Ctrl+V",
-    };
+    let shortcut = paste_shortcut_label(paste_method);
     // Install hint for wtype-chord failures, reference copied_only shape adapted
     // to voxix's tool set: the reference names portal + wtype; voxix
     // covers the same delivery space with dotool/ydotool as the uinput
@@ -340,6 +356,16 @@ fn paste_via_clipboard(
     // copied_only semantics, src/linux/paste.rs:336-350 + state.clear_pending()
     // at :679-682): a restore would clobber the only copy of the user's
     // words. The error is returned immediately; no restore runs.
+    #[cfg(target_os = "macos")]
+    if crate::secure_input::is_enabled_now() {
+        // While Secure Event Input is active the target (e.g. a password
+        // field) swallows CGEventPost-injected chords, so the paste would land
+        // nowhere yet still report success. Refuse honestly before sending;
+        // the transcript written above stays on the clipboard (no restore
+        // runs on this path).
+        log::warn!("Paste refused: secure input is active; transcription kept on clipboard");
+        return Err(MACOS_SECURE_INPUT_PASTE_REFUSED.to_string());
+    }
     let chord_result = send_paste_chord(app_handle, paste_method);
 
     // If no input backend exists, do NOT restore: the transcription is still on
@@ -349,6 +375,23 @@ fn paste_via_clipboard(
     if let Err(e) = &chord_result {
         log::warn!("Paste chord failed ({e}); keeping transcription on clipboard");
         return chord_result;
+    }
+
+    // Report the chord outcome. Exit 0 from a chord tool proves the tool ran,
+    // not that the target pasted: a clipboard chord has no read-back, so
+    // delivery is unverifiable and is logged (once loudly) instead of being
+    // claimed as success. The restore below still runs for that common case,
+    // preserving the user's clipboard.
+    match classify_paste_outcome(false, &chord_result) {
+        PasteOutcome::Failed(e) => return Err(e),
+        PasteOutcome::Unverified => {
+            info!(
+                "Paste chord sent via {:?}; delivery not verified",
+                paste_method
+            );
+            warn_unverified_paste_once();
+        }
+        PasteOutcome::Delivered => {}
     }
 
     #[cfg(target_os = "linux")]
@@ -454,20 +497,6 @@ fn paste_via_clipboard(
         }
     }
 
-    // Report the chord outcome only after restore has run. Exit 0 from a
-    // chord tool proves the tool ran, not that the target pasted — say so
-    // instead of claiming success.
-    match classify_paste_outcome(false, &chord_result) {
-        PasteOutcome::Failed(e) => return Err(e),
-        PasteOutcome::Unverified => {
-            info!(
-                "Paste chord sent via {:?}; delivery not verified",
-                paste_method
-            );
-            warn_unverified_paste_once();
-        }
-        PasteOutcome::Delivered => {}
-    }
     chord_result
 }
 
@@ -1746,6 +1775,36 @@ mod tests {
             chord_failure_message(&PasteMethod::CtrlV, ENIGO_UNAVAILABLE),
             ENIGO_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn paste_shortcut_label_names_the_configured_chord() {
+        assert_eq!(paste_shortcut_label(&PasteMethod::CtrlV), "Ctrl+V");
+        assert_eq!(
+            paste_shortcut_label(&PasteMethod::CtrlShiftV),
+            "Ctrl+Shift+V"
+        );
+        assert_eq!(
+            paste_shortcut_label(&PasteMethod::ShiftInsert),
+            "Shift+Insert"
+        );
+        assert_eq!(paste_shortcut_label(&PasteMethod::Direct), "Ctrl+V");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn secure_input_refusal_names_the_cause_and_keeps_transcript() {
+        assert!(
+            MACOS_SECURE_INPUT_PASTE_REFUSED.contains("Secure Input"),
+            "{:?}",
+            MACOS_SECURE_INPUT_PASTE_REFUSED
+        );
+        assert!(
+            MACOS_SECURE_INPUT_PASTE_REFUSED.contains("kept on the clipboard"),
+            "{:?}",
+            MACOS_SECURE_INPUT_PASTE_REFUSED
+        );
+        assert!(!MACOS_SECURE_INPUT_PASTE_REFUSED.is_empty());
     }
 
     #[test]

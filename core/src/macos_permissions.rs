@@ -6,15 +6,10 @@
 //! shortcut with no error (VoiceInk #735 class). Paste (`CGEventPost`/enigo)
 //! needs Accessibility and fails silently without it.
 //!
-//! All detection is direct FFI, no new dependency (the FFI shape is the one
-//! documented by tauri-plugin-macos-input-monitor / tauri-plugin-key-intercept
-//! and the objc2-io-kit bindings generated from Apple's headers):
-//!
-//! - `AXIsProcessTrustedWithOptions` (ApplicationServices) with
-//!   `kAXTrustedCheckOptionPrompt = false` — a status read must never prompt.
-//! - `IOHIDCheckAccess` (IOKit) with `kIOHIDRequestTypeListenEvent` (1) /
-//!   `kIOHIDRequestTypePostEvent` (0); returns `kIOHIDAccessTypeGranted` (0),
-//!   `kIOHIDAccessTypeDenied` (1) or `kIOHIDAccessTypeUnknown` (2).
+//! All detection is direct FFI, no new dependency. The trust status read uses
+//! `AXIsProcessTrusted()` (ApplicationServices / HIServices) — it never prompts,
+//! returning `true` only when the process is trusted. The `IOHIDCheckAccess` FFI
+//! read is platform-agnostic and works without CF dictionary construction.
 //!
 //! Compile-gated `#[cfg(target_os = "macos")]`; unit tests cover the pure
 //! parts only. **Not runtime-verified** (no mac machine); the live checklist
@@ -53,7 +48,7 @@ impl MacosGrant {
 /// delivered) instead of guessing.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct MacosPermissionStatus {
-    /// `AXIsProcessTrustedWithOptions` — event-tap creation.
+    /// `AXIsProcessTrusted` — event-tap creation.
     pub accessibility: MacosGrant,
     /// `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` — KeyDown/KeyUp
     /// delivery to the tap.
@@ -72,15 +67,8 @@ pub struct MacosPermissionStatus {
 // FFI (compile-gated; no new dependency — plain extern "C" declarations)
 // ============================================================================
 
-/// `kAXTrustedCheckOptionPrompt` attribute name (AXAttributeConstants.h —
-/// Apple's docs document the key as the string "AXTrustedCheckOptionPrompt").
-#[cfg(target_os = "macos")]
-const K_AX_TRUSTED_CHECK_OPTION_PROMPT: &str = "AXTrustedCheckOptionPrompt";
-
 #[cfg(target_os = "macos")]
 mod ffi {
-    use std::ffi::{c_char, c_void};
-
     // `kIOHIDRequestType*` (IOKit/hidsystem/IOHIDLib.h, per the objc2-io-kit
     // bindings generated from Apple's headers).
     /// `kIOHIDRequestTypePostEvent` — `CGEventPost` (enigo paste).
@@ -98,73 +86,31 @@ mod ffi {
         fn IOHIDCheckAccess(request_type: u32) -> u32;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFStringCreateWithCString(
-            alloc: *const c_void,
-            c_str: *const c_char,
-            encoding: u32,
-        ) -> *mut c_void;
-        fn CFDictionaryCreateMutable(
-            alloc: *const c_void,
-            capacity: isize,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> *mut c_void;
-        fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
-        fn CFRelease(cf: *mut c_void);
-    }
-
-    /// `kCFBooleanFalse` — a CF constant, declared (not defined) here.
-    extern "C" {
-        static kCFBooleanFalse: c_void;
-    }
-
-    /// `kCFStringEncodingUTF8`.
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    /// `kCFAllocatorDefault` is `NULL`.
-    const K_CF_ALLOCATOR_DEFAULT: *const c_void = std::ptr::null();
-
-    /// `AXIsProcessTrustedWithOptions` lives in HIServices, re-exported
-    /// through ApplicationServices — the framework name used everywhere the
-    /// call is bound (axuielement's ffi module declares the same).
+    /// `AXIsProcessTrusted` lives in HIServices, re-exported through
+    /// ApplicationServices — the framework name used everywhere the call is
+    /// bound (axuielement's ffi module and this repo's `voxix-keys` declare
+    /// the same). The optionless form is the documented prompt-free status
+    /// read: it is equivalent to `AXIsProcessTrustedWithOptions` with
+    /// `kAXTrustedCheckOptionPrompt = false`, but it takes no CF objects, so
+    /// there is nothing to construct, retain, or release.
+    ///
+    /// It returns `Boolean` (an `unsigned char`); a C `bool` return is
+    /// ABI-compatible (1 byte: 0 = not trusted, 1 = trusted).
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
-        /// Returns 1 when the process is trusted for accessibility. When
-        /// `prompt` is true the system shows the TCC prompt — a status read
-        /// must always pass false.
-        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        fn AXIsProcessTrusted() -> bool;
     }
 
-    /// Build the `{"AXTrustedCheckOptionPrompt": false}` dictionary and read
-    /// the trust bit. Never prompts.
+    /// Read the accessibility trust bit. Never prompts.
     ///
-    /// # Safety
-    ///
-    /// Raw FFI; every CF object created here is released before return.
+    /// Deliberately does NOT call `AXIsProcessTrustedWithOptions`: that entry
+    /// point requires a correctly typed CF dictionary, and a malformed one
+    /// (NULL key/value callbacks, or `kCFBooleanFalse` stored as the *address
+    /// of the constant* instead of its pointer value) makes HIServices call
+    /// `CFGetTypeID` on a NULL value and SIGSEGV at address 0x8 during app
+    /// launch.
     pub(crate) unsafe fn accessibility_trusted() -> bool {
-        let key = CFStringCreateWithCString(
-            K_CF_ALLOCATOR_DEFAULT,
-            // `concat!` rejects non-literal const paths, so the key string is
-            // spelled here; the parent const documents the Apple name.
-            b"AXTrustedCheckOptionPrompt\0".as_ptr() as *const c_char,
-            K_CF_STRING_ENCODING_UTF8,
-        );
-        let options = CFDictionaryCreateMutable(
-            K_CF_ALLOCATOR_DEFAULT,
-            1,
-            std::ptr::null(), // key callbacks: the key is a CF object we release ourselves
-            std::ptr::null(), // value callbacks
-        );
-        CFDictionarySetValue(
-            options,
-            key as *const c_void,
-            std::ptr::addr_of!(kCFBooleanFalse) as *const c_void,
-        );
-        let trusted = AXIsProcessTrustedWithOptions(options as *const c_void);
-        CFRelease(options);
-        CFRelease(key);
-        trusted
+        AXIsProcessTrusted()
     }
 
     pub(crate) unsafe fn iohid_check_access(request_type: u32) -> u32 {
@@ -176,16 +122,16 @@ mod ffi {
 // Status assembly
 // ============================================================================
 
-/// Read all three permission surfaces. Never prompts (`kAXTrustedCheckOption-
-/// Prompt = false`; `IOHIDCheckAccess` never prompts).
+/// Read all three permission surfaces. Never prompts (`AXIsProcessTrusted`
+/// never prompts; `IOHIDCheckAccess` never prompts).
 #[cfg(target_os = "macos")]
 pub fn macos_permission_status() -> MacosPermissionStatus {
     let accessibility = if unsafe { ffi::accessibility_trusted() } {
         MacosGrant::Granted
     } else {
-        // AXIsProcessTrustedWithOptions cannot distinguish denied from not
-        // determined; the honest surface is not-determined (the TCC panel
-        // shows the real state).
+        // AXIsProcessTrusted() cannot distinguish denied from not determined;
+        // the honest surface is not-determined (the TCC panel shows the real
+        // state).
         MacosGrant::NotDetermined
     };
     let input_monitoring = MacosGrant::from_iohid(unsafe {

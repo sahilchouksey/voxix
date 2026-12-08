@@ -1027,7 +1027,7 @@ export type MacosGrant = "granted" | "denied" | "not_determined"
  */
 export type MacosPermissionStatus = { 
 /**
- * `AXIsProcessTrustedWithOptions` — event-tap creation.
+ * `AXIsProcessTrusted` — event-tap creation.
  */
 accessibility: MacosGrant; 
 /**

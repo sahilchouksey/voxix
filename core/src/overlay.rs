@@ -419,6 +419,12 @@ fn overlay_dimensions(state: &str, error_height: Option<f64>) -> (f64, f64) {
 /// a fresh recording started during the error window is never hidden early.
 static OVERLAY_ERROR_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic generation for the overlay's deferred hide. Any new overlay show
+/// bumps it, cancelling a pending deferred hide, so a hide→show sequence
+/// (recording-failure revert followed by the error pill) cannot be undone by a
+/// stale hide that was scheduled before the show.
+static OVERLAY_HIDE_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// True while the overlay is currently showing the error card. The frontend
 /// reports the measured content size asynchronously; this guard rejects a
 /// late report once a newer non-error state or a hide has replaced the
@@ -477,9 +483,26 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Friendly pill text shown when recording cannot open an audio input
+/// device (hardware missing / unsupported). Summarized verbatim by
+/// `summarize_error` via its dedicated bucket, so it must stay in sync with
+/// the recording-failure mapping in `actions.rs`.
+pub const NO_INPUT_DEVICE_MESSAGE: &str =
+    "No microphone found — connect a microphone and try again.";
+
 /// Map raw backend errors to a short, user-readable line for the overlay pill.
 pub fn summarize_error(err: &str) -> String {
     let lower = err.to_lowercase();
+    // No-input-device / no-microphone hardware errors route before the
+    // microphone permission bucket: they are distinct failure modes, and the
+    // friendly "no microphone" pill must not be rewritten into the
+    // permission/settings-path text.
+    if lower.contains("no input device")
+        || lower.contains("no microphone")
+        || lower.contains("failed to fetch preferred config")
+    {
+        return NO_INPUT_DEVICE_MESSAGE.to_string();
+    }
     // Microphone permission first: the recording gate shows this pill text
     // verbatim, and the bare "permission" bucket below would otherwise miss
     // the actionable System Settings instructions.
@@ -1161,6 +1184,10 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, error_height: Option<
 }
 
 fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, error_height: Option<f64>) {
+    // Any new overlay show cancels a pending deferred hide from an earlier hide
+    // (e.g. recording-failure hide→show error pill) so the stale timer cannot
+    // hide the overlay we are about to show.
+    OVERLAY_HIDE_GEN.fetch_add(1, Ordering::SeqCst);
     // Any non-error state invalidates a pending error auto-hide.
     if state != "error" {
         OVERLAY_ERROR_GEN.fetch_add(1, Ordering::SeqCst);
@@ -1491,6 +1518,9 @@ fn update_overlay_position_on_main(app_handle: &AppHandle) {
 
 /// Hides the recording overlay window with fade-out animation
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    // Capture this hide's generation; the deferred hide below must not fire if
+    // a newer show has since re-shown the overlay (hide→show error pill).
+    let hide_gen = OVERLAY_HIDE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     // A hidden overlay is no longer in error mode; reject any late
     // content-size reports from the fading-out webview.
     OVERLAY_ERROR_ACTIVE.store(false, Ordering::SeqCst);
@@ -1503,7 +1533,9 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
         let window_clone = overlay_window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = window_clone.hide();
+            if OVERLAY_HIDE_GEN.load(Ordering::SeqCst) == hide_gen {
+                let _ = window_clone.hide();
+            }
         });
     }
 }
@@ -1661,6 +1693,29 @@ mod tests {
         assert_eq!(
             summarize_error("microphone permission denied"),
             "Microphone access needed — enable voxix in System Settings → Privacy & Security → Microphone"
+        );
+    }
+
+    #[test]
+    fn summarize_error_reports_missing_microphone_before_microphone_permission() {
+        // No-input-device errors must map to the friendly "no microphone"
+        // pill, not to the permission/settings-path text (checked before the
+        // microphone bucket).
+        assert_eq!(
+            summarize_error("No microphone found — connect a microphone and try again."),
+            "No microphone found — connect a microphone and try again."
+        );
+        assert_eq!(
+            summarize_error("No input device found"),
+            "No microphone found — connect a microphone and try again."
+        );
+        // The macOS coreaudio preferred-config failure classifies as a missing
+        // input device and must not surface the raw backend error text.
+        assert_eq!(
+            summarize_error(
+                "Failed to fetch preferred config: A backend-specific error has occurred: An unknown error unknown to the coreaudio-rs API occurred"
+            ),
+            "No microphone found — connect a microphone and try again."
         );
     }
 

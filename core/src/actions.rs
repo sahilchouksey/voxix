@@ -118,6 +118,18 @@ fn ensure_microphone_permission(app: &AppHandle) -> bool {
     }
 }
 
+/// Friendly overlay-pill text for a recording-start failure, keyed by the
+/// classified [`RecordingErrorEvent`] `error_type`. Pure (no `AppHandle`) so
+/// the mapping can be unit-tested. The raw backend error still reaches the
+/// toast through the emitted event's `detail`.
+fn recording_error_overlay_message(error_type: &str) -> &'static str {
+    match error_type {
+        "no_input_device" => crate::overlay::NO_INPUT_DEVICE_MESSAGE,
+        "microphone_permission_denied" => MICROPHONE_PERMISSION_MESSAGE,
+        _ => "Recording failed — see the app window for details.",
+    }
+}
+
 // Transcribe Action
 struct TranscribeAction {
     post_process: bool,
@@ -766,6 +778,15 @@ impl ShortcutAction for TranscribeAction {
                 } else {
                     "unknown"
                 };
+                // Surface a friendly, actionable line in the floating overlay
+                // pill right away — without it a recording-start failure was only
+                // visible as a toast in the (usually hidden) Settings window.
+                // Hide first, then show the error: `hide_recording_overlay`
+                // clears the error-active flag, so the error must follow.
+                crate::overlay::show_error_overlay(
+                    app,
+                    recording_error_overlay_message(error_type),
+                );
                 let _ = app.emit(
                     "recording-error",
                     RecordingErrorEvent {
@@ -1196,8 +1217,8 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, is_blank_transcription, should_use_streaming_overlay,
-        strip_think_block,
+        complete_unless_cancelled, is_blank_transcription, recording_error_overlay_message,
+        should_use_streaming_overlay, strip_think_block,
     };
     use crate::settings::OverlayStyle;
     use std::future;
@@ -1217,6 +1238,29 @@ mod tests {
     fn non_blank_transcription_is_kept() {
         assert!(!is_blank_transcription("hello"));
         assert!(!is_blank_transcription("  hello  "));
+    }
+
+    #[test]
+    fn recording_error_overlay_message_names_missing_microphone_for_no_input_device() {
+        assert_eq!(
+            recording_error_overlay_message("no_input_device"),
+            crate::overlay::NO_INPUT_DEVICE_MESSAGE
+        );
+    }
+
+    #[test]
+    fn recording_error_overlay_message_uses_permission_message_for_denial() {
+        assert_eq!(
+            recording_error_overlay_message("microphone_permission_denied"),
+            super::MICROPHONE_PERMISSION_MESSAGE
+        );
+    }
+
+    #[test]
+    fn recording_error_overlay_message_is_generic_but_not_silent_for_unknown() {
+        let message = recording_error_overlay_message("unknown");
+        assert!(!message.trim().is_empty());
+        assert!(!message.contains("coreaudio"));
     }
 
     #[test]

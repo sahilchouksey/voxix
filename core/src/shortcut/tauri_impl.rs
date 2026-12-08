@@ -234,6 +234,22 @@ pub fn register_cancel_shortcut(app: &AppHandle) {
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
             if let Some(cancel_binding) = get_settings(&app_clone).bindings.get("cancel").cloned() {
+                // Idempotent registration: back-to-back recordings can call this
+                // while a previous registration is still live (the stop-time
+                // unregister may not have run yet). Treat "already registered"
+                // as success instead of logging a duplicate-shortcut error.
+                if cancel_binding
+                    .current_binding
+                    .parse::<Shortcut>()
+                    .map(|shortcut| app_clone.global_shortcut().is_registered(shortcut))
+                    .unwrap_or(false)
+                {
+                    debug!(
+                        "Cancel shortcut '{}' is already registered; skipping",
+                        cancel_binding.current_binding
+                    );
+                    return;
+                }
                 if let Err(e) = register_shortcut(&app_clone, cancel_binding) {
                     error!("Failed to register cancel shortcut: {}", e);
                 }

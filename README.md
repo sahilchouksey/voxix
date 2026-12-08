@@ -35,7 +35,7 @@ Coverage at a glance:
 
 ## Installing
 
-Binary releases are built on every release in GitHub Actions for macOS (Apple Silicon and Intel), Linux (x86_64 and arm64 — deb, rpm, AppImage), and Windows (x64 and arm64). Downloads are attached to the releases page: <https://github.com/sahilchouksey/voxix/releases>
+Binary releases are built on every release in GitHub Actions for macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64 — deb, rpm, AppImage). Downloads are attached to the releases page: <https://github.com/sahilchouksey/voxix/releases>
 
 | Platform              | Downloads                   |
 | --------------------- | --------------------------- |
@@ -43,8 +43,6 @@ Binary releases are built on every release in GitHub Actions for macOS (Apple Si
 | macOS (Intel)         | `.dmg`                      |
 | Linux x86_64          | `.deb`, `.rpm`, `.AppImage` |
 | Linux arm64           | `.deb`, `.rpm`, `.AppImage` |
-| Windows x64           | `.msi`, NSIS `.exe`         |
-| Windows arm64         | `.msi`, NSIS `.exe`         |
 
 v0.1.0 is the first release built after the repository went public.
 
@@ -95,19 +93,31 @@ GitHub also records a build-provenance attestation for each artifact. With `gh` 
 gh attestation verify <file> --repo sahilchouksey/voxix
 ```
 
-This proves the artifact was produced by the repository's release workflow. It is a statement about build provenance, not about OS-level trust — Gatekeeper and SmartScreen behave the same either way (see below).
+This proves the artifact was produced by the repository's release workflow. It is a statement about build provenance, not about OS-level trust — Gatekeeper behaves the same either way (see below).
 
 ### macOS
 
-The builds are ad-hoc signed, not signed with an Apple Developer ID, and not notarized. On first launch Gatekeeper will refuse to open voxix. Either right-click the app and choose **Open**, or remove the quarantine flag:
+The macOS builds are signed with a project self-signed certificate and are **not** signed with an Apple Developer ID or notarized. The self-signed certificate keeps the app's code identity stable across updates — Microphone and Accessibility permissions granted once survive future versions — but Gatekeeper still blocks the very first launch, because Apple only automatically trusts Developer ID certificates.
 
-```bash
-xattr -dr com.apple.quarantine /Applications/voxix.app
-```
+**First launch (one time only):**
+
+1. Download the `.dmg` for your Mac — `aarch64` for Apple Silicon, `x64` for Intel — open it, and drag **voxix** into `/Applications`.
+2. Try to open voxix. macOS blocks it with a message that it cannot verify the developer. Open **System Settings → Privacy & Security**, scroll to the bottom, and click **Open Anyway** next to the voxix notice. Authenticate, then confirm **Open** in the final dialog.
+   - On macOS 14 and earlier you can skip System Settings: right-click (or Control-click) the app in Finder and choose **Open → Open**.
+3. If macOS instead says the app "is damaged and can't be opened", the download was quarantined. Clear the flag once in Terminal, then open the app:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/voxix.app
+   ```
+
+After that first successful launch, macOS remembers your choice: later updates open normally, and the permissions you granted stay in place because every release is signed with the same certificate.
+
+> [!NOTE]
+> The certificate is self-signed, so the macOS "verify developer" dialog will always show it as unidentified. That is expected and not a sign of a corrupted download — confirm the file against `SHA256SUMS` if you want certainty.
 
 ### Windows
 
-The Windows artifacts are unsigned in 0.1.0, so SmartScreen will warn on first run. Click **More info**, then **Run anyway**. Signing via SignPath is pending; there is no date for it yet.
+Windows builds are not published at the moment. Build from source (see below) if you need them.
 
 ### Install from source
 

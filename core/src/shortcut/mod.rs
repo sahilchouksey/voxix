@@ -263,6 +263,24 @@ pub(crate) fn backend_binding_is_active_with_confidence(
         );
     }
 
+    backend_binding_is_active_direct(app, binding_id)
+}
+
+/// Backend-native liveness probe: the per-backend check WITHOUT the
+/// sink-manager routing of [`backend_binding_is_active_with_confidence`].
+///
+/// The sink manager's own registrar MUST probe with this form. The checked
+/// manager path asks the backend whether a tracked binding's listener is
+/// live; routing that question back through the sink-manager-aware
+/// dispatcher would re-enter the manager and re-lock its state mutex on the
+/// same thread — a self-deadlock (observed on the first window-focus
+/// `verifyShortcuts` re-verify). The direct probe mirrors
+/// `register_shortcut_unchecked`'s backend routing and never touches the
+/// sink manager.
+pub(crate) fn backend_binding_is_active_direct(
+    app: &AppHandle,
+    binding_id: &str,
+) -> (bool, LivenessConfidence) {
     // Modifier-only bindings are served by voxix-keys when its state
     // exists, rdev otherwise (mirrors `register_shortcut_unchecked`'s
     // routing decision).

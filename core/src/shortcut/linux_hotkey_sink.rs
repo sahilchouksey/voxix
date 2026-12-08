@@ -1893,6 +1893,11 @@ pub(crate) trait ShortcutRegistrar<R: Runtime>: Send + Sync {
     /// right now. Where a backend cannot truly confirm (the rdev passive
     /// listener has no queryable OS handle), the map presence IS the honest
     /// answer: listener thread alive + binding in the map.
+    ///
+    /// Implementations MUST NOT re-enter the sink manager: this probe runs
+    /// from inside the manager's own state handling (possibly while the
+    /// state mutex is held by the caller), so routing through any
+    /// sink-manager-aware API self-deadlocks. Use the backend-direct probe.
     fn is_active(&self, app: &AppHandle<R>, binding_id: &str) -> bool;
 }
 
@@ -1919,7 +1924,12 @@ impl ShortcutRegistrar<tauri::Wry> for BackendRegistrar {
     }
 
     fn is_active(&self, app: &AppHandle<tauri::Wry>, binding_id: &str) -> bool {
-        super::backend_binding_is_active(app, binding_id)
+        // Backend-direct liveness probe (never the sink-manager-aware
+        // dispatcher): the checked manager invokes this from its own state
+        // handling, and the sink-manager branch of the dispatcher re-enters
+        // this same manager → self-deadlock on `SinkState`. See
+        // `backend_binding_is_active_direct`.
+        super::backend_binding_is_active_direct(app, binding_id).0
     }
 }
 
@@ -3183,7 +3193,13 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// nothing" defect, so the backend wins on disagreement.
     pub fn binding_is_active(&self, binding_id: &str) -> bool {
         let state = self.inner.lock().unwrap();
-        self.binding_is_active_locked(&state, binding_id)
+        let tracked = state.active.contains(binding_id);
+        // Probe the backend only after releasing the state guard. The
+        // registrar seam must never be invoked under this lock: a probe that
+        // re-enters the manager would deadlock on the non-reentrant
+        // `SinkState` mutex (the first-focus `verifyShortcuts` freeze).
+        drop(state);
+        tracked && self.registrar.is_active(&self.app, binding_id)
     }
 
     fn binding_is_active_locked(&self, state: &SinkState, binding_id: &str) -> bool {

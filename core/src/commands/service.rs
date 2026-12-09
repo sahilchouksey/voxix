@@ -44,7 +44,15 @@ fn pid_alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    // Reuse the daemon-side probe (tasklist-based) so the GUI and the
+    // discovery document agree on liveness. Returning a blanket `false`
+    // here made every Windows service command treat a live daemon as stale.
+    crate::service::discovery::pid_alive_public(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_alive(_pid: u32) -> bool {
     false
 }
@@ -423,15 +431,25 @@ pub async fn service_start(
     }
 
     let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
-    let mut child = std::process::Command::new(&exe)
-        .arg("serve")
-        .arg("--token-stdout")
-        .arg("always")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn daemon: {e}"))?;
+    let mut child = {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("serve")
+            .arg("--token-stdout")
+            .arg("always")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // The daemon is a background child; never give it a console window
+        // (a debug build is console-subsystem and would otherwise create or
+        // inherit one).
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        cmd.spawn()
+            .map_err(|e| format!("failed to spawn daemon: {e}"))?
+    };
 
     // Pump stdout: capture the first-run token line (`vx_…`), drop the rest.
     if let Some(stdout) = child.stdout.take() {
@@ -526,33 +544,63 @@ pub async fn service_stop(
             ));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Windows has no POSIX SIGTERM, so the graceful-stop ladder cannot
+        // run there. The daemon is normally spawned by this GUI, so terminate
+        // it through the stored child handle (std maps kill() to
+        // TerminateProcess on Windows). The shutdown ladder — owned
+        // discovery removal, model unload — is skipped; the instance lock is
+        // released by process death and the stale document is rejected by the
+        // next start's liveness probe.
+        let mut slot = child_slot.0.lock().map_err(|e| e.to_string())?;
+        if let Some(mut child) = slot.take() {
+            child
+                .kill()
+                .map_err(|e| format!("failed to terminate daemon pid {pid}: {e}"))?;
+            let _ = child.wait();
+            return Ok(ServiceStopResult {
+                stopped: true,
+                pid: Some(pid),
+                detail: "terminated".to_string(),
+            });
+        }
+        return Ok(ServiceStopResult {
+            stopped: false,
+            pid: Some(pid),
+            detail: "not spawned by this gui process".to_string(),
+        });
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         return Err("graceful stop is only implemented on unix".to_string());
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if !pid_alive(pid) {
-            // Reap our child handle if we spawned this daemon.
-            if let Ok(mut slot) = child_slot.0.lock() {
-                if let Some(mut child) = slot.take() {
-                    let _ = child.wait();
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !pid_alive(pid) {
+                // Reap our child handle if we spawned this daemon.
+                if let Ok(mut slot) = child_slot.0.lock() {
+                    if let Some(mut child) = slot.take() {
+                        let _ = child.wait();
+                    }
                 }
+                return Ok(ServiceStopResult {
+                    stopped: true,
+                    pid: Some(pid),
+                    detail: "stopped".to_string(),
+                });
             }
-            return Ok(ServiceStopResult {
-                stopped: true,
-                pid: Some(pid),
-                detail: "stopped".to_string(),
-            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(ServiceStopResult {
+            stopped: false,
+            pid: Some(pid),
+            detail: "timeout".to_string(),
+        })
     }
-    Ok(ServiceStopResult {
-        stopped: false,
-        pid: Some(pid),
-        detail: "timeout".to_string(),
-    })
 }
 
 /// Replace (or clear) the in-memory bearer used by the probes and rotate.

@@ -630,6 +630,13 @@ fn auto_start_service_daemon(app_handle: &AppHandle) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // The daemon is a background child; never give it a console window (a
+    // debug build is console-subsystem and would otherwise create or inherit one).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
 
     // Reset the child's nice level to 0 so the daemon is not penalized for
     // the GUI's scheduling class (SSH sessions may inherit nice 1–9).
@@ -687,6 +694,15 @@ fn auto_start_service_daemon(app_handle: &AppHandle) {
                 }
             }
         });
+    }
+
+    // Keep the child handle so the GUI can stop a daemon it auto-started
+    // (the same stop path service_start uses). The handle is otherwise
+    // dropped here, leaving the stop command with nothing to signal.
+    if let Some(slot) = app_handle.try_state::<commands::service::ServiceDaemonChild>() {
+        if let Ok(mut guard) = slot.0.lock() {
+            *guard = Some(child);
+        }
     }
 
     // Wait (bounded) for the daemon to publish its discovery document.

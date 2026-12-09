@@ -404,7 +404,7 @@ fn flush_pending() {
     if previous.auto_submit && receipt {
         send_auto_submit(&previous);
     }
-    let sequence = *previous.sequence.lock().unwrap();
+    let sequence = *previous.sequence.lock().unwrap_or_else(|e| e.into_inner());
     let still_ours = unsafe { GetClipboardSequenceNumber() } == sequence;
     if still_ours {
         unsafe { settle_clipboard(&previous) };
@@ -416,7 +416,11 @@ fn flush_pending() {
 /// the concealed promise with plain transcript text, so clipboard history and
 /// managers record it and it survives this transaction's window going away.
 unsafe fn settle_clipboard(shared: &WinTxShared) {
-    if !*shared.preserve_transcript.lock().unwrap() {
+    if !*shared
+        .preserve_transcript
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
         restore_snapshot(shared);
         return;
     }
@@ -624,7 +628,7 @@ fn on_timer(_hwnd: HWND, shared: &WinTxShared) {
         send_auto_submit(shared);
     }
 
-    let sequence = *shared.sequence.lock().unwrap();
+    let sequence = *shared.sequence.lock().unwrap_or_else(|e| e.into_inner());
     let still_ours = !ownership_lost && unsafe { GetClipboardSequenceNumber() } == sequence;
     if still_ours {
         unsafe { settle_clipboard(shared) };
@@ -717,8 +721,12 @@ fn pump_thread(shared: Arc<WinTxShared>, ready: Sender<Result<(), String>>) {
                 return;
             }
         };
-        *shared.sequence.lock().unwrap() = sequence;
-        shared.state.lock().unwrap().published_at = Instant::now();
+        *shared.sequence.lock().unwrap_or_else(|e| e.into_inner()) = sequence;
+        shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .published_at = Instant::now();
         if let Ok(mut slot) = PENDING.lock() {
             *slot = Some(shared.clone());
         }
@@ -812,7 +820,7 @@ pub(super) fn run(
     // user's copy, and injecting would paste the wrong thing. The transcript
     // is left on the clipboard only if it actually won ownership; otherwise
     // the error propagates to the caller's kept-transcript handling.
-    let published_sequence = *shared.sequence.lock().unwrap();
+    let published_sequence = *shared.sequence.lock().unwrap_or_else(|e| e.into_inner());
     if unsafe { GetClipboardSequenceNumber() } != published_sequence {
         let message =
             "the clipboard changed while the transcript was being prepared; nothing was pasted";
@@ -820,7 +828,7 @@ pub(super) fn run(
         // The published promise must be torn down so it never renders over
         // the user's newer content; flush marks it cancelled and settles.
         {
-            let mut st = shared.state.lock().unwrap();
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.cancelled = true;
         }
         return Err(message.to_string());
@@ -828,7 +836,11 @@ pub(super) fn run(
 
     // Mark injection *before* sending: enigo holds the chord for ~100ms and a
     // fast target may legitimately read while the chord is still held.
-    shared.state.lock().unwrap().injected_at = Some(Instant::now());
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .injected_at = Some(Instant::now());
     match send_chord(enigo, paste_method) {
         Ok(()) => {
             info!("[reliable-paste] paste chord sent ({paste_method:?})");
@@ -838,8 +850,15 @@ pub(super) fn run(
             // UIPI): nothing was pasted, so the transcript must stay on the
             // clipboard for a manual Ctrl+V instead of the snapshot coming
             // back over it (the reference #2975 semantics, src/windows/paste.rs:596-605).
-            shared.state.lock().unwrap().injection_failed = true;
-            *shared.preserve_transcript.lock().unwrap() = true;
+            shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .injection_failed = true;
+            *shared
+                .preserve_transcript
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = true;
             error!("[reliable-paste] failed to send paste chord: {e}");
             let message = "Windows blocked the paste; the transcription stays on the clipboard. Press Ctrl+V to paste. Security software or an app running as administrator can cause this.";
             let _ = app_handle.emit("paste-error", format!("kept:{message}"));

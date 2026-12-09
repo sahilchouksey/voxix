@@ -40,10 +40,9 @@ Prebuilt binaries are attached to the [releases page](https://github.com/sahilch
 | --------------------- | --------------------------- |
 | macOS (Apple Silicon) | `.dmg`                      |
 | macOS (Intel)         | `.dmg`                      |
+| Windows x64           | `.exe` (NSIS), `.msi`        |
 | Linux x86_64          | `.deb`, `.rpm`, `.AppImage` |
 | Linux arm64           | `.deb`, `.rpm`, `.AppImage` |
-
-Windows builds are not published at the moment; build from source if you need them.
 
 ### Platform support
 
@@ -56,7 +55,7 @@ Windows builds are not published at the moment; build from source if you need th
 | GNOME Wayland 48+                        | Works (one-time consent)                   |
 | GNOME Wayland < 48                       | Fail-closed banner                         |
 | sway / niri / river / labwc / COSMIC      | Passive evdev trigger; compositor bind suggested |
-| Windows 10/11 (x64, ARM)                  | Works in code; untested on real hardware   |
+| Windows 10/11 (x64, ARM)                  | x64 installers published; runtime validation in progress |
 | Gamescope / Steam Deck                   | Roadmap                                    |
 
 Linux text delivery defaults to direct typing (`wtype` / `dotool` / `ydotool` / `kwtype`). GNOME and KDE Wayland need an external typing tool installed; voxix warns rather than failing silently.

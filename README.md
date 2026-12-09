@@ -40,23 +40,23 @@ Prebuilt binaries are attached to the [releases page](https://github.com/sahilch
 | --------------------- | --------------------------- |
 | macOS (Apple Silicon) | `.dmg`                      |
 | macOS (Intel)         | `.dmg`                      |
-| Windows x64           | `.exe` (NSIS), `.msi`        |
+| Windows x64           | `.exe` (NSIS), `.msi`       |
 | Linux x86_64          | `.deb`, `.rpm`, `.AppImage` |
 | Linux arm64           | `.deb`, `.rpm`, `.AppImage` |
 
 ### Platform support
 
-| Environment                              | Status                                     |
-| ---------------------------------------- | ------------------------------------------ |
-| macOS 13+ (Intel & Apple Silicon)         | Works                                      |
-| Linux X11 (GNOME, KDE, XFCE, tiling WMs)  | Works                                      |
-| Hyprland (Wayland)                       | Works                                      |
-| KDE Plasma Wayland                       | Works                                      |
-| GNOME Wayland 48+                        | Works (one-time consent)                   |
-| GNOME Wayland < 48                       | Fail-closed banner                         |
-| sway / niri / river / labwc / COSMIC      | Passive evdev trigger; compositor bind suggested |
-| Windows 10/11 (x64, ARM)                  | x64 installers published; runtime validation in progress |
-| Gamescope / Steam Deck                   | Roadmap                                    |
+| Environment                              | Status                                                   |
+| ---------------------------------------- | -------------------------------------------------------- |
+| macOS 13+ (Intel & Apple Silicon)        | Works                                                    |
+| Linux X11 (GNOME, KDE, XFCE, tiling WMs) | Works                                                    |
+| Hyprland (Wayland)                       | Works                                                    |
+| KDE Plasma Wayland                       | Works                                                    |
+| GNOME Wayland 48+                        | Works (one-time consent)                                 |
+| GNOME Wayland < 48                       | Fail-closed banner                                       |
+| sway / niri / river / labwc / COSMIC     | Passive evdev trigger; compositor bind suggested         |
+| Windows 10/11 (x64, ARM)                 | x64 installers published; runtime validation in progress |
+| Gamescope / Steam Deck                   | Roadmap                                                  |
 
 Linux text delivery defaults to direct typing (`wtype` / `dotool` / `ydotool` / `kwtype`). GNOME and KDE Wayland need an external typing tool installed; voxix warns rather than failing silently.
 
@@ -102,25 +102,25 @@ Platform prerequisites are described in [BUILD.md](BUILD.md).
 
 The `voxix` binary can drive a running instance and run headlessly:
 
-| Flag                     | Description                                     |
-| ------------------------ | ----------------------------------------------- |
-| `--start-hidden`         | Launch without showing the main window          |
-| `--no-tray`              | Disable the system tray icon                    |
-| `--toggle-transcription` | Toggle recording on a running instance          |
+| Flag                     | Description                                      |
+| ------------------------ | ------------------------------------------------ |
+| `--start-hidden`         | Launch without showing the main window           |
+| `--no-tray`              | Disable the system tray icon                     |
+| `--toggle-transcription` | Toggle recording on a running instance           |
 | `--toggle-post-process`  | Toggle transcription with post-processing        |
-| `--cancel`               | Cancel the current operation                    |
-| `--debug`                | Verbose (trace) logging                         |
+| `--cancel`               | Cancel the current operation                     |
+| `--debug`                | Verbose (trace) logging                          |
 | `--transcribe-file FILE` | Transcribe a 16 kHz mono WAV headlessly and exit |
-| `--list-models`          | List available models and exit                  |
-| `--list-devices`         | List transcription compute devices and exit     |
+| `--list-models`          | List available models and exit                   |
+| `--list-devices`         | List transcription compute devices and exit      |
 | `--json`                 | Machine-readable JSON for headless commands      |
-| `--help`                 | Show all flags                                  |
+| `--help`                 | Show all flags                                   |
 
 On Unix, a running instance can also be controlled with signals:
 
-| Signal    | Action                                                                                        |
-| --------- | --------------------------------------------------------------------------------------------- |
-| `SIGUSR2` | Toggle plain recording                                                                        |
+| Signal    | Action                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------ |
+| `SIGUSR2` | Toggle plain recording                                                                                 |
 | `SIGUSR1` | Toggle recording with post-processing (macOS only; on Linux `SIGUSR1` is used internally by WebKitGTK) |
 
 ```bash

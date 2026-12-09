@@ -1,6 +1,6 @@
 [package]
 name = "voxix"
-version = "0.1.1"
+version = "0.1.2"
 description = "voxix speech to text"
 authors = ["Sahil Chouksey"]
 edition = "2021"

@@ -9,12 +9,27 @@ use crate::error::{Error, Result};
 use crate::listener::{BlockingHotkeys, KeyboardListener};
 use crate::types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, KeyEvent};
 
+/// An event emitted by the manager thread.
+///
+/// `Hotkey` is a registered binding changing state. `OtherKey` is a key-down
+/// that matched no registered binding. `modifier` marks a bare modifier press,
+/// which the consumer treats as neutral while a double-tap window is open
+/// (it may be the start of the second tap of a modified chord).
+#[derive(Debug, Clone, Copy)]
+pub enum ManagerEvent {
+    Hotkey(HotkeyEvent),
+    OtherKey { modifier: bool },
+}
+
 /// Internal state shared between the manager and the processing thread
 struct ManagerState {
     hotkeys: HashMap<HotkeyId, Hotkey>,
     next_id: u32,
     /// Track which hotkeys are currently pressed
     pressed_hotkeys: HashSet<HotkeyId>,
+    /// Rate-limit state for the modifier-mismatch diagnostic: (hotkey id, held
+    /// modifier bits) -> last logged instant.
+    mismatch_logged: HashMap<(HotkeyId, u32), std::time::Instant>,
 }
 
 impl ManagerState {
@@ -23,6 +38,7 @@ impl ManagerState {
             hotkeys: HashMap::new(),
             next_id: 0,
             pressed_hotkeys: HashSet::new(),
+            mismatch_logged: HashMap::new(),
         }
     }
 
@@ -49,6 +65,28 @@ impl ManagerState {
                     id,
                     state: HotkeyState::Pressed,
                 });
+            }
+
+            // Diagnostic for suppressed presses: a hotkey whose key matches
+            // but whose modifiers don't means the held modifier state differs
+            // from what the hotkey requires (e.g. a keyd remap or a different
+            // layout). Exact matching is preserved — this only makes the
+            // rejection visible. Rate-limited per (hotkey id, held bits).
+            if results.is_empty() {
+                if let Some(key) = event.key {
+                    let mismatched: Vec<HotkeyId> = self
+                        .hotkeys
+                        .iter()
+                        .filter(|(_, hotkey)| {
+                            hotkey.key == Some(key) && !hotkey.modifiers.matches(event.modifiers)
+                        })
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in mismatched {
+                        let hotkey = self.hotkeys[&id];
+                        self.log_modifier_mismatch(id, &hotkey, event);
+                    }
+                }
             }
         } else {
             // Check for hotkeys that should be released
@@ -79,6 +117,42 @@ impl ManagerState {
 
         results
     }
+
+    /// True when an unmatched key-down is a repeat of a hotkey that is already
+    /// held (X11 autorepeat re-sends the key without a state change).
+    ///
+    /// Such an event belongs to the hotkey's own gesture, not to a different
+    /// key, so the consumer must not treat it as contamination.
+    fn is_held_hotkey_event(&self, event: &KeyEvent) -> bool {
+        if !event.is_key_down {
+            return false;
+        }
+        self.hotkeys.iter().any(|(&id, hotkey)| {
+            self.pressed_hotkeys.contains(&id)
+                && hotkey.key == event.key
+                && hotkey.modifiers.matches(event.modifiers)
+        })
+    }
+
+    /// Emit the rate-limited modifier-mismatch diagnostic for a hotkey whose
+    /// key matched the event but whose modifier requirements did not.
+    fn log_modifier_mismatch(&mut self, id: HotkeyId, hotkey: &Hotkey, event: &KeyEvent) {
+        let rate_key = (id, event.modifiers.bits());
+        let now = std::time::Instant::now();
+        if let Some(last) = self.mismatch_logged.get(&rate_key) {
+            if now.duration_since(*last) < std::time::Duration::from_secs(5) {
+                return;
+            }
+        }
+        self.mismatch_logged.insert(rate_key, now);
+        eprintln!(
+            "voxix-keys: '{}' pressed with held modifiers [{}] while hotkey requires [{}] — \
+             modifier mismatch, hotkey suppressed (keyd remap? different layout?)",
+            event.key.unwrap(),
+            event.modifiers,
+            hotkey.modifiers
+        );
+    }
 }
 
 /// Platform-agnostic Hotkey Manager
@@ -91,7 +165,7 @@ impl ManagerState {
 /// (non-blocked keystrokes are re-injected through it).
 pub struct HotkeyManager {
     state: Arc<Mutex<ManagerState>>,
-    event_receiver: Receiver<HotkeyEvent>,
+    event_receiver: Receiver<ManagerEvent>,
     _thread_handle: Option<JoinHandle<()>>,
     running: Arc<std::sync::atomic::AtomicBool>,
     /// Shared set of hotkeys to block
@@ -133,34 +207,49 @@ impl HotkeyManager {
     /// Note: On Linux, blocking requires write access to `/dev/uinput`
     /// and this fails with an actionable error without it.
     pub fn new_with_blocking() -> Result<Self> {
-        let blocking_hotkeys: BlockingHotkeys = Arc::new(Mutex::new(HashSet::new()));
-        let listener = KeyboardListener::new_with_blocking(blocking_hotkeys.clone())?;
+        // Linux blocking used EVIOCGRAB and could freeze the entire keyboard
+        // (notably with keyd, where Voxix became the sole path for every
+        // keystroke). It is disabled unconditionally; Wayland uses passive
+        // observation plus a compositor key sink instead.
+        #[cfg(target_os = "linux")]
+        {
+            Err(Error::Platform(
+                "blocking mode is disabled on Linux; use passive observation and a compositor key sink"
+                    .to_string(),
+            ))
+        }
 
-        let (tx, rx) = mpsc::channel();
-        let state = Arc::new(Mutex::new(ManagerState::new()));
-        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let blocking_hotkeys: BlockingHotkeys = Arc::new(Mutex::new(HashSet::new()));
+            let listener = KeyboardListener::new_with_blocking(blocking_hotkeys.clone())?;
 
-        let thread_state = Arc::clone(&state);
-        let thread_running = Arc::clone(&running);
+            let (tx, rx) = mpsc::channel();
+            let state = Arc::new(Mutex::new(ManagerState::new()));
+            let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
-        let handle = thread::spawn(move || {
-            Self::event_loop(listener, thread_state, tx, thread_running);
-        });
+            let thread_state = Arc::clone(&state);
+            let thread_running = Arc::clone(&running);
 
-        Ok(Self {
-            state,
-            event_receiver: rx,
-            _thread_handle: Some(handle),
-            running,
-            blocking_hotkeys: Some(blocking_hotkeys),
-        })
+            let handle = thread::spawn(move || {
+                Self::event_loop(listener, thread_state, tx, thread_running);
+            });
+
+            Ok(Self {
+                state,
+                event_receiver: rx,
+                _thread_handle: Some(handle),
+                running,
+                blocking_hotkeys: Some(blocking_hotkeys),
+            })
+        }
     }
 
     /// Event processing loop
     fn event_loop(
         listener: KeyboardListener,
         state: Arc<Mutex<ManagerState>>,
-        sender: Sender<HotkeyEvent>,
+        sender: Sender<ManagerEvent>,
         running: Arc<std::sync::atomic::AtomicBool>,
     ) {
         const RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
@@ -171,10 +260,28 @@ impl HotkeyManager {
                 Ok(key_event) => {
                     if let Ok(mut state) = state.lock() {
                         let hotkey_events = state.process_event(&key_event);
-                        for event in hotkey_events {
-                            if sender.send(event).is_err() {
-                                // Receiver dropped, exit
+                        if hotkey_events.is_empty() {
+                            // No binding matched. A key-down that is not the
+                            // held hotkey's own autorepeat means another key
+                            // was pressed during whatever gesture is in
+                            // progress; the consumer decides whether that
+                            // matters.
+                            if key_event.is_key_down
+                                && !state.is_held_hotkey_event(&key_event)
+                                && sender
+                                    .send(ManagerEvent::OtherKey {
+                                        modifier: key_event.key.is_none(),
+                                    })
+                                    .is_err()
+                            {
                                 return;
+                            }
+                        } else {
+                            for event in hotkey_events {
+                                if sender.send(ManagerEvent::Hotkey(event)).is_err() {
+                                    // Receiver dropped, exit
+                                    return;
+                                }
                             }
                         }
                     }
@@ -251,19 +358,19 @@ impl HotkeyManager {
         state.hotkeys.get(&id).copied()
     }
 
-    /// Blocking receive for hotkey events
+    /// Blocking receive for manager events
     ///
-    /// Blocks until a hotkey event is received or the event loop stops.
-    pub fn recv(&self) -> Result<HotkeyEvent> {
+    /// Blocks until an event is received or the event loop stops.
+    pub fn recv(&self) -> Result<ManagerEvent> {
         self.event_receiver
             .recv()
             .map_err(|_| Error::EventLoopNotRunning)
     }
 
-    /// Non-blocking receive for hotkey events
+    /// Non-blocking receive for manager events
     ///
     /// Returns `Some(event)` if an event is available, `None` otherwise.
-    pub fn try_recv(&self) -> Option<HotkeyEvent> {
+    pub fn try_recv(&self) -> Option<ManagerEvent> {
         match self.event_receiver.try_recv() {
             Ok(event) => Some(event),
             Err(TryRecvError::Empty) => None,
@@ -389,6 +496,86 @@ mod tests {
             // Press again (key repeat) - should not generate another event
             let results = state.process_event(&event);
             assert_eq!(results.len(), 0);
+        }
+
+        /// A held key emits exactly one Press and one Release across a burst
+        /// of synthesized auto-repeat key-downs; no repeat is "another key".
+        #[test]
+        fn autorepeat_burst_emits_one_press_and_one_release() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, Key::K).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            let press = make_key_event(Modifiers::CMD_LEFT, Some(Key::K), true);
+            assert_eq!(state.process_event(&press).len(), 1);
+            for _ in 0..6 {
+                let repeat = make_key_event(Modifiers::CMD_LEFT, Some(Key::K), true);
+                assert!(state.process_event(&repeat).is_empty());
+                assert!(
+                    state.is_held_hotkey_event(&repeat),
+                    "an auto-repeat is the held hotkey, not another key"
+                );
+            }
+
+            let release = make_key_event(Modifiers::CMD_LEFT, Some(Key::K), false);
+            let results = state.process_event(&release);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].state, HotkeyState::Released);
+            assert!(state.process_event(&release).is_empty());
+        }
+
+        #[test]
+        fn held_hotkey_repeat_is_not_another_key() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, Key::K).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            let press = make_key_event(Modifiers::CMD_LEFT, Some(Key::K), true);
+            assert_eq!(state.process_event(&press).len(), 1);
+
+            // X11 autorepeat: another key-down, no state change, so no
+            // hotkey event. It is still the hotkey's own gesture.
+            let repeat = make_key_event(Modifiers::CMD_LEFT, Some(Key::K), true);
+            assert!(state.process_event(&repeat).is_empty());
+            assert!(state.is_held_hotkey_event(&repeat));
+        }
+
+        #[test]
+        fn unrelated_or_unmodified_key_is_another_key() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, Key::K).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+            assert_eq!(
+                state
+                    .process_event(&make_key_event(Modifiers::CMD_LEFT, Some(Key::K), true))
+                    .len(),
+                1
+            );
+
+            // A different key during the hold is another key.
+            assert!(!state.is_held_hotkey_event(&make_key_event(
+                Modifiers::CMD_LEFT,
+                Some(Key::J),
+                true
+            )));
+
+            // The hotkey's own key without its modifiers is typing, not a
+            // repeat of the held binding.
+            assert!(!state.is_held_hotkey_event(&make_key_event(
+                Modifiers::empty(),
+                Some(Key::K),
+                true
+            )));
+
+            // Key-up is never "another key".
+            assert!(!state.is_held_hotkey_event(&make_key_event(
+                Modifiers::CMD_LEFT,
+                Some(Key::K),
+                false
+            )));
         }
 
         #[test]
@@ -627,6 +814,64 @@ mod tests {
             let event = make_key_event(Modifiers::CMD_RIGHT, Some(Key::K), true);
             let results = state.process_event(&event);
             assert_eq!(results.len(), 1);
+        }
+
+        #[test]
+        fn modifier_only_hotkey_ignores_extra_modifier() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            // Cmd+Shift held (e.g. Shift tapped while the Cmd-only hotkey is
+            // armed) — the extra group must not trigger the modifier-only
+            // hotkey.
+            let event = make_modifier_event(
+                Modifiers::CMD_LEFT | Modifiers::SHIFT_LEFT,
+                true,
+                Modifiers::SHIFT_LEFT,
+            );
+            let results = state.process_event(&event);
+
+            assert_eq!(results.len(), 0);
+            assert!(!state.pressed_hotkeys.contains(&id));
+        }
+
+        #[test]
+        fn modifier_only_hotkey_no_refire_while_held() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            let event = make_modifier_event(Modifiers::CMD_LEFT, true, Modifiers::CMD_LEFT);
+            let results = state.process_event(&event);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].state, HotkeyState::Pressed);
+
+            // Same event again (auto-repeat while held) — no second press.
+            let results = state.process_event(&event);
+            assert_eq!(results.len(), 0);
+        }
+
+        #[test]
+        fn modifier_only_unregister_stops_matching() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            let event = make_modifier_event(Modifiers::CMD_LEFT, true, Modifiers::CMD_LEFT);
+            assert_eq!(state.process_event(&event).len(), 1);
+
+            // Manager-level unregister removes the hotkey: the modifier must
+            // no longer match anything.
+            state.hotkeys.remove(&id);
+            state.pressed_hotkeys.clear();
+            let event = make_modifier_event(Modifiers::CMD_LEFT, true, Modifiers::CMD_LEFT);
+            let results = state.process_event(&event);
+
+            assert_eq!(results.len(), 0);
         }
     }
 }

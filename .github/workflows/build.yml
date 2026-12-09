@@ -32,6 +32,10 @@ on:
         required: false
         type: boolean
         default: false
+      sign-macos:
+        required: false
+        type: boolean
+        default: false
       repository:
         required: false
         type: string
@@ -217,29 +221,39 @@ jobs:
         if: ${{ inputs.target != '' && !contains(inputs.target, 'x86_64-unknown-linux-gnu') && !contains(inputs.target, 'aarch64-unknown-linux-gnu') && !contains(inputs.target, 'x86_64-pc-windows-msvc') }}
         run: rustup target add ${{ inputs.target }}
 
-      - name: import Apple Developer Certificate
-        if: contains(inputs.platform, 'macos') && inputs.sign-binaries
+      # Sign macOS builds with a self-signed code-signing certificate. The
+      # certificate is not trusted by Gatekeeper (macOS still warns on first
+      # open), but every build shares the same designated requirement, so
+      # Microphone/Accessibility grants survive updates. Tauri's own
+      # APPLE_CERTIFICATE import only accepts Apple-issued certificates, so
+      # import it here and pass the identity via APPLE_SIGNING_IDENTITY.
+      - name: Import macOS signing certificate
+        id: macos-signing
+        if: contains(inputs.platform, 'macos') && inputs.sign-macos
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
-          echo $APPLE_CERTIFICATE | base64 --decode > certificate.p12
-          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          security set-keychain-settings -t 3600 -u build.keychain
-          security import certificate.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
-          security find-identity -v -p codesigning build.keychain
-
-      - name: verify certificate
-        if: contains(inputs.platform, 'macos') && inputs.sign-binaries
-        run: |
-          CERT_INFO=$(security find-identity -v -p codesigning build.keychain | grep "Developer ID Application")
-          CERT_ID=$(echo "$CERT_INFO" | awk -F'"' '{print $2}')
-          echo "CERT_ID=$CERT_ID" >> $GITHUB_ENV
-          echo "Certificate imported."
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # The self-signed certificate isn't trusted, so `find-identity -v`
+          # reports no valid identity; codesign still accepts it by SHA-1.
+          identity=$(security find-identity -p codesigning "$keychain" | grep -m1 -oE '[0-9A-F]{40}' || true)
+          if [ -z "$identity" ]; then
+            echo "::error::APPLE_CERTIFICATE has no code-signing identity"
+            exit 1
+          fi
+          echo "CERT_ID=$identity" >> "$GITHUB_ENV"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
 
       - name: Patch asset name pattern
         id: patch-release-name
@@ -541,13 +555,14 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_ID: ${{ inputs.sign-binaries && secrets.APPLE_ID || '' }}
-          APPLE_ID_PASSWORD: ${{ inputs.sign-binaries && secrets.APPLE_ID_PASSWORD || '' }}
-          APPLE_PASSWORD: ${{ inputs.sign-binaries && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ inputs.sign-binaries && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_CERTIFICATE: ${{ inputs.sign-binaries && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ inputs.sign-binaries && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ inputs.sign-binaries && env.CERT_ID || '' }}
+          # Notarization requires an Apple Developer ID certificate (the paid
+          # Apple Developer Program), which we don't have — hence the self-signed
+          # certificate. Leave the APPLE_* notarization env vars unset; tauri
+          # skips notarization when the credentials are missing. Do not set them
+          # to empty strings: tauri treats an empty-but-present APPLE_* var as
+          # valid credentials and then fails with "Team ID must be at least 3
+          # characters".
+          APPLE_SIGNING_IDENTITY: ${{ inputs.sign-macos && env.CERT_ID || '' }}
           AZURE_CLIENT_ID: ${{ inputs.sign-binaries && secrets.AZURE_CLIENT_ID || '' }}
           AZURE_CLIENT_SECRET: ${{ inputs.sign-binaries && secrets.AZURE_CLIENT_SECRET || '' }}
           AZURE_TENANT_ID: ${{ inputs.sign-binaries && secrets.AZURE_TENANT_ID || '' }}
@@ -558,12 +573,11 @@ jobs:
           releaseName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseId: ${{ inputs.release-id }}
           assetNamePattern: ${{ steps.patch-release-name.outputs.platform }}
-          # When signing is disabled, skip code signing entirely: the config pins a
-          # macOS signingIdentity (keychain identity that only exists on machines
-          # holding that cert), and an empty APPLE_SIGNING_IDENTITY can't clear it,
-          # so the bundler would fail looking for the identity. --no-sign tells
-          # tauri not to codesign (or notarize) at all.
-          args: ${{ inputs.build-args }}${{ !inputs.sign-binaries && ' --no-sign' || '' }}
+          # When neither Windows nor macOS signing is enabled, skip code signing
+          # entirely. On macOS the config uses the ad-hoc identity ("-"), and CI
+          # overrides it via APPLE_SIGNING_IDENTITY when sign-macos is set.
+          # --no-sign tells tauri not to codesign (or notarize) at all.
+          args: ${{ inputs.build-args }}${{ !(inputs.sign-binaries || inputs.sign-macos) && ' --no-sign' || '' }}
 
       - name: Verify macOS dylib bundling
         if: inputs.target == 'x86_64-apple-darwin'
@@ -585,6 +599,22 @@ jobs:
               echo "OK: $libname"
             fi
           done
+
+      - name: Verify macOS signature
+        if: contains(inputs.platform, 'macos') && inputs.sign-macos
+        shell: bash
+        run: |
+          APP=$(find core/target -name "*.app" -type d | head -1)
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          requirement=$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => //p')
+          echo "Designated requirement: $requirement"
+          # A self-signed certificate is its own root, so the requirement names
+          # `certificate root = H"..."` (developer-ID builds would say `leaf`).
+          expected=$(tr 'A-F' 'a-f' <<< "$CERT_ID")
+          if [[ "$requirement" != *"certificate root = H\"$expected\""* && "$requirement" != *"certificate leaf = H\"$expected\""* ]]; then
+            echo "::error::designated requirement does not name the signing certificate"
+            exit 1
+          fi
 
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')

@@ -28,6 +28,18 @@
   gap: 6px;
 }
 
+/* Error mode: the wrapper's box is exactly what the backend sizes the
+   native window to, so it carries a small transparent gutter around the
+   card and drops the (invisible) recording hint out of layout. The measured
+   wrapper rectangle is reported to Rust and becomes the surface size. */
+.voxix-pill-wrap.error {
+  padding: 8px 10px;
+}
+
+.voxix-pill-wrap.error .voxix-pill-hint {
+  display: none;
+}
+
 .voxix-pill.rec {
   pointer-events: auto;
   cursor: pointer;
@@ -63,6 +75,13 @@
   background: #2a0f0f;
   border-color: rgba(255, 69, 58, 0.45);
   height: auto;
+  /* Width lives here (not inline) so the rendered card is what the
+     backend measures. No width transition: an error is a discrete state
+     change, and animating 56px → 300px would report mid-animation widths
+     that resize the native surface frame-by-frame. The reverse morph
+     (error → recording, via the base rule) keeps the transition. */
+  width: 300px;
+  transition: none;
 }
 
 .voxix-pill-error {

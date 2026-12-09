@@ -26,6 +26,37 @@ pub const BATCH_BODY_CAP: usize = 64 * 1024 * 1024;
 /// Normalized-sample cap: 16,777,216 f32 samples ≈ 17.5 min at 16 kHz.
 pub const BATCH_SAMPLE_CAP: usize = 16_777_216;
 
+/// Who writes the `transcription_history` row for a batch job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryMode {
+    /// The caller writes the row itself (GUI dictation + retry); the service
+    /// must not, or the same recording ends up with two rows.
+    Gui,
+    /// The service owns the row (default — SDK/phone clients delegate it).
+    Service,
+}
+
+/// `X-History-Mode`: "gui" (caller writes the history row itself; the service
+/// must not) or "service" (default — SDK/phone clients delegate the row).
+pub fn history_mode_from(value: Option<&str>) -> HistoryMode {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("gui") => HistoryMode::Gui,
+        _ => HistoryMode::Service,
+    }
+}
+
+/// A recording name is acceptable only if it is a bare `voxix-*.wav`
+/// basename: no separators, no `..`, bounded length. It is joined onto the
+/// recordings dir later, so treat it as untrusted input.
+pub fn safe_wav_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.starts_with("voxix-")
+        && name.ends_with(".wav")
+        && !name.contains(['/', '\\', '\0'])
+        && !name.contains("..")
+}
+
 fn rid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -324,6 +355,43 @@ pub async fn post_transcriptions(
         }
     }
 
+    // 2.5 Extract client identification headers before consuming the body.
+    // Truncate to reasonable limits to prevent DB bloat.
+    let client_label = request
+        .headers()
+        .get("x-client-label")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(128).collect::<String>());
+    let client_icon = request
+        .headers()
+        .get("x-client-icon")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(2048).collect::<String>());
+
+    // History ownership + the caller's own recording name (both optional; a
+    // request without them behaves exactly as before — SDK/phone clients).
+    let history_mode = history_mode_from(
+        request
+            .headers()
+            .get("x-history-mode")
+            .and_then(|v| v.to_str().ok()),
+    );
+    // The caller's own recording name is honoured ONLY together with
+    // `X-History-Mode: gui`: the GUI is the one caller that has already
+    // saved the file, so skipping `persist_wav` is safe for it. In service
+    // mode a bare name must NOT suppress persistence, or the row points at
+    // a file the daemon never wrote (BUG3 review H1 / crawler D5) — so the
+    // header is ignored unless the mode is `gui`.
+    let caller_recording = match history_mode {
+        HistoryMode::Gui => request
+            .headers()
+            .get("x-recording-name")
+            .and_then(|v| v.to_str().ok())
+            .filter(|n| safe_wav_name(n))
+            .map(str::to_owned),
+        HistoryMode::Service => None,
+    };
+
     // 3. Collect the body (bounded by axum DefaultBodyLimit already at 64 MiB).
     let body_bytes = match axum::body::to_bytes(request.into_body(), BATCH_BODY_CAP).await {
         Ok(b) => b,
@@ -343,17 +411,24 @@ pub async fn post_transcriptions(
 
     // 3.5 Persist the raw WAV verbatim (best-effort; failure must not fail
     // the request). The body is written as received — no re-encode — so the
-    // keyboard's Retry can re-transcribe exactly what was sent.
-    let wav_file_name = crate::service::audio_record::wav_file_name();
-    let recorded_file_name = match crate::service::audio_record::persist_wav(
-        &state.config.data_dir,
-        &wav_file_name,
-        &body_bytes,
-    ) {
-        Ok(name) => name,
-        Err(e) => {
-            log::error!(target: "service::batch", "failed to persist WAV {wav_file_name}: {e}");
-            wav_file_name
+    // keyboard's Retry can re-transcribe exactly what was sent. Skipped when
+    // the caller owns the recording (X-Recording-Name): the GUI already wrote
+    // the identical bytes, so a second copy is pure disk leak (RC5).
+    let recorded_file_name = match caller_recording {
+        Some(name) => name,
+        None => {
+            let wav_file_name = crate::service::audio_record::wav_file_name();
+            match crate::service::audio_record::persist_wav(
+                &state.config.data_dir,
+                &wav_file_name,
+                &body_bytes,
+            ) {
+                Ok(name) => name,
+                Err(e) => {
+                    log::error!(target: "service::batch", "failed to persist WAV {wav_file_name}: {e}");
+                    wav_file_name
+                }
+            }
         }
     };
 
@@ -391,6 +466,7 @@ pub async fn post_transcriptions(
         result: None,
         error: None,
         created_at_ms: crate::service::state::now_ms(),
+        history_entry_id: None,
     };
     state.register_job(job);
 
@@ -442,7 +518,43 @@ pub async fn post_transcriptions(
         };
 
         // Only commit if the job wasn't cancelled while we were working.
-        let mut committed = false;
+        // The cancel check is a read; the terminal state and the history row
+        // id are then published together in ONE lock acquisition, so a
+        // poller that observes a terminal state always also observes the id.
+        let still_processing = {
+            let jobs = task_state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.get(&task_jid)
+                .is_some_and(|job| job.state == BatchJobState::Processing)
+        };
+
+        // GUI history row: written only when the caller delegated history to
+        // the service (skipped on user-cancel, like the GUI, which does not
+        // save on cancel). Still written regardless of *outcome* for
+        // service-owned requests, so failed/panicked jobs keep a History
+        // entry the user can Retry. The GUI sends X-History-Mode: gui and
+        // writes its own single row (success or failure) keyed on its own
+        // WAV name, so the service never produces a second row for the same
+        // recording (I2).
+        let mut history_entry_id = None;
+        if still_processing && history_mode == HistoryMode::Service {
+            let text = result_field
+                .as_ref()
+                .map(|r| r.transcript.clone())
+                .unwrap_or_default();
+            match crate::service::audio_record::save_gui_history_entry(
+                &task_state.config.data_dir,
+                &recorded_file_name,
+                &text,
+                client_label.as_deref(),
+                client_icon.as_deref(),
+            ) {
+                Ok(id) => history_entry_id = Some(id),
+                Err(e) => {
+                    log::error!(target: "service::batch", "job {task_jid} gui history write failed: {e}")
+                }
+            }
+        }
+
         {
             let mut jobs = task_state.jobs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = jobs.get_mut(&task_jid) {
@@ -450,25 +562,8 @@ pub async fn post_transcriptions(
                     job.state = new_state.clone();
                     job.result = result_field.clone();
                     job.error = error_field;
-                    committed = true;
+                    job.history_entry_id = history_entry_id;
                 }
-            }
-        }
-
-        // GUI history row (skipped only on user-cancel — mirrors the GUI,
-        // which does not save on cancel). Written regardless of outcome, so
-        // failed/panicked jobs keep a History entry the user can Retry.
-        if committed {
-            let text = result_field
-                .as_ref()
-                .map(|r| r.transcript.clone())
-                .unwrap_or_default();
-            if let Err(e) = crate::service::audio_record::save_gui_history_entry(
-                &task_state.config.data_dir,
-                &recorded_file_name,
-                &text,
-            ) {
-                log::error!(target: "service::batch", "job {task_jid} gui history write failed: {e}");
             }
         }
 
@@ -488,6 +583,8 @@ pub async fn post_transcriptions(
                             model_id: None,
                             language: None,
                             source: "batch",
+                            client_label: client_label.clone(),
+                            client_icon: client_icon.clone(),
                         }) {
                             log::warn!(
                                 target: "service::batch",
@@ -525,6 +622,7 @@ pub async fn get_transcription(
         state: job.state.as_str().to_string(),
         result: job.result,
         error: job.error,
+        history_entry_id: job.history_entry_id,
     })
     .into_response()
 }
@@ -556,4 +654,46 @@ pub async fn delete_transcription(
     }
     state.cancel_job(&job_id);
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_wav_name_accepts_bare_voxix_wav() {
+        assert!(safe_wav_name("voxix-1796204325.wav"));
+        assert!(safe_wav_name("voxix-1796204325-321873074.wav"));
+    }
+
+    #[test]
+    fn safe_wav_name_rejects_traversal_and_garbage() {
+        // The name is joined onto the recordings dir, so it is untrusted.
+        for bad in [
+            "../x.wav",
+            "a/b.wav",
+            "a\\b.wav",
+            "foo.wav",
+            "",
+            "voxix-x.wav\0",
+            "voxix-.wav/../y.wav",
+            "voxix-evil",
+        ] {
+            assert!(!safe_wav_name(bad), "{bad:?} must be rejected");
+        }
+        let long = format!("voxix-{}.wav", "a".repeat(200));
+        assert!(!safe_wav_name(&long));
+    }
+
+    #[test]
+    fn history_mode_defaults_to_service_and_parses_gui() {
+        // Invariant: a request with no header keeps the legacy behaviour, so
+        // SDK/phone clients that never heard of X-History-Mode still get
+        // exactly one daemon-written row.
+        assert_eq!(history_mode_from(None), HistoryMode::Service);
+        assert_eq!(history_mode_from(Some("gui")), HistoryMode::Gui);
+        assert_eq!(history_mode_from(Some(" GUI ")), HistoryMode::Gui);
+        assert_eq!(history_mode_from(Some("other")), HistoryMode::Service);
+        assert_eq!(history_mode_from(Some("")), HistoryMode::Service);
+    }
 }

@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { commands } from "@/bindings";
 import "./RecordingOverlay.css";
 
@@ -17,6 +17,7 @@ const RecordingOverlay: React.FC = () => {
   const smooth = useRef<number[]>(Array(16).fill(0));
   const waveRef = useRef<HTMLDivElement>(null);
   const recRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number>(0);
   const recRafRef = useRef<number>(0);
   const firedRef = useRef(false);
@@ -108,17 +109,68 @@ const RecordingOverlay: React.FC = () => {
     return () => cancelAnimationFrame(recRafRef.current);
   }, [recording, visible]);
 
+  // Report the rendered error card's logical CSS size to the backend. The
+  // measured size is the authoritative overlay surface dimension; the
+  // backend keeps its conservative estimate only as a first-frame fallback.
+  // A layout effect measures after the error commit; a ResizeObserver covers
+  // later wrap/font/layout changes. The (width, height) dedup and the
+  // observer/RAF cleanup on state change prevent resize loops and stale
+  // callbacks (the backend additionally rejects reports once the error is
+  // no longer current).
+  useLayoutEffect(() => {
+    if (!visible || !error) return;
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+
+    let raf = 0;
+    let lastWidth = 0;
+    let lastHeight = 0;
+
+    const report = () => {
+      raf = 0;
+      const rect = wrap.getBoundingClientRect();
+      const width = Math.ceil(rect.width);
+      const height = Math.ceil(rect.height);
+      if (width === lastWidth && height === lastHeight) return;
+      lastWidth = width;
+      lastHeight = height;
+      commands
+        .reportOverlayContentSize(width, height)
+        .catch((e) =>
+          console.error("Failed to report overlay content size:", e),
+        );
+    };
+
+    const schedule = () => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(report);
+    };
+
+    schedule();
+    const observer = new ResizeObserver(schedule);
+    observer.observe(wrap);
+    return () => {
+      observer.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [visible, error, errorMsg]);
+
   if (!visible) return <div className="voxix-overlay-root" />;
 
-  const width = recording || busy ? 56 : error ? 300 : 16;
+  // The error width lives in RecordingOverlay.css (`.voxix-pill.error`);
+  // the wrapper's measured box — pill + gutter padding — sizes the window.
+  const width = recording || busy ? 56 : error ? undefined : 16;
   const bases = [4, 6, 8, 6, 4];
 
   return (
     <div className="voxix-overlay-root">
-      <div className="voxix-pill-wrap">
+      <div
+        ref={wrapRef}
+        className={error ? "voxix-pill-wrap error" : "voxix-pill-wrap"}
+      >
         <div
           className={`voxix-pill ${recording ? "rec" : ""} ${busy ? "busy" : ""} ${error ? "error" : ""}`}
-          style={{ width }}
+          style={width !== undefined ? { width } : undefined}
           title={recording ? "Click to cancel" : undefined}
           onClick={cancel}
         >
@@ -171,7 +223,11 @@ const RecordingOverlay: React.FC = () => {
             </div>
           )}
           {error && (
-            <div className="voxix-pill-error">
+            <div
+              className="voxix-pill-error"
+              role="alert"
+              aria-live="assertive"
+            >
               <svg
                 width="12"
                 height="12"

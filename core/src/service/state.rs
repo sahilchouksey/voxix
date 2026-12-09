@@ -82,6 +82,10 @@ pub struct BatchJob {
     pub result: Option<crate::service::api::BatchResult>,
     pub error: Option<crate::service::api::BatchJobError>,
     pub created_at_ms: u64,
+    /// Row the service wrote into the GUI's `transcription_history` for this
+    /// job. `None` while processing, on cancel, and whenever the caller owns
+    /// the row (`X-History-Mode: gui`).
+    pub history_entry_id: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------

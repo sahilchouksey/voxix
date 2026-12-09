@@ -9,6 +9,7 @@ use crate::managers::transcription::StreamWorkKind;
 use crate::managers::transcription::TranscriptionManager;
 use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID};
 use crate::shortcut;
+use crate::transcription_coordinator::ProcessingId;
 use crate::tray::{change_tray_icon, TrayIconState};
 use crate::utils::{
     self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
@@ -35,11 +36,16 @@ struct RecordingErrorEvent {
 
 /// Drop guard that notifies the [`TranscriptionCoordinator`] when the
 /// transcription pipeline finishes — whether it completes normally or panics.
-struct FinishGuard(AppHandle);
+/// It carries the epoch of the Stop that spawned it so the coordinator only
+/// clears the matching `Processing` stage.
+struct FinishGuard {
+    app: AppHandle,
+    processing_id: ProcessingId,
+}
 impl Drop for FinishGuard {
     fn drop(&mut self) {
-        if let Some(c) = self.0.try_state::<TranscriptionCoordinator>() {
-            c.notify_processing_finished();
+        if let Some(c) = self.app.try_state::<TranscriptionCoordinator>() {
+            c.notify_processing_finished(self.processing_id);
         }
     }
 }
@@ -47,7 +53,16 @@ impl Drop for FinishGuard {
 // Shortcut Action Trait
 pub trait ShortcutAction: Send + Sync {
     fn start(&self, app: &AppHandle, binding_id: &str, shortcut_str: &str);
-    fn stop(&self, app: &AppHandle, binding_id: &str, shortcut_str: &str);
+    /// `processing_id` is the coordinator epoch of the Stop that started this
+    /// pipeline; the completion must be reported under the same value. Callers
+    /// outside the coordinator pass 0.
+    fn stop(
+        &self,
+        app: &AppHandle,
+        binding_id: &str,
+        shortcut_str: &str,
+        processing_id: ProcessingId,
+    );
 }
 
 /// Pill text shown when recording starts without macOS microphone access.
@@ -59,6 +74,11 @@ const MICROPHONE_PERMISSION_MESSAGE: &str =
 /// Ensures the System Settings Microphone pane is opened at most once per app
 /// run, so holding or re-pressing the transcribe binding doesn't stack windows.
 static MICROPHONE_SETTINGS_OPENED: AtomicBool = AtomicBool::new(false);
+
+/// Ensures the System Settings Accessibility pane is opened at most once per
+/// app run (paste pre-flight refusal), so repeated paste failures don't stack
+/// windows — mirrors the microphone settings-open guard.
+static MACOS_ACCESSIBILITY_SETTINGS_OPENED: AtomicBool = AtomicBool::new(false);
 
 /// Gate the recording flow on macOS microphone permission. Returns `true` when
 /// capture may proceed (non-macOS, or the app is authorized). Otherwise fires
@@ -95,6 +115,18 @@ fn ensure_microphone_permission(app: &AppHandle) -> bool {
     {
         let _ = app;
         true
+    }
+}
+
+/// Friendly overlay-pill text for a recording-start failure, keyed by the
+/// classified [`RecordingErrorEvent`] `error_type`. Pure (no `AppHandle`) so
+/// the mapping can be unit-tested. The raw backend error still reaches the
+/// toast through the emitted event's `detail`.
+fn recording_error_overlay_message(error_type: &str) -> &'static str {
+    match error_type {
+        "no_input_device" => crate::overlay::NO_INPUT_DEVICE_MESSAGE,
+        "microphone_permission_denied" => MICROPHONE_PERMISSION_MESSAGE,
+        _ => "Recording failed — see the app window for details.",
     }
 }
 
@@ -445,7 +477,9 @@ pub(crate) struct ProcessedTranscription {
 
 /// Apply user-configured text transforms to transcription output.
 /// Mirrors the TypeScript `applyTransforms` in `ui/voxix/TransformsTab.tsx`.
-fn apply_transforms(text: &str, settings: &AppSettings) -> String {
+/// `pub(crate)` so the history-retry regression test can drive the real
+/// transform pipeline.
+pub(crate) fn apply_transforms(text: &str, settings: &AppSettings) -> String {
     let mut out = text.to_string();
 
     // Word removals (whole-word regex, case-insensitive)
@@ -573,6 +607,28 @@ impl ShortcutAction for TranscribeAction {
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
 
+        // This is the earliest common interactive boundary for hotkeys,
+        // signals, and forwarded CLI toggles. Reject before permissions, model
+        // kickoff, VAD, tray state, overlay state, or microphone capture.
+        if let Err(detail) = crate::model_readiness::validate_selected_model_ready(app) {
+            warn!(
+                "TranscribeAction::start blocked because no usable model is selected (binding: {})",
+                binding_id
+            );
+            let _ = app.emit(
+                "recording-error",
+                RecordingErrorEvent {
+                    error_type: "model_not_ready".to_string(),
+                    detail: Some(detail),
+                },
+            );
+            // Refresh the blocking frontend gate after an external file delete,
+            // then reveal it even when the app was started hidden.
+            let _ = app.emit("models-updated", ());
+            crate::show_main_window(app);
+            return;
+        }
+
         // Without macOS microphone permission the recorder silently captures
         // zero samples, so bail out before any UI/state switches with an
         // actionable pill instead.
@@ -590,7 +646,28 @@ impl ShortcutAction for TranscribeAction {
 
         // Load ASR model and VAD model in parallel
         let kickoff_started = Instant::now();
-        tm.initiate_model_load();
+
+        // Use the app-facing model capability as the single pre-recording source
+        // for live streaming decisions. Unknown support is represented as false
+        // until the model registry is updated by discovery or runtime load.
+        let settings = get_settings(app);
+        let selected_model_info = app
+            .state::<Arc<ModelManager>>()
+            .get_model_info(&settings.selected_model);
+        let model_supports_streaming = selected_model_info
+            .as_ref()
+            .map(|m| m.supports_streaming)
+            .unwrap_or(false);
+
+        // BUG2 hardening: only load the ASR model in this process when the
+        // dictation will actually be streamed here. A non-streaming model is
+        // transcribed by the daemon (`stop()` falls through to the batch
+        // path), so a GUI-side load is ~1.7 GB RSS for nothing — and its
+        // "Loaded whisper model" line made the daemon's own load failure look
+        // like a flapping load in the field log.
+        if model_supports_streaming {
+            tm.initiate_model_load();
+        }
         let rm_clone = Arc::clone(&rm);
         std::thread::spawn(move || {
             if let Err(e) = rm_clone.preload_vad() {
@@ -606,20 +683,8 @@ impl ShortcutAction for TranscribeAction {
 
         // Get the microphone mode to determine audio feedback timing
         let plan_started = Instant::now();
-        let settings = get_settings(app);
         let is_always_on = settings.always_on_microphone;
 
-        let selected_model_info = app
-            .state::<Arc<ModelManager>>()
-            .get_model_info(&settings.selected_model);
-
-        // Use the app-facing model capability as the single pre-recording source
-        // for live streaming decisions. Unknown support is represented as false
-        // until the model registry is updated by discovery or runtime load.
-        let model_supports_streaming = selected_model_info
-            .as_ref()
-            .map(|m| m.supports_streaming)
-            .unwrap_or(false);
         let vad_policy = if !settings.vad_enabled {
             VadPolicy::Disabled
         } else if model_supports_streaming {
@@ -713,6 +778,15 @@ impl ShortcutAction for TranscribeAction {
                 } else {
                     "unknown"
                 };
+                // Surface a friendly, actionable line in the floating overlay
+                // pill right away — without it a recording-start failure was only
+                // visible as a toast in the (usually hidden) Settings window.
+                // Hide first, then show the error: `hide_recording_overlay`
+                // clears the error-active flag, so the error must follow.
+                crate::overlay::show_error_overlay(
+                    app,
+                    recording_error_overlay_message(error_type),
+                );
                 let _ = app.emit(
                     "recording-error",
                     RecordingErrorEvent {
@@ -729,7 +803,13 @@ impl ShortcutAction for TranscribeAction {
         );
     }
 
-    fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+    fn stop(
+        &self,
+        app: &AppHandle,
+        binding_id: &str,
+        _shortcut_str: &str,
+        processing_id: ProcessingId,
+    ) {
         // Unregister the cancel shortcut when transcription stops
         shortcut::unregister_cancel_shortcut(app);
 
@@ -767,7 +847,10 @@ impl ShortcutAction for TranscribeAction {
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
-            let _guard = FinishGuard(ah.clone());
+            let _guard = FinishGuard {
+                app: ah.clone(),
+                processing_id,
+            };
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
@@ -818,11 +901,6 @@ impl ShortcutAction for TranscribeAction {
                     // running, finalize it and use its text (all audio was already
                     // fed to the stream); otherwise batch-transcribe the samples.
                     let transcription_time = Instant::now();
-                    // Track whether the daemon committed its own history row.
-                    // The streaming path runs in-process (daemon unaware), so the
-                    // GUI must write the row; the batch fallback routes through
-                    // the daemon, which already writes its own row.
-                    let mut from_daemon = false;
                     let transcription_result = match tm.finalize_stream() {
                         // A finalized stream with usable text wins. An empty result
                         // (no active stream, produced nothing, or a finalize error
@@ -831,9 +909,12 @@ impl ShortcutAction for TranscribeAction {
                         // surfaced instead — the worker may still hold the engine,
                         // so a batch fallback would contend with it.
                         Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
+                        // The service is told which recording this is (and that
+                        // the GUI owns the history row), so it writes neither a
+                        // row nor a second WAV copy for it.
                         Ok(_) => {
-                            from_daemon = true;
-                            crate::service::inproc::transcribe_batch(&ah, &samples).await
+                            crate::service::inproc::transcribe_batch(&ah, &samples, &file_name)
+                                .await
                         }
                         Err(err) => Err(err.to_string()),
                     };
@@ -903,16 +984,19 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
-                            // Save to history if WAV was saved and save_history is
-                            // enabled. The daemon batch path already writes its own
-                            // row, so skip the GUI write there to avoid duplicates.
-                            if wav_saved && get_settings(&ah).save_history && !from_daemon {
+                            // One row per recording, written here by the GUI for
+                            // both outcomes (I1, I2). The service is told
+                            // X-History-Mode: gui and never writes a row for this
+                            // request.
+                            if wav_saved && get_settings(&ah).save_history {
                                 if let Err(err) = hm.save_entry(
                                     file_name,
                                     processed.final_text.clone(),
                                     post_process,
                                     processed.post_processed_text.clone(),
                                     processed.post_process_prompt.clone(),
+                                    None,
+                                    None,
                                 ) {
                                     error!("Failed to save history entry: {}", err);
                                 }
@@ -946,13 +1030,42 @@ impl ShortcutAction for TranscribeAction {
                                         Err(e) => {
                                             paste_failed = true;
                                             error!("Failed to paste transcription: {}", e);
+                                            #[cfg(target_os = "macos")]
+                                            {
+                                                if e == crate::clipboard::MACOS_POST_EVENT_REFUSED
+                                                    && !MACOS_ACCESSIBILITY_SETTINGS_OPENED
+                                                        .swap(true, Ordering::SeqCst)
+                                                {
+                                                    if let Err(err) = std::process::Command::new("open")
+                                                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                                                        .output()
+                                                    {
+                                                        error!("Failed to open the Accessibility System Settings pane: {}", err);
+                                                    }
+                                                }
+                                            }
                                             let message = if e == crate::clipboard::ENIGO_UNAVAILABLE {
                                                 "Accessibility permission is missing, so voxix could not paste. The transcription was copied to your clipboard — grant voxix permission in System Settings → Privacy & Security → Accessibility, or press Cmd+V to paste it manually.".to_string()
                                             } else {
                                                 e
                                             };
                                             crate::overlay::show_error_overlay(&ah_clone, &message);
-                                            let _ = ah_clone.emit("paste-error", message);
+                                            // The payload carries a tag prefix the UI
+                                            // classifies on (item 11): "refused:" =
+                                            // permission refusal (sticky, always
+                                            // shown), "kept:" = transcript preserved
+                                            // on the clipboard (warning-grade), plain
+                                            // = the historical shape.
+                                            let tagged = if message == crate::clipboard::MACOS_POST_EVENT_REFUSED
+                                                || message.contains("Secure Input is active")
+                                            {
+                                                format!("refused:{message}")
+                                            } else if message.contains("Copied to clipboard — press") {
+                                                format!("kept:{message}")
+                                            } else {
+                                                message.clone()
+                                            };
+                                            let _ = ah_clone.emit("paste-error", tagged);
                                         }
                                     }
                                     // On paste failure the overlay is already
@@ -983,17 +1096,17 @@ impl ShortcutAction for TranscribeAction {
                             error!("Transcription failed: {}", err);
                             // Save the entry with empty text so the audio is
                             // kept and the user can retry from History; the
-                            // toast carries the id for a one-tap retry.
-                            // NOTE: on the daemon batch path this can duplicate the
-                            // daemon's row — kept deliberately: the Retry toast needs
-                            // a GUI-side entry_id, and the edge (batch fallback that
-                            // then errors) is rare and acceptable.
+                            // toast carries the id for a one-tap retry. The GUI
+                            // is the only writer of this row on every path, so
+                            // this is the single row the recording gets.
                             let mut failed_entry_id: Option<i64> = None;
                             if wav_saved && get_settings(&ah).save_history {
                                 if let Ok(entry) = hm.save_entry(
                                     file_name.clone(),
                                     String::new(),
                                     post_process,
+                                    None,
+                                    None,
                                     None,
                                     None,
                                 ) {
@@ -1039,7 +1152,13 @@ impl ShortcutAction for CancelAction {
         utils::cancel_current_operation(app);
     }
 
-    fn stop(&self, _app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+    fn stop(
+        &self,
+        _app: &AppHandle,
+        _binding_id: &str,
+        _shortcut_str: &str,
+        _processing_id: ProcessingId,
+    ) {
         // Nothing to do on stop for cancel
     }
 }
@@ -1057,7 +1176,13 @@ impl ShortcutAction for TestAction {
         );
     }
 
-    fn stop(&self, app: &AppHandle, binding_id: &str, shortcut_str: &str) {
+    fn stop(
+        &self,
+        app: &AppHandle,
+        binding_id: &str,
+        shortcut_str: &str,
+        _processing_id: ProcessingId,
+    ) {
         log::info!(
             "Shortcut ID '{}': Stopped - {} (App: {})", // Changed "Released" to "Stopped" for consistency
             binding_id,
@@ -1094,8 +1219,8 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, is_blank_transcription, should_use_streaming_overlay,
-        strip_think_block,
+        complete_unless_cancelled, is_blank_transcription, recording_error_overlay_message,
+        should_use_streaming_overlay, strip_think_block,
     };
     use crate::settings::OverlayStyle;
     use std::future;
@@ -1115,6 +1240,29 @@ mod tests {
     fn non_blank_transcription_is_kept() {
         assert!(!is_blank_transcription("hello"));
         assert!(!is_blank_transcription("  hello  "));
+    }
+
+    #[test]
+    fn recording_error_overlay_message_names_missing_microphone_for_no_input_device() {
+        assert_eq!(
+            recording_error_overlay_message("no_input_device"),
+            crate::overlay::NO_INPUT_DEVICE_MESSAGE
+        );
+    }
+
+    #[test]
+    fn recording_error_overlay_message_uses_permission_message_for_denial() {
+        assert_eq!(
+            recording_error_overlay_message("microphone_permission_denied"),
+            super::MICROPHONE_PERMISSION_MESSAGE
+        );
+    }
+
+    #[test]
+    fn recording_error_overlay_message_is_generic_but_not_silent_for_unknown() {
+        let message = recording_error_overlay_message("unknown");
+        assert!(!message.trim().is_empty());
+        assert!(!message.contains("coreaudio"));
     }
 
     #[test]

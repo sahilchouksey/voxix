@@ -1,10 +1,12 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { platform } from "@tauri-apps/plugin-os";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useModelStore } from "@/stores/modelStore";
-import { commands } from "@/bindings";
+import { commands, type PasteMethod } from "@/bindings";
 import { Group, Row, Screen, Segmented, Toggle, Slider, Btn } from "./ui";
 import { HotKeyView } from "./HotKeyView";
+import { HotkeySinkSection } from "./HotkeySinkSection";
 import { isModifierOnly } from "./hotkeyTokens";
 import { ModelSection } from "./ModelSection";
 import {
@@ -27,6 +29,7 @@ export const SettingsTab = () => (
     </Group>
     <LanguageSection />
     <HotkeySection />
+    <HotkeySinkSection />
     <MicSection />
     <SoundSection />
     <GeneralSection />
@@ -72,6 +75,12 @@ const HotkeySection = () => {
   const binding = settings?.bindings?.transcribe?.current_binding ?? "";
   const modOnly = isModifierOnly(binding);
   const minTime = settings?.minimum_key_time ?? 0.2;
+  const holdToTalk = settings?.push_to_talk !== false;
+  const lockEnabled = settings?.double_tap_lock_enabled ?? true;
+  // The double-tap lock is implemented in the coordinator's push-to-talk
+  // path; in Tap-to-toggle mode every press toggles and releases are
+  // ignored, so the lock and double-tap-only toggles do nothing there.
+  const toggleModeCaption = holdToTalk ? undefined : "Hold to talk only.";
 
   return (
     <Group title="Hot Key">
@@ -91,7 +100,7 @@ const HotkeySection = () => {
               { value: "hold", label: "Hold to talk" },
               { value: "tap", label: "Tap to toggle" },
             ]}
-            value={settings?.push_to_talk === false ? "tap" : "hold"}
+            value={holdToTalk ? "hold" : "tap"}
             onChange={(v) => updateSetting("push_to_talk", v === "hold")}
           />
         }
@@ -99,11 +108,16 @@ const HotkeySection = () => {
       <Row
         icon={<HandTapIcon size={16} />}
         title="Enable double-tap lock"
-        caption="Tap the hotkey twice to keep recording hands-free. Tap again to stop."
+        caption={
+          holdToTalk
+            ? "Tap the hotkey twice to keep recording hands-free. Tap again to stop."
+            : toggleModeCaption
+        }
         control={
           <Toggle
-            on={settings?.double_tap_lock_enabled ?? true}
+            on={lockEnabled}
             onChange={(v) => updateSetting("double_tap_lock_enabled", v)}
+            disabled={!holdToTalk}
           />
         }
       />
@@ -111,32 +125,34 @@ const HotkeySection = () => {
         <Row
           icon={<HandTapIcon size={16} />}
           title="Use double-tap only"
-          caption="Disable press-and-hold; only double-tap starts recording."
+          caption={
+            holdToTalk
+              ? "Disable press-and-hold; only double-tap starts recording."
+              : toggleModeCaption
+          }
           control={
             <Toggle
               on={settings?.use_double_tap_only ?? false}
               onChange={(v) => updateSetting("use_double_tap_only", v)}
-              disabled={!(settings?.double_tap_lock_enabled ?? true)}
+              disabled={!holdToTalk || !lockEnabled}
             />
           }
         />
       )}
-      {modOnly && (
-        <Row
-          icon={<ClockIcon size={16} />}
-          title={`Ignore below ${minTime.toFixed(1)}s`}
-          caption="Accidental taps shorter than this are discarded silently."
-          control={
-            <Slider
-              value={minTime}
-              min={0}
-              max={2}
-              step={0.1}
-              onChange={(v) => updateSetting("minimum_key_time", v)}
-            />
-          }
-        />
-      )}
+      <Row
+        icon={<ClockIcon size={16} />}
+        title={`Ignore below ${minTime.toFixed(1)}s`}
+        caption="Shorter taps are discarded. Double-tapping still locks regardless of this value."
+        control={
+          <Slider
+            value={minTime}
+            min={0}
+            max={2}
+            step={0.1}
+            onChange={(v) => updateSetting("minimum_key_time", v)}
+          />
+        }
+      />
     </Group>
   );
 };
@@ -255,8 +271,16 @@ const GeneralSection = () => {
   const { t } = useTranslation();
   const settings = useSettingsStore((s) => s.settings);
   const updateSetting = useSettingsStore((s) => s.updateSetting);
-  const pasteMethod = settings?.paste_method ?? "ctrl_v";
+  const pasteMethod = settings?.paste_method ?? "direct";
   const useClipboard = pasteMethod !== "direct";
+  const isLinux = platform() === "linux";
+  const clipboardChord: PasteMethod = [
+    "ctrl_v",
+    "ctrl_shift_v",
+    "shift_insert",
+  ].includes(pasteMethod)
+    ? (pasteMethod as PasteMethod)
+    : "shift_insert";
   const mute = settings?.mute_while_recording ?? false;
 
   return (
@@ -278,11 +302,34 @@ const GeneralSection = () => {
           <Toggle
             on={useClipboard}
             onChange={(v) =>
-              updateSetting("paste_method", v ? "ctrl_v" : "direct")
+              updateSetting(
+                "paste_method",
+                v ? (isLinux ? "shift_insert" : "ctrl_v") : "direct",
+              )
             }
           />
         }
       />
+      {useClipboard && isLinux && (
+        <Row
+          icon={<ClipboardIcon size={16} />}
+          title="Paste shortcut"
+          caption="Shift+Insert works in terminals and most apps. Use Ctrl+V only for apps that require it."
+          control={
+            <select
+              className="voxix-select"
+              value={clipboardChord}
+              onChange={(e) =>
+                updateSetting("paste_method", e.target.value as PasteMethod)
+              }
+            >
+              <option value="shift_insert">{t("Shift+Insert")}</option>
+              <option value="ctrl_v">{t("Ctrl+V")}</option>
+              <option value="ctrl_shift_v">{t("Ctrl+Shift+V")}</option>
+            </select>
+          }
+        />
+      )}
       <Row
         icon={<CopyIcon size={16} />}
         title="Copy to clipboard"

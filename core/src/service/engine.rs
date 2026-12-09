@@ -406,12 +406,19 @@ impl EngineRuntime for ManagersEngine {
 
     fn ensure_model_loaded(&self, model: Option<&str>) -> Result<EngineMediaFacts, String> {
         // Resolve the target model id (session snapshot → None means the
-        // selected model; empty is the same default).
-        let selected = self.settings.settings().selected_model;
+        // selected model; empty is the same default). An unreadable settings
+        // file is a request error naming the file (D3), never a silent
+        // "no model selected" over `AppSettings::default()`.
+        let selected = self.settings.try_settings()?.selected_model;
         let target = model
             .filter(|m| !m.is_empty())
             .unwrap_or(&selected)
             .to_string();
+        // `is_downloaded` is a per-process cache of a filesystem fact. The GUI
+        // (or another client) may have installed a model after this process
+        // built its registry, so re-derive from disk before trusting the flag —
+        // never refuse a load for an artifact that is on disk (BUG2).
+        self.refresh_model_status();
         let needs_load = !self.transcription_manager.is_model_loaded()
             || self
                 .transcription_manager
@@ -692,11 +699,14 @@ impl EngineRuntime for ManagersEngine {
         if !info.is_downloaded {
             return Err("model_not_ready: model is not installed locally".to_string());
         }
-        let previous = self.settings.settings().selected_model;
+        // Read-modify-write against the file: refuse rather than persist a
+        // struct derived from defaults over a file this process could not
+        // read (D3).
+        let mut current = self.settings.try_settings()?;
+        let previous = current.selected_model.clone();
         if previous != model_id {
-            let mut updated = self.settings.settings();
-            updated.selected_model = model_id.to_string();
-            self.settings.write_settings(&updated);
+            current.selected_model = model_id.to_string();
+            self.settings.write_settings(&current);
         }
         let outcome = crate::service::engine::ModelSelectionOutcome {
             model_id: model_id.to_string(),
@@ -715,9 +725,19 @@ impl EngineRuntime for ManagersEngine {
             }),
             Err(e) => {
                 if previous != model_id {
-                    let mut revert = self.settings.settings();
-                    revert.selected_model = previous;
-                    self.settings.write_settings(&revert);
+                    match self.settings.try_settings() {
+                        Ok(mut revert) => {
+                            revert.selected_model = previous;
+                            self.settings.write_settings(&revert);
+                        }
+                        // The revert could not read the file; report both so
+                        // the persisted selection is not silently left ahead.
+                        Err(read_err) => {
+                            log::error!(
+                                "model_select: could not revert selection after a failed load: {read_err}"
+                            );
+                        }
+                    }
                 }
                 Err(e)
             }
@@ -1099,5 +1119,103 @@ impl EngineRuntime for TestEngine {
 
     fn max_realtime_factor(&self) -> Option<f64> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managers::model::ModelManager;
+    use crate::managers::transcription::TranscriptionManager;
+    use crate::runtime_context::RuntimeContext;
+    use std::sync::Arc;
+
+    /// The field bug's exact model: a catalog HF entry whose artifact the GUI
+    /// downloads after the daemon has already built its registry.
+    const BUG2_REPO_ID: &str = "xix3r/voxix-cohere-transcribe-03-2026-gguf";
+    const BUG2_REVISION: &str = "343942e980e5c80b4585edcd8da1394e7eb297d3";
+    const BUG2_FILENAME: &str = "cohere-transcribe-03-2026-Q5_K_M.gguf";
+
+    /// Lay out a completed hf-hub download (blob → snapshot symlink →
+    /// `refs/<sha>`) inside the context's private cache, the way the GUI's
+    /// `download_hf_model` commits it. The blob is a stub: the load may fail
+    /// later at GGUF decode, which this test does not care about.
+    fn seed_hf_cache_artifact(temp: &tempfile::TempDir) {
+        let repo_dir = temp
+            .path()
+            .join("hf_cache")
+            .join(format!("models--{}", BUG2_REPO_ID.replace('/', "--")));
+        std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("snapshots").join(BUG2_REVISION)).unwrap();
+        std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        std::fs::write(repo_dir.join("blobs").join("deadbeef"), b"gguf").unwrap();
+        std::os::unix::fs::symlink(
+            std::path::Path::new("../../blobs").join("deadbeef"),
+            repo_dir
+                .join("snapshots")
+                .join(BUG2_REVISION)
+                .join(BUG2_FILENAME),
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("refs").join(BUG2_REVISION), BUG2_REVISION).unwrap();
+    }
+
+    /// Build the daemon exactly as `service::mod` does (`ModelManager::
+    /// with_context` → `TranscriptionManager::with_context` → `ManagersEngine`)
+    /// over a throwaway data dir with the given model selected.
+    fn daemon_engine(temp: &tempfile::TempDir, model_id: &str) -> ManagersEngine {
+        let ctx = Arc::new(RuntimeContext::file(temp.path().to_path_buf(), None));
+        let mut settings = ctx.settings();
+        settings.selected_model = model_id.to_string();
+        ctx.write_settings(&settings);
+
+        let model_manager = Arc::new(ModelManager::with_context(ctx.clone()).unwrap());
+        let transcription_manager = Arc::new(
+            TranscriptionManager::with_context(ctx.clone(), model_manager.clone()).unwrap(),
+        );
+        ManagersEngine::new(ctx, model_manager, transcription_manager)
+    }
+
+    /// Regression (BUG2): `model load failed: Model not downloaded` on a model
+    /// that IS on disk. The daemon's registry is a per-process cache; the GUI
+    /// installed the artifact after this process started. The load funnel must
+    /// re-derive `is_downloaded` from disk before trusting the flag. Without
+    /// the refresh this returns the BUG2 string and fails.
+    #[test]
+    fn ensure_model_loaded_sees_artifact_installed_after_startup() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let model_id = format!("{BUG2_REPO_ID}/{BUG2_FILENAME}");
+
+        // Registry built against an empty cache — the daemon's startup state.
+        let engine = daemon_engine(&temp, &model_id);
+        assert!(
+            !engine
+                .model_manager
+                .get_model_info(&model_id)
+                .unwrap()
+                .is_downloaded,
+            "precondition: the registry must start with the model absent"
+        );
+
+        // The GUI downloads the model after the daemon is up.
+        seed_hf_cache_artifact(&temp);
+
+        let result = engine.ensure_model_loaded(Some(&model_id));
+
+        if let Err(message) = &result {
+            assert_ne!(
+                message, "model load failed: Model not downloaded",
+                "BUG2: an artifact on disk was refused by a stale per-process flag"
+            );
+        }
+        // The gate passed: the registry now reports the model downloaded,
+        // whether or not the stub blob survived GGUF decode.
+        assert!(
+            engine
+                .model_manager
+                .get_model_info(&model_id)
+                .unwrap()
+                .is_downloaded
+        );
     }
 }

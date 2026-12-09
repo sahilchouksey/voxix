@@ -181,6 +181,7 @@ fn in_process_config(max_sessions: u32) -> ServiceConfig {
         max_sessions,
         max_audio_seconds: 1800,
         opus_enabled: false,
+        bind_is_default: false,
         session_resume_window_ms: 30_000,
     }
 }

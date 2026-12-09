@@ -48,6 +48,7 @@ fn in_process_config() -> ServiceConfig {
         max_sessions: 8,
         max_audio_seconds: 1800,
         opus_enabled: false,
+        bind_is_default: false,
         session_resume_window_ms: 30_000,
     }
 }
@@ -1032,6 +1033,7 @@ async fn batch_delete_cancel_and_settled_409() {
         result: None,
         error: None,
         created_at_ms: 0,
+        history_entry_id: None,
     });
     let response = req(
         &http,
@@ -1077,4 +1079,204 @@ async fn history_empty_and_unavailable_shape() {
         assert_eq!(body["entries"].as_array().unwrap().len(), 0);
         assert_eq!(body["has_more"], serde_json::json!(false));
     }
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/transcriptions — history ownership (BUG3: one row per recording)
+// ---------------------------------------------------------------------------
+
+/// Read `transcription_history` straight out of the GUI's `history.db` the
+/// way the History tab does. `None` when the daemon never created the file.
+fn gui_history_rows(data_dir: &std::path::Path) -> Option<Vec<(i64, String, String)>> {
+    let db = data_dir.join("history.db");
+    if !db.exists() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open(&db).expect("open history.db");
+    let mut stmt = conn
+        .prepare("SELECT id, file_name, transcription_text FROM transcription_history ORDER BY id")
+        .expect("select history");
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect");
+    Some(rows)
+}
+
+fn wav_files(data_dir: &std::path::Path) -> Vec<String> {
+    let dir = data_dir.join("recordings");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".wav"))
+        .collect()
+}
+
+/// Poll a job to a terminal state and return the final status JSON.
+async fn settle_job(http: &reqwest::Client, base: &str, job_id: &str) -> serde_json::Value {
+    for _ in 0..100 {
+        let response = req(
+            http,
+            reqwest::Method::GET,
+            &format!("{base}/v1/transcriptions/{job_id}"),
+        )
+        .send()
+        .await
+        .expect("GET transcription");
+        let body: serde_json::Value = response.json().await.expect("job status json");
+        if body["state"] != serde_json::json!("processing") {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("job {job_id} never settled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_gui_mode_writes_no_history_row_and_no_wav() {
+    // Invariant (I2 + I5): when the caller declares X-History-Mode: gui and
+    // names the recording it already saved, the daemon writes no
+    // transcription_history row and no WAV copy — whatever the outcome.
+    let (state, _engine) = test_state();
+    let data_dir = state.config.data_dir.clone();
+    let addr = serve_router(state).await;
+    let base = format!("http://{addr}");
+    let http = http_client();
+
+    let response = req(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base}/v1/transcriptions"),
+    )
+    .header("content-type", "audio/wav")
+    .header("X-History-Mode", "gui")
+    .header("X-Recording-Name", "voxix-1796204325.wav")
+    .body(make_wav_pcm16(100))
+    .send()
+    .await
+    .expect("POST transcriptions");
+    assert_eq!(response.status(), 202);
+    let job_id = response.json::<serde_json::Value>().await.expect("json")["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let status = settle_job(&http, &base, &job_id).await;
+    assert_eq!(status["state"], serde_json::json!("completed"), "{status}");
+
+    // No history.db at all: the daemon never even opened it for this job.
+    assert!(
+        !data_dir.join("history.db").exists(),
+        "daemon must not create history.db for a gui-owned request"
+    );
+    assert!(
+        wav_files(&data_dir).is_empty(),
+        "daemon must not store a second copy of a recording the caller already saved"
+    );
+    // The status carries no row id, because it wrote none.
+    assert!(status.get("history_entry_id").is_none(), "{status}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_recording_name_without_gui_mode_is_ignored_and_the_wav_persisted() {
+    // BUG3 review H1 / crawler D5: X-Recording-Name is honoured ONLY when
+    // the caller also declares X-History-Mode: gui (the GUI is the only
+    // caller that has already saved the file). A client that sends the
+    // name without the mode gets the service contract: the WAV is
+    // persisted and the row points at a file the daemon really wrote.
+    let (state, _engine) = test_state();
+    let data_dir = state.config.data_dir.clone();
+    let addr = serve_router(state).await;
+    let base = format!("http://{addr}");
+    let http = http_client();
+
+    let response = req(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base}/v1/transcriptions"),
+    )
+    .header("content-type", "audio/wav")
+    .header("X-Recording-Name", "voxix-9999999999.wav")
+    .body(make_wav_pcm16(100))
+    .send()
+    .await
+    .expect("POST transcriptions");
+    assert_eq!(response.status(), 202);
+    let job_id = response.json::<serde_json::Value>().await.expect("json")["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let status = settle_job(&http, &base, &job_id).await;
+    assert_eq!(status["state"], serde_json::json!("completed"), "{status}");
+
+    // THE DEFECT: ROWS=[(1, "voxix-9999999999.wav", "")] with WAVS=[] —
+    // a History card whose audio was never kept.
+    let rows = gui_history_rows(&data_dir).expect("daemon created history.db");
+    assert_eq!(rows.len(), 1, "exactly one row: {rows:?}");
+    let wavs = wav_files(&data_dir);
+    assert_eq!(wavs.len(), 1, "the WAV must be persisted: {wavs:?}");
+    assert_eq!(
+        rows[0].1, wavs[0],
+        "the row must point at the file the daemon actually wrote"
+    );
+    assert_ne!(
+        rows[0].1, "voxix-9999999999.wav",
+        "the untrusted name must not become the row's file_name in service mode"
+    );
+    assert!(
+        data_dir.join("recordings").join(&rows[0].1).exists(),
+        "the row's audio exists on disk"
+    );
+    let entry_id = status["history_entry_id"]
+        .as_i64()
+        .expect("history_entry_id reported");
+    assert_eq!(rows[0].0, entry_id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_service_mode_writes_exactly_one_row_and_returns_its_id() {
+    // Invariant: a third-party client that sends no ownership header keeps
+    // the legacy contract — the daemon writes exactly ONE row for the
+    // recording and reports that row's id in the job status.
+    let (state, _engine) = test_state();
+    let data_dir = state.config.data_dir.clone();
+    let addr = serve_router(state).await;
+    let base = format!("http://{addr}");
+    let http = http_client();
+
+    let response = req(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base}/v1/transcriptions"),
+    )
+    .header("content-type", "audio/wav")
+    .body(make_wav_pcm16(100))
+    .send()
+    .await
+    .expect("POST transcriptions");
+    assert_eq!(response.status(), 202);
+    let job_id = response.json::<serde_json::Value>().await.expect("json")["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let status = settle_job(&http, &base, &job_id).await;
+    assert_eq!(status["state"], serde_json::json!("completed"), "{status}");
+    let entry_id = status["history_entry_id"]
+        .as_i64()
+        .expect("history_entry_id reported");
+
+    let rows = gui_history_rows(&data_dir).expect("daemon created history.db");
+    assert_eq!(rows.len(), 1, "exactly one row per recording: {rows:?}");
+    assert_eq!(rows[0].0, entry_id, "the reported id is the row's id");
+    assert_eq!(
+        wav_files(&data_dir).len(),
+        1,
+        "one WAV copy for a service-owned job"
+    );
 }

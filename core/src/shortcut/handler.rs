@@ -5,6 +5,7 @@
 
 use log::warn;
 use std::sync::Arc;
+use std::time::Instant;
 use tauri::{AppHandle, Manager};
 
 use crate::actions::ACTION_MAP;
@@ -26,18 +27,26 @@ use crate::TranscriptionCoordinator;
 /// * `binding_id` - The ID of the binding (e.g., "transcribe", "cancel")
 /// * `hotkey_string` - The string representation of the hotkey
 /// * `is_pressed` - Whether this is a key press (true) or release (false)
+/// * `at` - The source timestamp captured when the backend received the event
 pub fn handle_shortcut_event(
     app: &AppHandle,
     binding_id: &str,
     hotkey_string: &str,
     is_pressed: bool,
+    at: Instant,
 ) {
     let settings = get_settings(app);
 
     // Transcribe bindings are handled by the coordinator.
     if is_transcribe_binding(binding_id) {
         if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
-            coordinator.send_input(binding_id, hotkey_string, is_pressed, settings.push_to_talk);
+            coordinator.send_input(
+                binding_id,
+                hotkey_string,
+                is_pressed,
+                settings.push_to_talk,
+                at,
+            );
         } else {
             warn!("TranscriptionCoordinator is not initialized");
         }
@@ -65,6 +74,8 @@ pub fn handle_shortcut_event(
     if is_pressed {
         action.start(app, binding_id, hotkey_string);
     } else {
-        action.stop(app, binding_id, hotkey_string);
+        // Non-transcribe actions never own a processing pipeline; 0 is the
+        // reserved "no coordinator epoch" value.
+        action.stop(app, binding_id, hotkey_string, 0);
     }
 }

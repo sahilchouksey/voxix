@@ -398,6 +398,22 @@ async stopVoxixKeysRecording() : Promise<Result<null, string>> {
 async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
 },
+/**
+ * Frontend content-size handshake: the overlay reports the measured
+ * (logical CSS) size of the rendered error card, which becomes the
+ * authoritative overlay surface size — superseding the fallback estimate
+ * from [`fallback_error_height`]. Stale reports (the error was already
+ * replaced or hidden) and out-of-bounds dimensions are rejected so a
+ * delayed measurement cannot resize a fresh compact recording.
+ */
+async reportOverlayContentSize(width: number, height: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("report_overlay_content_size", { width, height }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getAppSettings() : Promise<Result<AppSettings, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_app_settings") };
@@ -448,6 +464,20 @@ async initializeShortcuts() : Promise<Result<null, string>> {
 }
 },
 /**
+ * Re-verify every persisted shortcut binding: probe liveness, re-register
+ * anything the backend dropped, report the outcome. Idempotent and safe to
+ * call on any trigger (window focus, timer, resume); it never tears down a
+ * live listener, so a healthy layer is left untouched.
+ */
+async verifyShortcuts() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("verify_shortcuts") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Generic patch for simple settings that need no side effects beyond
  * persistence. `key` must be a top-level AppSettings field name; `value` is a
  * JSON-encoded value applied by merging into the serialized settings struct.
@@ -459,6 +489,22 @@ async setSettingValue(key: string, value: string) : Promise<Result<null, string>
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Non-macOS twin of [`macos_permission_status_command`]. `collect_commands!`
+ * expands to `tauri::generate_handler![ident, …]` + `specta`'s
+ * `collect_functions![ident, …]` — bare idents, no per-item `#[cfg]` — and
+ * `Builder::commands` *overwrites* on repeated calls, so a cfg-gated
+ * registration line is impossible without two builders. The codebase has no
+ * precedent for a platform-split command list (checked: every
+ * `#[cfg(target_os = "macos")]` registration is a whole plugin line, not a
+ * command ident), so the platform split lives in the function bodies under
+ * one ident: on macOS this resolves to the real FFI read; elsewhere it
+ * honestly reports not-applicable (the frontend only surfaces the macOS
+ * panel on macOS).
+ */
+async macosPermissionStatusCommand() : Promise<MacosPermissionStatus> {
+    return await TAURI_INVOKE("macos_permission_status_command");
 },
 async getAvailableModels() : Promise<Result<ModelInfo[], string>> {
     try {
@@ -586,6 +632,23 @@ async serviceSetToken(token: string | null) : Promise<Result<null, string>> {
 }
 },
 /**
+ * Read the gui-client token from disk (`state/gui-client.json`, 0600) and
+ * return the plaintext. The token is stable across daemon restarts and primary
+ * token rotations — the GUI has its own independent credential.
+ * 
+ * This is a Tauri IPC command: callable only from the GUI process, not over
+ * the network. The token is already on disk at the same path the GUI process
+ * has read access to; this command is a convenience accessor.
+ */
+async serviceGetGuiToken() : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("service_get_gui_token") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Rotate the primary bearer via `POST /v1/auth/tokens` (`rotate_primary`).
  * The daemon responds 201 with the plaintext exactly once; it replaces the
  * in-memory bearer and is returned to the GUI (memory-only) for one-time
@@ -598,6 +661,14 @@ async serviceRotateToken() : Promise<Result<ServiceRotateResult, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Probe Tailscale for the device's IP and MagicDNS hostname.
+ * Runs `tailscale status --json`; never fails — missing/off returns
+ * `available: false` with null fields.
+ */
+async serviceGetTailscaleInfo() : Promise<TailscaleInfo> {
+    return await TAURI_INVOKE("service_get_tailscale_info");
 },
 async updateMicrophoneMode(alwaysOn: boolean) : Promise<Result<null, string>> {
     try {
@@ -661,6 +732,20 @@ async getHistoryEntries(cursor: number | null, limit: number | null) : Promise<R
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Assign (or clear) the icon shown for every history entry from `label`.
+ * 
+ * `label` is the client identifier attached to the entry (e.g. a phone or
+ * SDK name); `icon` is an emoji, short text, image URL or `data:image` URI.
+ */
+async setClientIcon(label: string, icon: string | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_client_icon", { label, icon }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getAudioFilePath(fileName: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_audio_file_path", { fileName }) };
@@ -708,6 +793,30 @@ async updateRecordingRetentionPeriod(period: string) : Promise<Result<null, stri
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async getHotkeySinkInfo() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_hotkey_sink_info") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async applyHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("apply_hotkey_sink") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async removeHotkeySink() : Promise<Result<HotkeySinkInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("remove_hotkey_sink") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -716,10 +825,12 @@ async updateRecordingRetentionPeriod(period: string) : Promise<Result<null, stri
 
 export const events = __makeEvents__<{
 historyUpdatePayload: HistoryUpdatePayload,
+hotkeySafetyChanged: HotkeySafetyChanged,
 streamPhaseEvent: StreamPhaseEvent,
 streamTextEvent: StreamTextEvent
 }>({
 historyUpdatePayload: "history-update-payload",
+hotkeySafetyChanged: "hotkey-safety-changed",
 streamPhaseEvent: "stream-phase-event",
 streamTextEvent: "stream-text-event"
 })
@@ -780,17 +891,168 @@ export type EngineType =
  * the file, so this one variant covers the whole transcribe-cpp family.
  */
 "TranscribeCpp" | "Parakeet" | "Moonshine" | "MoonshineStreaming" | "SenseVoice" | "GigaAM" | "Canary" | "Cohere"
-export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean }
+export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; client_label: string | null; client_icon: string | null }
 export type HistoryUpdatePayload = { action: "added"; entry: HistoryEntry } | { action: "updated"; entry: HistoryEntry } | { action: "deleted"; id: number } | { action: "toggled"; id: number }
+/**
+ * Payload of the `hotkey-safety-changed` event (the spec's
+ * `HotkeySafetyEvent`). The type is named `HotkeySafetyChanged` because
+ * tauri-specta derives the wire event name by kebab-casing the type
+ * identifier, and the wire name is fixed at `hotkey-safety-changed`.
+ */
+export type HotkeySafetyChanged = { status: HotkeySafetyStatus; 
+/**
+ * Binding IDs whose listener state changed (disabled or re-enabled).
+ */
+affected_binding_ids: string[]; error: HotkeySafetyError | null }
+/**
+ * Machine-readable reason a shortcut safety check failed.
+ */
+export type HotkeySafetyCode = 
+/**
+ * A same-key Hyprland bind exists that is not the exact sink. The user
+ * must remove/change it or pick another Voxix shortcut.
+ */
+"conflict" | 
+/**
+ * `hyprctl` could not be executed at all.
+ */
+"hyprctl_unavailable" | 
+/**
+ * `hyprctl binds -j` failed or returned unparseable data.
+ */
+"query_failed" | 
+/**
+ * Applying or removing a runtime bind failed.
+ */
+"apply_failed" | 
+/**
+ * A bind was applied but the follow-up query did not observe the exact
+ * consuming bind.
+ */
+"verification_failed" | 
+/**
+ * Reload-recovery reconciliation failed.
+ */
+"reload_recovery_failed" | 
+/**
+ * Listener registration failed after its sink was verified.
+ */
+"registration_failed" | 
+/**
+ * Printable-key binding on a Wayland compositor with no consumption
+ * path (GNOME/KDE before the portal backend, niri/river/labwc/
+ * wayfire/COSMIC/gamescope/Cinnamon and unknown compositors). The
+ * binding is Blocked and the message carries the generated config
+ * line as the actionable hint.
+ */
+"unsupported_session" | 
+/**
+ * The GlobalShortcuts portal session exists but consent is not
+ * granted yet (dialog open, dismissed, or not answered). Retryable:
+ * the gate re-polls on a bounded timer (15 s × 10 min).
+ */
+"portal_pending" | 
+/**
+ * The GlobalShortcuts portal interface is absent (xdp-wlr/cosmic,
+ * GNOME <48, portal not running). Not retryable on this session.
+ */
+"portal_unavailable" | 
+/**
+ * A granted portal registration failed at runtime (portal restart
+ * with failed recovery). Retryable: re-saving the binding re-probes.
+ */
+"portal_failed"
+/**
+ * Typed, actionable safety error for a single binding.
+ */
+export type HotkeySafetyError = { code: HotkeySafetyCode; binding_id: string; 
+/**
+ * The raw binding string the error applies to (e.g. `super+/`).
+ */
+binding: string; 
+/**
+ * Detected compositor (`hyprland` for all safety errors).
+ */
+compositor: string; 
+/**
+ * Sanitized `dispatcher arg` of the conflicting bind, present only for
+ * [`HotkeySafetyCode::Conflict`].
+ */
+conflicting_action: string | null; 
+/**
+ * Actionable, release-visible message. Localized in the frontend later.
+ */
+message: string; 
+/**
+ * Whether retrying without user action can succeed.
+ */
+retryable: boolean }
+/**
+ * Overall safety status reported on the `hotkey-safety-changed` event.
+ */
+export type HotkeySafetyStatus = 
+/**
+ * All desired sinks are verified and their listeners are active.
+ */
+"healthy" | 
+/**
+ * The Hyprland event connection was lost; affected listeners are
+ * disabled while Voxix reconnects.
+ */
+"recovering" | 
+/**
+ * One or more desired shortcuts cannot be made safe (conflict or failed
+ * verification). Affected listeners stay disabled.
+ */
+"blocked"
+export type HotkeySinkInfo = { 
+/**
+ * Whether the developer-facing sink diagnostics should be rendered.
+ * The sink implementation itself remains available in release builds;
+ * only the raw setup/inspection UI is debug-only.
+ */
+debug_ui: boolean; supported: boolean; platform: string; session_type: string; compositor: string; distro_id: string; distro_like: string; keyd_running: boolean; binding: string; modifier_only: boolean; sink_kind: string; config_line: string | null; runtime_bind: string | null; can_apply: boolean; sink_active: boolean; active_known: boolean; status_note: string }
 export type KeyboardImplementation = "tauri" | "voxix_keys"
 export type LLMPrompt = { id: string; name: string; prompt: string }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
-export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean; quant_files: QuantFileInfo[] }
 /**
- * One downloadable quantization of a catalog model (empty list on non-catalog
- * entries — the UI shows no quant picker).
+ * Grant state of one macOS permission surface (TCC-style trichotomy; the
+ * `IOHIDCheckAccess` trichotomy maps 1:1: Granted/Denied/Unknown).
  */
-export type QuantFileInfo = { filename: string; quant: string; size_mb: number }
+export type MacosGrant = "granted" | "denied" | "not_determined"
+/**
+ * Distinct permission surfaces for the input pipeline, reported together so
+ * the UI can explain a silently dead shortcut (tap created, keys never
+ * delivered) instead of guessing.
+ */
+export type MacosPermissionStatus = { 
+/**
+ * `AXIsProcessTrusted` — event-tap creation.
+ */
+accessibility: MacosGrant; 
+/**
+ * `IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)` — KeyDown/KeyUp
+ * delivery to the tap.
+ */
+input_monitoring: MacosGrant; 
+/**
+ * `IOHIDCheckAccess(kIOHIDRequestTypePostEvent)` — enigo paste
+ * (`CGEventPost`).
+ */
+event_posting: MacosGrant; 
+/**
+ * When set, one surface is missing and the string explains the exact
+ * silent failure the user would otherwise never see (e.g. "the
+ * keyboard tap will deliver only modifier events — enable Input
+ * Monitoring"). `None` when everything needed is granted.
+ */
+degraded_mode: string | null }
+export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean; 
+/**
+ * Downloadable quantizations for catalog models (empty for custom /
+ * probed / legacy entries, so the UI shows no quant picker).
+ */
+quant_files: QuantFileInfo[] }
 /**
  * Where a model comes from and how voxix obtains it — the routing discriminant
  * for downloading and on-disk resolution.
@@ -829,6 +1091,11 @@ export type OverlayStyle = "none" | "minimal" | "live"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
+/**
+ * One downloadable quantization of a catalog model, surfaced to the frontend
+ * so it can offer a quant picker. A stripped-down [`QuantFile`].
+ */
+export type QuantFileInfo = { filename: string; quant: string; size_mb: number }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type SecretMap = Partial<{ [key in string]: string }>
 export type ServiceCapabilities = { requires_server_vad: boolean; prefers_auto_gain: boolean; prefers_noise_reduction: boolean; max_concurrent_streams: number }
@@ -883,6 +1150,22 @@ export type StreamTextEvent = { committed: string; tentative: string }
  * Semantic kind of "working" phase, used to localize the spinner label.
  */
 export type StreamWorkKind = "transcribing" | "polishing"
+/**
+ * Tailscale network information for this device.
+ */
+export type TailscaleInfo = { 
+/**
+ * IPv4 Tailscale address (100.x.x.x), if available.
+ */
+ip: string | null; 
+/**
+ * MagicDNS hostname (e.g. `my-mac.tailxxxxx.ts.net`), if available.
+ */
+dns: string | null; 
+/**
+ * True when Tailscale appears to be installed and running.
+ */
+available: boolean }
 /**
  * UI appearance mode. `System` follows the OS `prefers-color-scheme`; `Light`
  * and `Dark` force one of the two palettes voxix already ships.

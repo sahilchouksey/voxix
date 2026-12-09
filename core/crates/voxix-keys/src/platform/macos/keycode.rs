@@ -273,3 +273,85 @@ pub fn flags_have_fn(flags: CGEventFlags) -> bool {
 pub fn flags_have_alpha_shift(flags: CGEventFlags) -> bool {
     flags.contains(CGEventFlags::MaskAlphaShift)
 }
+
+/// Function-row dual-code resolution (plan §6.3).
+///
+/// The F5-position key emits keycode `0x60` (96) in standard mode and `0xB0`
+/// (176) in media mode ("Use F1…F12 as standard function keys"); `0xB0` is
+/// ALSO the dictation key (`keycodes::DICTATION`, which arrives with
+/// `MaskSecondaryFn` set). Resolve by the secondary-fn flag:
+///
+/// - `0x60` → `Key::F5` always (standard-mode F5; the flag is irrelevant —
+///   holding fn+media-F5 still means F5 semantics for the hotkey).
+/// - `0xB0` + fn-flag → `Key::Dictation` (Globe/mic, existing caveat).
+/// - `0xB0` without fn-flag → `Key::F5` (media-mode F5).
+///
+/// Net effect: a user-recorded `f5` hotkey fires in both function-key modes
+/// with one registration; `dictation` semantics are unchanged.
+///
+/// Any other keycode falls through to [`keycode_to_key`].
+pub fn map_function_row_keycode(keycode: CGKeyCode, secondary_fn: bool) -> Option<Key> {
+    match keycode {
+        keycodes::F5 => Some(Key::F5),
+        keycodes::DICTATION if secondary_fn => Some(Key::Dictation),
+        keycodes::DICTATION => Some(Key::F5),
+        _ => keycode_to_key(keycode),
+    }
+}
+
+#[cfg(test)]
+mod function_row_tests {
+    use super::*;
+
+    /// 0x60 (standard-mode F5) → F5 regardless of the fn flag: the key IS
+    /// F5 in standard mode even when the user holds fn (fn+standard-F5 is
+    /// still F5 semantics for a global hotkey).
+    #[test]
+    fn standard_mode_f5_maps_to_f5_always() {
+        assert_eq!(map_function_row_keycode(keycodes::F5, false), Some(Key::F5));
+        assert_eq!(map_function_row_keycode(keycodes::F5, true), Some(Key::F5));
+    }
+
+    /// 0xB0 with MaskSecondaryFn set → Dictation (Globe/mic semantics).
+    #[test]
+    fn media_mode_with_fn_flag_maps_to_dictation() {
+        assert_eq!(
+            map_function_row_keycode(keycodes::DICTATION, true),
+            Some(Key::Dictation)
+        );
+    }
+
+    /// 0xB0 without the fn flag → F5 (media-mode F5, the plan's fix: an
+    /// `f5` hotkey previously missed these presses entirely).
+    #[test]
+    fn media_mode_without_fn_flag_maps_to_f5() {
+        assert_eq!(
+            map_function_row_keycode(keycodes::DICTATION, false),
+            Some(Key::F5)
+        );
+    }
+
+    /// Non-function-row codes are untouched (fall through to the plain
+    /// table).
+    #[test]
+    fn other_keycodes_fall_through() {
+        assert_eq!(
+            map_function_row_keycode(keycodes::SLASH, false),
+            keycode_to_key(keycodes::SLASH)
+        );
+        assert_eq!(
+            map_function_row_keycode(keycodes::A, true),
+            keycode_to_key(keycodes::A)
+        );
+        assert_eq!(
+            map_function_row_keycode(keycodes::SLASH, false),
+            Some(Key::Slash)
+        );
+        // 0xB0 with the fn flag is dictation — F5 hotkey users keep the
+        // dictation key's own semantics.
+        assert_ne!(
+            map_function_row_keycode(keycodes::DICTATION, true),
+            Some(Key::F5)
+        );
+    }
+}

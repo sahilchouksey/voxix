@@ -3,7 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Group, Row, Btn, Screen } from "./ui";
 import { InfoIcon } from "./icons";
-import { VxLogo } from "./VxLogo";
+import { VxLogoGrid } from "./VxLogoGrid";
 import { useTranslation } from "react-i18next";
 
 export const AboutTab = () => {
@@ -30,7 +30,7 @@ export const AboutTab = () => {
           gap: 8,
         }}
       >
-        <VxLogo size={48} />
+        <VxLogoGrid size={48} />
       </div>
       <Group title="Version">
         <Row

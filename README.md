@@ -4,11 +4,14 @@
 <h1 align="center">voxix</h1>
 
 <p align="center">
-  <em>Local speech-to-text. Press a shortcut, speak, and your words appear — nothing leaves your machine.</em>
+  <em>Local speech-to-text. Press a shortcut, speak, and your words appear wherever you're typing.</em>
 </p>
-<p align="center"><strong>local-first speech-to-text. Voice capture, on-device transcription, paste to anywhere. (vox = voice, xix = xix3r)</strong></p>
 
-voxix is a cross-platform desktop speech-to-text application. Press a keyboard shortcut, speak, and your words appear in whatever text field you are focused on — transcribed entirely on your own computer. No audio leaves the machine, and nothing is sent to a cloud service.
+<p align="center">
+  <img src="assets/intro.gif" alt="voxix intro" width="880" />
+</p>
+
+voxix is a cross-platform desktop dictation app: press a global shortcut, speak, and your words are transcribed on your own machine and typed or pasted into the focused text field. Audio never leaves your computer.
 
 ## How it works
 
@@ -17,75 +20,74 @@ voxix is a cross-platform desktop speech-to-text application. Press a keyboard s
 3. A local transcription model produces the text.
 4. The text is typed or pasted into the focused application.
 
-Models are chosen in the app's model selector. voxix uses local inference engines (`transcribe.cpp` for Whisper-family GGUF models and ONNX-based models such as Parakeet, Moonshine, and SenseVoice). Model files are downloaded once from the voxix model catalog and are then used fully offline.
+Models are chosen in the app's model selector. voxix runs local inference engines (`transcribe.cpp` for Whisper-family GGUF models, and ONNX-based models such as Parakeet, Moonshine and SenseVoice). Model files are downloaded once from the voxix model catalog and then run fully offline.
 
-Coverage at a glance:
+**Features**
 
-- **Shortcuts** — push-to-talk or toggle-style bindings, multiple concurrent bindings, app-specific shortcuts.
-- **Streaming** — streaming-capable models transcribe while you are still speaking.
-- **Translation** — a one-click translate-to-English mode on supporting models.
-- **Dictionary** — custom words appended to the model's vocabulary to improve recognition of names and domain vocabulary.
-- **Post-processing** — optionally pipe transcripts through a large language model (your own API keys) to fix spelling, punctuation, and formatting.
-- **History** — searchable transcription history with save/retry/delete actions and configurable retention.
-- **Overlay** — a floating recording/transcribing pill (platform support varies).
+- **Shortcuts** — push-to-talk or toggle bindings, multiple concurrent bindings, app-specific shortcuts.
+- **Streaming** — streaming-capable models transcribe while you speak.
+- **Translation** — one-click translate-to-English mode on supporting models.
+- **Dictionary** — custom words to improve recognition of names and domain vocabulary.
+- **Post-processing** — optional LLM cleanup of transcripts (your own API keys).
+- **History** — searchable transcription history with save/retry/delete and configurable retention.
+- **Overlay** — floating recording/transcribing pill (platform support varies).
 
 ## Installing
 
-Binary releases are built on every release in GitHub Actions for macOS (Apple Silicon and Intel), Linux (x86_64 and arm64 — deb, rpm, AppImage), and Windows (x64 and arm64). Downloads are attached to the releases page: <https://github.com/sahilchouksey/voxix/releases>
+Prebuilt binaries are attached to the [releases page](https://github.com/sahilchouksey/voxix/releases):
 
 | Platform              | Downloads                   |
 | --------------------- | --------------------------- |
 | macOS (Apple Silicon) | `.dmg`                      |
 | macOS (Intel)         | `.dmg`                      |
+| Windows x64           | `.exe` (NSIS), `.msi`       |
 | Linux x86_64          | `.deb`, `.rpm`, `.AppImage` |
 | Linux arm64           | `.deb`, `.rpm`, `.AppImage` |
-| Windows x64           | `.msi`, NSIS `.exe`         |
-| Windows arm64         | `.msi`, NSIS `.exe`         |
 
-v0.1.0 is the first release built after the repository went public.
+### Platform support
 
-### Verifying the downloads
+| Environment                              | Status                                                   |
+| ---------------------------------------- | -------------------------------------------------------- |
+| macOS 13+ (Intel & Apple Silicon)        | Works                                                    |
+| Linux X11 (GNOME, KDE, XFCE, tiling WMs) | Works                                                    |
+| Hyprland (Wayland)                       | Works                                                    |
+| KDE Plasma Wayland                       | Works                                                    |
+| GNOME Wayland 48+                        | Works (one-time consent)                                 |
+| GNOME Wayland < 48                       | Fail-closed banner                                       |
+| sway / niri / river / labwc / COSMIC     | Passive evdev trigger; compositor bind suggested         |
+| Windows 10/11 (x64, ARM)                 | x64 installers published; runtime validation in progress |
+| Gamescope / Steam Deck                   | Roadmap                                                  |
 
-Every release attaches a `SHA256SUMS` file with the checksums of all artifacts. Download it alongside the artifact, then verify from the directory containing the files:
+Linux text delivery defaults to direct typing (`wtype` / `dotool` / `ydotool` / `kwtype`). GNOME and KDE Wayland need an external typing tool installed; voxix warns rather than failing silently.
+
+### macOS first launch
+
+macOS builds are signed with a project **self-signed** certificate (not an Apple Developer ID) and are not notarized. The stable identity keeps Microphone and Accessibility grants across updates, but Gatekeeper blocks the first launch.
+
+1. Open the `.dmg` for your Mac (`aarch64` = Apple Silicon, `x64` = Intel) and drag **voxix** to `/Applications`.
+2. Open voxix once. When macOS says it cannot verify the developer, go to **System Settings → Privacy & Security**, scroll to the bottom and click **Open Anyway** next to voxix, then authenticate and confirm **Open**. (On macOS 14 and earlier you can right-click the app in Finder → **Open**.)
+3. If macOS says the app "is damaged and can't be opened", clear the quarantine flag once:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/voxix.app
+   ```
+
+After the first launch, updates open normally and granted permissions stay in place.
+
+### Verifying downloads
+
+Every release attaches `SHA256SUMS`, minisign signatures (public key: [`packaging/minisign.pub`](packaging/minisign.pub)) and a GitHub build-provenance attestation:
 
 ```bash
-# macOS
-shasum -a 256 -c SHA256SUMS
-# Linux
-sha256sum -c SHA256SUMS
-```
-
-To check a single file instead of the whole list: `grep <filename> SHA256SUMS | sha256sum -c`.
-
-Every artifact is also signed with the author's minisign key. The public key is at [`packaging/minisign.pub`](packaging/minisign.pub) in this repository. Verify an artifact with:
-
-```bash
+shasum -a 256 -c SHA256SUMS        # macOS
+sha256sum -c SHA256SUMS            # Linux
 minisign -Vm <file> -p packaging/minisign.pub
-```
-
-GitHub also records a build-provenance attestation for each artifact. With `gh` >= 2.49:
-
-```bash
 gh attestation verify <file> --repo sahilchouksey/voxix
 ```
 
-This proves the artifact was produced by the repository's release workflow. It is a statement about build provenance, not about OS-level trust — Gatekeeper and SmartScreen behave the same either way (see below).
+To check a single file: `grep <filename> SHA256SUMS | sha256sum -c`.
 
-### macOS
-
-The builds are ad-hoc signed, not signed with an Apple Developer ID, and not notarized. On first launch Gatekeeper will refuse to open voxix. Either right-click the app and choose **Open**, or remove the quarantine flag:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/voxix.app
-```
-
-### Windows
-
-The Windows artifacts are unsigned in 0.1.0, so SmartScreen will warn on first run. Click **More info**, then **Run anyway**. Signing via SignPath is pending; there is no date for it yet.
-
-### Install from source
-
-If you prefer to build voxix yourself:
+### Build from source
 
 ```bash
 git clone https://github.com/sahilchouksey/voxix.git
@@ -94,82 +96,65 @@ bun install
 bun run tauri build
 ```
 
-Platform-specific build prerequisites are described in [BUILD.md](BUILD.md).
+Platform prerequisites are described in [BUILD.md](BUILD.md).
 
-## Using voxix from the command line
+## Command line
 
-The `voxix` binary accepts flags to control a running instance and to run headlessly:
+The `voxix` binary can drive a running instance and run headlessly:
 
-| Flag                     | Description                                                     |
-| ------------------------ | --------------------------------------------------------------- |
-| `--start-hidden`         | Launch without showing the main window                          |
-| `--no-tray`              | Disable the system tray icon                                    |
-| `--toggle-transcription` | Toggle recording on/off on a running instance                   |
-| `--toggle-post-process`  | Toggle transcription with post-processing on a running instance |
-| `--cancel`               | Cancel the current operation on a running instance              |
-| `--debug`                | Enable verbose (trace) logging                                  |
-| `--transcribe-file FILE` | Transcribe a WAV file (16 kHz mono) headlessly and exit         |
-| `--list-models`          | List available models and exit                                  |
-| `--list-devices`         | List transcription compute devices and exit                     |
-| `--json`                 | Emit machine-readable JSON for the headless commands            |
-| `--help`                 | Show all flags                                                  |
+| Flag                     | Description                                      |
+| ------------------------ | ------------------------------------------------ |
+| `--start-hidden`         | Launch without showing the main window           |
+| `--no-tray`              | Disable the system tray icon                     |
+| `--toggle-transcription` | Toggle recording on a running instance           |
+| `--toggle-post-process`  | Toggle transcription with post-processing        |
+| `--cancel`               | Cancel the current operation                     |
+| `--debug`                | Verbose (trace) logging                          |
+| `--transcribe-file FILE` | Transcribe a 16 kHz mono WAV headlessly and exit |
+| `--list-models`          | List available models and exit                   |
+| `--list-devices`         | List transcription compute devices and exit      |
+| `--json`                 | Machine-readable JSON for headless commands      |
+| `--help`                 | Show all flags                                   |
 
-On Unix systems a running instance can also be toggled with signals:
+On Unix, a running instance can also be controlled with signals:
 
-| Signal    | Action                                                                                                                         |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `SIGUSR2` | Toggle plain recording                                                                                                         |
-| `SIGUSR1` | Toggle recording with post-processing (macOS only — on Linux, `SIGUSR1` is used internally by WebKitGTK and must not be bound) |
-
-This makes integrations with window managers, hotkey daemons, and scripts straightforward:
+| Signal    | Action                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------ |
+| `SIGUSR2` | Toggle plain recording                                                                                 |
+| `SIGUSR1` | Toggle recording with post-processing (macOS only; on Linux `SIGUSR1` is used internally by WebKitGTK) |
 
 ```bash
 voxix --toggle-transcription
 pkill -USR2 -x -n voxix
 ```
 
-## Debug mode
-
-Enable verbose logging with `voxix --debug`, or launch the app with the debug-mode setting. Logs are written to the app data directory shown on the About screen of the settings window.
+Logs are written to the app data directory shown on the About screen; `voxix --debug` enables verbose output.
 
 ## Privacy
 
-- **Audio never leaves your computer.** Recording, voice activity detection, and transcription all run on-device.
-- **No telemetry.** voxix phones home for nothing. Update checking exists but is disabled by default and currently not wired to a feed.
-- **Models are downloaded directly** from the voxix model catalog over HTTPS; downloads are verified with SHA-256 hashes.
-- **Post-processing and transcription helpers connect only to endpoints you configure yourself.** If you never configure an LLM provider, no network request is made during normal use.
+- **Audio never leaves your computer.** Recording, voice activity detection and transcription run on-device.
+- **No telemetry.** voxix phones home for nothing. Update checking exists but is disabled by default and not wired to a feed.
+- **Models are downloaded directly** from the voxix model catalog over HTTPS and verified with SHA-256 hashes.
+- **Helper services connect only to endpoints you configure.** Without an LLM provider configured, no network request is made during normal use.
 
 ## Troubleshooting
 
-### Text does not appear after recording (Linux)
+**Text does not appear after recording (Linux)**  
+Typing into other apps depends on the display server. X11 and XWayland work via enigo; on Wayland choose a typing tool (`wtype`, `dotool`, `ydotool` or `kwtype`) in Settings → Typing tool. GNOME and KDE Wayland have no virtual-keyboard protocol, so an external tool is required.
 
-Typing into other applications depends on display-server support:
+**Linux startup crashes or instability**  
+Usually missing shared libraries — see [BUILD.md](BUILD.md) for the runtime packages. If the GTK layer-shell overlay misbehaves, set `VOXIX_NO_GTK_LAYER_SHELL=1`.
 
-- On X11 and XWayland targets voxix types via enigo.
-- On Wayland (wlroots-style compositors) choose a direct typing tool such as `wtype`, `dotool`, `ydotool`, or `kwtype` in Settings → Typing tool.
-- On GNOME Wayland and KDE Wayland the compositor lacks the virtual-keyboard protocol, so use an external typing tool rather than the default Auto selection.
+**macOS**  
+Grant **Accessibility** (typing) and **Microphone** (recording) in System Settings → Privacy & Security. If recordings silently stop, check those grants.
 
-### Linux startup crashes or instability
-
-- Missing shared libraries are the most common cause; see [BUILD.md](BUILD.md) for the list of runtime packages.
-- If the overlay behaves unexpectedly with the GTK layer shell, set `VOXIX_NO_GTK_LAYER_SHELL=1` to disable that mode.
-
-### macOS
-
-- Grant **Accessibility** permission so voxix can type text, and **Microphone** permission for recording. If scheduled recordings silently stop, check System Settings → Privacy & Security.
-
-### Windows
-
-- Use the Windows paste method setting if the direct paste does not land in the focused application. Vulkan runtime is used for GPU acceleration of Whisper-family models.
+**Windows**  
+If direct paste does not land in the focused app, switch the paste method in Settings. Vulkan is used for GPU acceleration of Whisper-family models.
 
 ## Contributing
 
-Community contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and [CONTRIBUTING_TRANSLATIONS.md](CONTRIBUTING_TRANSLATIONS.md) for translations.
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and [CONTRIBUTING_TRANSLATIONS.md](CONTRIBUTING_TRANSLATIONS.md).
 
 ## License
 
-voxix is MIT licensed. See [LICENSE](LICENSE).
-
-## Primary references (Handy & Hex)
-
-While building voxix, the primary reference implementations were **Handy** and **Hex**. At the time of voxix development, Hex was Mac-only — I built this for myself initially, locally, to use it on Linux; now I have ported it for macOS, Linux, and Windows (though it has not yet been fully tested).
+MIT — see [LICENSE](LICENSE).

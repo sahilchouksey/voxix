@@ -44,7 +44,15 @@ fn pid_alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    // Reuse the daemon-side probe (tasklist-based) so the GUI and the
+    // discovery document agree on liveness. Returning a blanket `false`
+    // here made every Windows service command treat a live daemon as stale.
+    crate::service::discovery::pid_alive_public(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_alive(_pid: u32) -> bool {
     false
 }
@@ -423,15 +431,25 @@ pub async fn service_start(
     }
 
     let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
-    let mut child = std::process::Command::new(&exe)
-        .arg("serve")
-        .arg("--token-stdout")
-        .arg("always")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn daemon: {e}"))?;
+    let mut child = {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("serve")
+            .arg("--token-stdout")
+            .arg("always")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // The daemon is a background child; never give it a console window
+        // (a debug build is console-subsystem and would otherwise create or
+        // inherit one).
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        cmd.spawn()
+            .map_err(|e| format!("failed to spawn daemon: {e}"))?
+    };
 
     // Pump stdout: capture the first-run token line (`vx_…`), drop the rest.
     if let Some(stdout) = child.stdout.take() {
@@ -453,13 +471,14 @@ pub async fn service_start(
             }
         });
     }
-    // Drain stderr so the child never blocks on a full pipe; content is
-    // already on the daemon's own logs when run from a terminal.
+    // Drain stderr so the child never blocks on a full pipe. Each line is
+    // re-logged at the level the daemon gave it (ERROR stays ERROR), so a
+    // daemon error is visible in voxix.log at any Log Level >= it.
     if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
                 match line {
-                    Ok(line) => log::debug!("voxix serve: {line}"),
+                    Ok(line) => crate::service::log_forwarded_daemon_line("voxix serve", &line),
                     Err(_) => break,
                 }
             }
@@ -525,33 +544,63 @@ pub async fn service_stop(
             ));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Windows has no POSIX SIGTERM, so the graceful-stop ladder cannot
+        // run there. The daemon is normally spawned by this GUI, so terminate
+        // it through the stored child handle (std maps kill() to
+        // TerminateProcess on Windows). The shutdown ladder — owned
+        // discovery removal, model unload — is skipped; the instance lock is
+        // released by process death and the stale document is rejected by the
+        // next start's liveness probe.
+        let mut slot = child_slot.0.lock().map_err(|e| e.to_string())?;
+        if let Some(mut child) = slot.take() {
+            child
+                .kill()
+                .map_err(|e| format!("failed to terminate daemon pid {pid}: {e}"))?;
+            let _ = child.wait();
+            return Ok(ServiceStopResult {
+                stopped: true,
+                pid: Some(pid),
+                detail: "terminated".to_string(),
+            });
+        }
+        return Ok(ServiceStopResult {
+            stopped: false,
+            pid: Some(pid),
+            detail: "not spawned by this gui process".to_string(),
+        });
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         return Err("graceful stop is only implemented on unix".to_string());
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        if !pid_alive(pid) {
-            // Reap our child handle if we spawned this daemon.
-            if let Ok(mut slot) = child_slot.0.lock() {
-                if let Some(mut child) = slot.take() {
-                    let _ = child.wait();
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !pid_alive(pid) {
+                // Reap our child handle if we spawned this daemon.
+                if let Ok(mut slot) = child_slot.0.lock() {
+                    if let Some(mut child) = slot.take() {
+                        let _ = child.wait();
+                    }
                 }
+                return Ok(ServiceStopResult {
+                    stopped: true,
+                    pid: Some(pid),
+                    detail: "stopped".to_string(),
+                });
             }
-            return Ok(ServiceStopResult {
-                stopped: true,
-                pid: Some(pid),
-                detail: "stopped".to_string(),
-            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(ServiceStopResult {
+            stopped: false,
+            pid: Some(pid),
+            detail: "timeout".to_string(),
+        })
     }
-    Ok(ServiceStopResult {
-        stopped: false,
-        pid: Some(pid),
-        detail: "timeout".to_string(),
-    })
 }
 
 /// Replace (or clear) the in-memory bearer used by the probes and rotate.
@@ -565,6 +614,28 @@ pub fn service_set_token(
     let mut guard = token_holder.0.lock().map_err(|e| e.to_string())?;
     *guard = token;
     Ok(())
+}
+
+/// Read the gui-client token from disk (`state/gui-client.json`, 0600) and
+/// return the plaintext. The token is stable across daemon restarts and primary
+/// token rotations — the GUI has its own independent credential.
+///
+/// This is a Tauri IPC command: callable only from the GUI process, not over
+/// the network. The token is already on disk at the same path the GUI process
+/// has read access to; this command is a convenience accessor.
+#[tauri::command]
+#[specta::specta]
+pub fn service_get_gui_token(app: AppHandle) -> Result<String, String> {
+    let dir = state_dir(&app)?;
+    let path = dir.join("gui-client.json");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("gui-client.json not found (service may not have run yet): {e}"))?;
+    let body: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("gui-client.json parse error: {e}"))?;
+    body.get("token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "gui-client.json missing 'token' field".to_string())
 }
 
 /// Rotate the primary bearer via `POST /v1/auth/tokens` (`rotate_primary`).
@@ -628,4 +699,135 @@ pub async fn service_rotate_token(
         *guard = Some(rotated.token.clone());
     }
     Ok(rotated)
+}
+
+/// Tailscale network information for this device.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct TailscaleInfo {
+    /// IPv4 Tailscale address (100.x.x.x), if available.
+    pub ip: Option<String>,
+    /// MagicDNS hostname (e.g. `my-mac.tailxxxxx.ts.net`), if available.
+    pub dns: Option<String>,
+    /// True when Tailscale appears to be installed and running.
+    pub available: bool,
+}
+
+fn find_tailscale_bin() -> Option<PathBuf> {
+    // 1. Try PATH first (works on any platform when tailscale is in PATH)
+    #[cfg(windows)]
+    let path_cmd = "tailscale.exe";
+    #[cfg(not(windows))]
+    let path_cmd = "tailscale";
+
+    let mut test_cmd = std::process::Command::new(path_cmd);
+    test_cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        test_cmd.creation_flags(0x08000000);
+    }
+    if let Ok(out) = test_cmd.output() {
+        if out.status.success() {
+            return Some(PathBuf::from(path_cmd));
+        }
+    }
+
+    // 2. Platform-specific known candidate locations
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from(
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/tailscale"));
+        candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/bin/tailscale"));
+        candidates.push(PathBuf::from("/usr/local/bin/tailscale"));
+        candidates.push(PathBuf::from("/bin/tailscale"));
+        candidates.push(PathBuf::from("/snap/bin/tailscale"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join("Tailscale").join("tailscale.exe"));
+        }
+        if let Ok(pfx86) = std::env::var("ProgramFiles(x86)") {
+            candidates.push(PathBuf::from(pfx86).join("Tailscale").join("tailscale.exe"));
+        }
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(la).join("Tailscale").join("tailscale.exe"));
+        }
+        candidates.push(PathBuf::from("C:\\Program Files\\Tailscale\\tailscale.exe"));
+    }
+
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Probe Tailscale for the device's IP and MagicDNS hostname.
+/// Runs `tailscale status --json`; never fails — missing/off returns
+/// `available: false` with null fields.
+#[tauri::command]
+#[specta::specta]
+pub fn service_get_tailscale_info() -> TailscaleInfo {
+    let empty = TailscaleInfo {
+        ip: None,
+        dns: None,
+        available: false,
+    };
+
+    let Some(bin) = find_tailscale_bin() else {
+        return empty;
+    };
+
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["status", "--json"]);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let Ok(out) = cmd.output() else {
+        return empty;
+    };
+    if !out.status.success() {
+        return empty;
+    }
+
+    let Ok(json): Result<serde_json::Value, _> = serde_json::from_slice(&out.stdout) else {
+        return empty;
+    };
+
+    // If backend state is not Running, Tailscale is disconnected or inactive
+    if let Some(state) = json.get("BackendState").and_then(|s| s.as_str()) {
+        if state != "Running" {
+            return empty;
+        }
+    }
+
+    let me = &json["Self"];
+    // First IPv4 address from TailscaleIPs array (CGNAT 100.x.y.z)
+    let ip = me["TailscaleIPs"].as_array().and_then(|arr| {
+        arr.iter().find_map(|v| {
+            v.as_str()
+                .filter(|s| s.starts_with("100.") || s.contains('.'))
+                .map(|s| s.to_string())
+        })
+    });
+    // MagicDNS hostname — trim trailing dot
+    let dns = me["DNSName"]
+        .as_str()
+        .map(|s| s.trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty());
+
+    let available = ip.is_some() || dns.is_some();
+
+    TailscaleInfo { available, ip, dns }
 }

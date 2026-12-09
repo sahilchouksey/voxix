@@ -5,7 +5,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { toast } from "sonner";
 import { commands, events, type HistoryEntry } from "@/bindings";
 import { useSettingsStore } from "@/stores/settingsStore";
-import { Btn, Screen, useEscape } from "./ui";
+import { Btn, Screen, Segmented, useEscape } from "./ui";
 import {
   ClockIcon,
   CopyIcon,
@@ -131,10 +131,297 @@ const MiniPlayer = ({
   </div>
 );
 
+const isImageUrl = (s: string): boolean =>
+  s.startsWith("http") || s.startsWith("data:image");
+
+const MAX_ICON_DATA_URL = 262144;
+const ICON_MAX_DIMENSIONS = [128, 96, 64, 48];
+
+type DecodedImage = ImageBitmap | HTMLImageElement;
+
+const decodeImageFile = async (file: File): Promise<DecodedImage> => {
+  if (typeof createImageBitmap === "function") {
+    return createImageBitmap(file);
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Could not read that image"));
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+};
+
+const imageFileToDataUrl = async (file: File): Promise<string> => {
+  if (!file.type.startsWith("image/")) {
+    throw new Error("Choose an image file");
+  }
+  const source = await decodeImageFile(file);
+  try {
+    const aspect = source.width / source.height;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas is unavailable");
+    for (const maxDim of ICON_MAX_DIMENSIONS) {
+      const width =
+        aspect >= 1 ? maxDim : Math.max(1, Math.round(maxDim * aspect));
+      const height =
+        aspect >= 1 ? Math.max(1, Math.round(maxDim / aspect)) : maxDim;
+      canvas.width = width;
+      canvas.height = height;
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(source, 0, 0, width, height);
+      const dataUrl = canvas.toDataURL("image/png");
+      if (dataUrl.length <= MAX_ICON_DATA_URL) return dataUrl;
+    }
+    throw new Error("Image is too large even after resizing");
+  } finally {
+    if (typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap) {
+      source.close();
+    }
+  }
+};
+
+type ClientIconEditorState = { label: string; initial: string | null };
+
+const ClientIconEditor = ({
+  label,
+  initial,
+  onClose,
+  onSaved,
+}: ClientIconEditorState & {
+  onClose: () => void;
+  onSaved: () => void;
+}) => {
+  const { t } = useTranslation();
+  const initialIsImage = initial ? isImageUrl(initial) : false;
+  const [mode, setMode] = useState<"text" | "image">(
+    initialIsImage ? "image" : "text",
+  );
+  const [value, setValue] = useState(initial ?? "");
+  const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEscape(true, onClose);
+
+  const uploadImage = async (file: File) => {
+    setUploading(true);
+    try {
+      const dataUrl = await imageFileToDataUrl(file);
+      setMode("image");
+      setValue(dataUrl);
+    } catch (e) {
+      toast.error("Could not use that image", {
+        id: `client-icon-upload-${label}`,
+        description: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const trimmed = value.trim();
+  const canSave = mode === "text" ? trimmed.length > 0 : isImageUrl(trimmed);
+
+  const changeMode = (next: "text" | "image") => {
+    if (next === mode) return;
+    setMode(next);
+    setValue((current) => {
+      const image = isImageUrl(current.trim());
+      if (next === "image" && !image) return "";
+      if (next === "text" && image) return "";
+      return current;
+    });
+  };
+
+  const save = async (icon: string | null) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const res = await commands.setClientIcon(label, icon);
+      if (res.status === "ok") {
+        toast.success(icon ? "Icon assigned" : "Icon reset", {
+          id: `client-icon-${label}`,
+          description: label,
+        });
+        onSaved();
+        onClose();
+      } else {
+        toast.error("Failed to save icon", {
+          id: `client-icon-${label}`,
+          description: String(res.error),
+        });
+      }
+    } catch (e) {
+      toast.error("Failed to save icon", {
+        id: `client-icon-${label}`,
+        description: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="voxix-sheet-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Icon for ${label}`}
+      onClick={onClose}
+    >
+      <div
+        className="voxix-card"
+        style={{
+          padding: 16,
+          width: 380,
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          boxShadow: "0 20px 60px rgba(0,0,0,0.5)",
+        }}
+        onClick={(ev) => ev.stopPropagation()}
+      >
+        <div style={{ fontSize: "var(--text-base)", fontWeight: 600 }}>
+          {t("Client icon")}
+        </div>
+        <div className="voxix-cap">
+          {t("Shown next to every entry from {{label}}.", { label })}
+        </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void uploadImage(file);
+          }}
+        />
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <span
+            style={{
+              width: 36,
+              height: 36,
+              flexShrink: 0,
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              overflow: "hidden",
+              borderRadius: 6,
+              border: "1px dashed var(--border)",
+              background: "var(--surface-raised)",
+              fontSize: 18,
+            }}
+            aria-hidden="true"
+            onDragOver={(e) => {
+              if (mode === "image") e.preventDefault();
+            }}
+            onDrop={(e) => {
+              if (mode !== "image") return;
+              e.preventDefault();
+              const file = e.dataTransfer.files?.[0];
+              if (file) void uploadImage(file);
+            }}
+          >
+            {trimmed ? (
+              isImageUrl(trimmed) ? (
+                <img
+                  src={trimmed}
+                  alt=""
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "cover",
+                  }}
+                />
+              ) : (
+                <span>{trimmed}</span>
+              )
+            ) : (
+              <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                {t("none")}
+              </span>
+            )}
+          </span>
+          <Segmented
+            options={[
+              { value: "text", label: "Emoji / text" },
+              { value: "image", label: "Image" },
+            ]}
+            value={mode}
+            onChange={changeMode}
+          />
+        </div>
+        <input
+          className="voxix-input"
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder={
+            mode === "text" ? "🖥 or PC" : "https://… or data:image/…"
+          }
+          maxLength={mode === "text" ? 64 : MAX_ICON_DATA_URL}
+          autoFocus
+          aria-label={
+            mode === "text" ? "Emoji or short text" : "Image URL or data URI"
+          }
+        />
+        <div className="voxix-cap">
+          {mode === "text"
+            ? "Use an emoji or a few characters."
+            : "Paste an image URL or a data:image URI, or upload a file."}
+        </div>
+        {mode === "image" && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Btn
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploading || saving}
+            >
+              {uploading ? "Reading…" : "Upload image"}
+            </Btn>
+            <span className="voxix-cap" style={{ margin: 0 }}>
+              {t("PNG, JPG, GIF, or WebP from your computer.")}
+            </span>
+          </div>
+        )}
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "flex-end",
+            gap: 8,
+            marginTop: 2,
+          }}
+        >
+          <Btn onClick={onClose}>{t("Cancel")}</Btn>
+          <Btn onClick={() => void save(null)} disabled={saving || !initial}>
+            {t("Reset")}
+          </Btn>
+          <Btn
+            variant="primary"
+            onClick={() => void save(trimmed)}
+            disabled={saving || !canSave}
+          >
+            {t("Save")}
+          </Btn>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const HistoryTab = () => {
   const { t } = useTranslation();
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [confirming, setConfirming] = useState(false);
+  const [iconEditor, setIconEditor] = useState<ClientIconEditorState | null>(
+    null,
+  );
   const saveHistory = useSettingsStore((s) => s.settings?.save_history ?? true);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -164,7 +451,17 @@ export const HistoryTab = () => {
   useEffect(() => {
     load();
     const un = events.historyUpdatePayload.listen(() => load());
+    // The transcription service writes its own history row straight into
+    // history.db (mirroring save_entry) when the batch path runs in the
+    // daemon process — it cannot emit the Tauri `history-update-payload`
+    // event, so the list would stay stale until the tab remounts. Poll the
+    // local SQLite store while the tab is mounted so a finished recording
+    // shows up immediately.
+    const poll = window.setInterval(() => {
+      void load();
+    }, 1000);
     return () => {
+      window.clearInterval(poll);
       un.then((f) => f());
     };
   }, [load]);
@@ -302,6 +599,13 @@ export const HistoryTab = () => {
             playing={playerEntry?.id === e.id && playerPlaying}
             onTogglePlay={togglePlayer}
             onDeleted={stopPlayerIfCurrent}
+            onEditClientIcon={(entry) => {
+              if (!entry.client_label) return;
+              setIconEditor({
+                label: entry.client_label,
+                initial: entry.client_icon,
+              });
+            }}
           />
         ))}
       </div>
@@ -380,6 +684,14 @@ export const HistoryTab = () => {
           </div>
         </div>
       )}
+      {iconEditor && (
+        <ClientIconEditor
+          label={iconEditor.label}
+          initial={iconEditor.initial}
+          onClose={() => setIconEditor(null)}
+          onSaved={() => void load()}
+        />
+      )}
     </Screen>
   );
 };
@@ -408,11 +720,13 @@ const Card = ({
   playing,
   onTogglePlay,
   onDeleted,
+  onEditClientIcon,
 }: {
   entry: HistoryEntry;
   playing: boolean;
   onTogglePlay: (entry: HistoryEntry) => void;
   onDeleted: (entry: HistoryEntry) => void;
+  onEditClientIcon: (entry: HistoryEntry) => void;
 }) => {
   const { t } = useTranslation();
   const [copyState, setCopyState] = useState<"idle" | "success" | "error">(
@@ -501,6 +815,60 @@ const Card = ({
       >
         <span className="voxix-cap">{relDate(entry.timestamp)}</span>
         <span className="voxix-cap">{time(entry.timestamp)}</span>
+        {entry.client_label && (
+          <button
+            type="button"
+            className="voxix-cap"
+            onClick={() => onEditClientIcon(entry)}
+            title={
+              entry.client_icon
+                ? `${entry.client_label} — click to change icon`
+                : `Set icon for ${entry.client_label}`
+            }
+            aria-label={
+              entry.client_icon
+                ? `${entry.client_label} — change icon`
+                : `Set icon for ${entry.client_label}`
+            }
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              padding: "1px 6px",
+              margin: 0,
+              borderRadius: 4,
+              background: "var(--surface-raised)",
+              border: "1px solid var(--border)",
+              color: "inherit",
+              cursor: "pointer",
+              fontFamily: "inherit",
+              fontSize: "var(--text-xs)",
+              maxWidth: 120,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {entry.client_icon ? (
+              isImageUrl(entry.client_icon) ? (
+                <img
+                  src={entry.client_icon}
+                  alt=""
+                  style={{
+                    width: 14,
+                    height: 14,
+                    borderRadius: 2,
+                    objectFit: "cover",
+                  }}
+                />
+              ) : (
+                <span aria-hidden="true">{entry.client_icon}</span>
+              )
+            ) : (
+              <span>{entry.client_label}</span>
+            )}
+          </button>
+        )}
         <div style={{ flex: 1 }} />
         {blank ? (
           <button

@@ -3,7 +3,7 @@ pub mod history;
 pub mod models;
 pub mod service;
 
-use crate::settings::{get_settings, write_settings, AppSettings, LogLevel};
+use crate::settings::{get_settings, write_settings_checked, AppSettings, LogLevel};
 use crate::utils::cancel_current_operation;
 use tauri::{AppHandle, Manager};
 
@@ -41,10 +41,20 @@ pub fn set_setting_value(app: AppHandle, key: String, value: String) -> Result<(
     if !map.contains_key(&key) {
         return Err(format!("unknown setting: {}", key));
     }
-    map.insert(key, value);
+    map.insert(key.clone(), value);
     let updated: AppSettings =
         serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
-    write_settings(&app, updated);
+    write_settings_checked(&app, updated)?;
+
+    // The keyboard implementation (and a few other shortcut-affecting keys)
+    // can be rewritten through this generic patch path; a settings change
+    // is one of the re-verify triggers, so the persisted bindings are
+    // re-checked against the backends right after the write.
+    if key == "keyboard_implementation" || key == "post_process_enabled" {
+        if let Err(e) = crate::shortcut::verify_shortcuts(&app, "settings-changed") {
+            log::warn!("verify_shortcuts (settings-changed) reported failures: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -61,9 +71,7 @@ pub fn set_log_level(app: AppHandle, level: LogLevel) -> Result<(), String> {
 
     let mut settings = get_settings(&app);
     settings.log_level = level;
-    write_settings(&app, settings);
-
-    Ok(())
+    write_settings_checked(&app, settings)
 }
 
 /// Try to initialize Enigo (keyboard/mouse simulation).
@@ -103,12 +111,26 @@ pub fn initialize_enigo(app: AppHandle) -> Result<(), String> {
 /// Marker state to track if shortcuts have been initialized.
 pub struct ShortcutsInitialized;
 
+/// Re-verify every persisted shortcut binding: probe liveness, re-register
+/// anything the backend dropped, report the outcome. Idempotent and safe to
+/// call on any trigger (window focus, timer, resume); it never tears down a
+/// live listener, so a healthy layer is left untouched.
+#[specta::specta]
+#[tauri::command]
+pub fn verify_shortcuts(app: AppHandle) -> Result<(), String> {
+    crate::shortcut::verify_shortcuts(&app, "frontend verify")
+}
+
 /// Initialize keyboard shortcuts.
 /// On macOS, this should be called after accessibility permissions are granted.
 /// This is idempotent - calling it multiple times is safe.
 #[specta::specta]
 #[tauri::command]
 pub fn initialize_shortcuts(app: AppHandle) -> Result<(), String> {
+    // The frontend defers this command until model readiness, but keep the
+    // backend check as the authoritative race-safe boundary.
+    crate::model_readiness::validate_selected_model_ready(&app)?;
+
     // Check if already initialized
     if app.try_state::<ShortcutsInitialized>().is_some() {
         log::debug!("Shortcuts already initialized");

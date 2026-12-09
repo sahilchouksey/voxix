@@ -11,7 +11,16 @@ mod commands;
 mod helpers;
 mod input;
 mod llm_client;
+/// macOS permission-surface detection (Accessibility vs Input Monitoring vs
+/// event posting). The module compiles on every platform (FFI bodies are
+/// `#[cfg(target_os = "macos")]`-gated inside; other platforms get the
+/// honest not-applicable command twin), so the `macos_permission_status_
+/// command` ident can be registered in `collect_commands!` unconditionally
+/// — that macro takes bare idents and `Builder::commands` overwrites, so a
+/// cfg-gated registration line is impossible.
+pub mod macos_permissions;
 mod managers;
+mod model_readiness;
 mod overlay;
 mod paste_tx;
 pub mod portable;
@@ -31,6 +40,48 @@ pub use cli::{CliArgs, Command};
 use specta_typescript::{BigIntExportBehavior, Typescript};
 use std::path::PathBuf;
 use tauri_specta::{collect_commands, collect_events, Builder};
+
+/// The app's command set, with the Linux-only sink diagnostics appended.
+/// `collect_commands!` takes bare paths (no per-entry `#[cfg]`), so the
+/// Linux gate lives on this wrapper pair — same reason
+/// `macos_permissions` compiles everywhere (see its module doc).
+/// Forwarded as token trees: a `path` metavariable cannot be re-matched
+/// by the nested macro's `ident` rule.
+#[cfg(target_os = "linux")]
+macro_rules! app_commands {
+    ($($tt:tt)*) => {
+        collect_commands![
+            $($tt)*
+            shortcut::linux_hotkey_sink::get_hotkey_sink_info,
+            shortcut::linux_hotkey_sink::apply_hotkey_sink,
+            shortcut::linux_hotkey_sink::remove_hotkey_sink,
+        ]
+    };
+}
+#[cfg(not(target_os = "linux"))]
+macro_rules! app_commands {
+    ($($tt:tt)*) => {
+        collect_commands![$($tt)*]
+    };
+}
+
+/// The app's event set with the Linux-only safety banner appended (see
+/// [`app_commands`] for why the gate lives here).
+#[cfg(target_os = "linux")]
+macro_rules! app_events {
+    ($($tt:tt)*) => {
+        collect_events![
+            $($tt)*
+            shortcut::linux_hotkey_sink::HotkeySafetyChanged,
+        ]
+    };
+}
+#[cfg(not(target_os = "linux"))]
+macro_rules! app_events {
+    ($($tt:tt)*) => {
+        collect_events![$($tt)*]
+    };
+}
 
 use env_filter::Builder as EnvFilterBuilder;
 use managers::audio::AudioRecordingManager;
@@ -73,29 +124,75 @@ fn level_filter_from_u8(value: u8) -> log::LevelFilter {
     }
 }
 
-fn build_console_filter() -> env_filter::Filter {
-    let mut builder = EnvFilterBuilder::new();
+/// Default per-target silencing for log targets that are pure noise at the
+/// level the rest of the app runs at. `ort::lifetime` emits a TRACE line
+/// for every ONNX Value created or dropped (1567 lines in 2s during a model
+/// load), which rotates the ~1200-line file ring in about two minutes and
+/// hides real diagnostics.
+///
+/// These are DEFAULTS: a directive is added to the builder BEFORE the
+/// user's `RUST_LOG` is parsed, and `env_filter` lets the later directive
+/// win for the same target, so `RUST_LOG=ort::lifetime=trace` still
+/// overrides this.
+pub(crate) const QUIET_LOG_TARGETS: &[(&str, log::LevelFilter)] =
+    &[("ort::lifetime", log::LevelFilter::Off)];
 
-    match std::env::var("RUST_LOG") {
-        Ok(spec) if !spec.trim().is_empty() => {
-            if let Err(err) = builder.try_parse(&spec) {
+/// Whether a log record's target is silenced by default at `level`. Used by
+/// the file and webview targets, which filter on a plain level and have no
+/// per-target directives, so the same noise list applies to every sink.
+/// Mirrors `env_filter`'s own semantics: a record passes a directive when
+/// its level is at or below the directive's level, so with `Off` nothing at
+/// that target passes — which is exactly "silenced at every level".
+pub(crate) fn is_quiet_log_target(target: &str, level: log::Level) -> bool {
+    QUIET_LOG_TARGETS
+        .iter()
+        .any(|(t, max)| target == *t && (*max == log::LevelFilter::Off || level > *max))
+}
+
+/// Apply the default noise directives to a builder. Must run before the
+/// user's `RUST_LOG` spec is parsed so the user can still override.
+pub(crate) fn apply_quiet_log_targets(builder: &mut EnvFilterBuilder) -> &mut EnvFilterBuilder {
+    for (target, level) in QUIET_LOG_TARGETS {
+        builder.filter_module(target, *level);
+    }
+    builder
+}
+
+/// Build the console/daemon filter from an explicit `RUST_LOG` spec (or
+/// `None` when unset). Pure in its inputs so the directive ordering is
+/// unit-testable without racing the process environment.
+pub(crate) fn build_filter_for(
+    rust_log: Option<&str>,
+    default_level: log::LevelFilter,
+) -> env_filter::Filter {
+    let mut builder = EnvFilterBuilder::new();
+    apply_quiet_log_targets(&mut builder);
+
+    match rust_log.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => {
+            if builder.try_parse(spec).is_err() {
                 log::warn!(
-                    "Ignoring invalid RUST_LOG value '{}': {}. Falling back to info-level console logging",
-                    spec,
-                    err
+                    "Ignoring invalid RUST_LOG value '{spec}'. Falling back to {default_level:?} logging"
                 );
-                builder.filter_level(log::LevelFilter::Info);
+                builder.filter_level(default_level);
             }
         }
-        _ => {
-            builder.filter_level(log::LevelFilter::Info);
+        None => {
+            builder.filter_level(default_level);
         }
     }
 
     builder.build()
 }
 
-fn show_main_window(app: &AppHandle) {
+fn build_console_filter() -> env_filter::Filter {
+    build_filter_for(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        log::LevelFilter::Info,
+    )
+}
+
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(main_window) = app.get_webview_window("main") {
         if let Err(e) = main_window.unminimize() {
             log::error!("Failed to unminimize webview window: {}", e);
@@ -148,20 +245,55 @@ fn should_force_show_permissions_window(app: &AppHandle) -> bool {
     false
 }
 
-/// Initialize the history manager, recovering from a corrupt history.db.
+fn should_force_show_model_onboarding(app: &AppHandle) -> bool {
+    match model_readiness::validate_selected_model_ready(app) {
+        Ok(_) => false,
+        Err(reason) => {
+            log::info!("Model onboarding is required; forcing main window visible: {reason}");
+            true
+        }
+    }
+}
+
+/// Initialize the history manager, recovering from a *corrupt* history.db.
 ///
 /// `HistoryManager::new` opens (and migrates) the database; corruption makes
 /// it fail, and the previous behaviour was to `.expect(...)` inside setup,
 /// aborting the app on every launch. Instead: quarantine the corrupt files
 /// aside, retry once with a fresh database, and only if that also fails show
 /// a blocking dialog and exit cleanly — never unwind past setup.
+///
+/// Quarantine is reserved for genuine corruption (`SQLITE_CORRUPT` /
+/// `SQLITE_NOTADB`, see [`is_history_corruption`]). Any other failure — a
+/// migration error, a locked file, an I/O error — leaves the user's database
+/// exactly where it is and surfaces as a visible startup error. Treating a
+/// migration error as corruption silently renamed away the user's entire
+/// history (B1): the daemon could hand the GUI a full-schema table at
+/// `user_version=0`, the GUI's `ALTER TABLE … ADD COLUMN` failed with
+/// "duplicate column name", and the "recovery" destroyed the data it was
+/// meant to save.
 fn initialize_history_manager(app_handle: &AppHandle) -> Arc<HistoryManager> {
     match HistoryManager::new(app_handle) {
         Ok(manager) => Arc::new(manager),
         Err(first_err) => {
+            if !is_history_corruption(&first_err) {
+                fatal_history_error(
+                    app_handle,
+                    &format!(
+                        "voxix could not open or migrate its history database.\n\n\
+                         {}\n\n\
+                         The database was left untouched (it is not corrupt, so it \
+                         was not quarantined). Another voxix process may hold a \
+                         newer schema, or the file may be locked. See the log for \
+                         details.\n\n\
+                         The application will now exit.",
+                        first_err
+                    ),
+                );
+            }
             log::error!(
-                "Failed to initialize history manager: {first_err}. \
-                 Quarantining corrupt history database and retrying."
+                "History database is corrupt: {first_err}. \
+                 Quarantining it and retrying with a fresh database."
             );
             quarantine_history_db(app_handle);
             match HistoryManager::new(app_handle) {
@@ -173,18 +305,248 @@ fn initialize_history_manager(app_handle: &AppHandle) -> Arc<HistoryManager> {
                          After quarantining the corrupt database: {retry_err}\n\n\
                          The application will now exit."
                     );
-                    eprintln!("fatal: {message}");
-                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-                    let _ = app_handle
-                        .dialog()
-                        .message(&message)
-                        .title("voxix — History database error")
-                        .kind(MessageDialogKind::Error)
-                        .blocking_show();
-                    std::process::exit(1);
+                    fatal_history_error(app_handle, &message);
                 }
             }
         }
+    }
+}
+
+/// Show a blocking error dialog with `message`, log it, and exit. Shared by
+/// both non-recoverable history-database paths so neither unwinds past setup.
+fn fatal_history_error(app_handle: &AppHandle, message: &str) -> ! {
+    log::error!("fatal history database error: {message}");
+    eprintln!("fatal: {message}");
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    let _ = app_handle
+        .dialog()
+        .message(message)
+        .title("voxix — History database error")
+        .kind(MessageDialogKind::Error)
+        .blocking_show();
+    std::process::exit(1)
+}
+
+/// Whether a history-database open/migrate failure means the *file itself* is
+/// corrupt — `SQLITE_CORRUPT` (11) or `SQLITE_NOTADB` (26) — as opposed to a
+/// healthy file the schema of which this build cannot migrate.
+///
+/// Walks the whole error chain: `HistoryManager::new` wraps
+/// `rusqlite_migration::Error`, whose `source()` is the underlying
+/// `rusqlite::Error`, and either layer may carry the SQLite failure code. Only
+/// these two codes justify renaming away the user's data; everything in the
+/// `SQLITE_ERROR` family ("duplicate column name", "no such table"), busy,
+/// read-only, and I/O errors must propagate as a visible error instead.
+pub(crate) fn is_history_corruption(err: &anyhow::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(current) = source {
+        if let Some(rusqlite::Error::SqliteFailure(ffi, _)) =
+            current.downcast_ref::<rusqlite::Error>()
+        {
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) {
+                return true;
+            }
+        }
+        if let Some(rusqlite_migration::Error::RusqliteError { err, .. }) =
+            current.downcast_ref::<rusqlite_migration::Error>()
+        {
+            if let rusqlite::Error::SqliteFailure(ffi, _) = err {
+                if matches!(
+                    ffi.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                ) {
+                    return true;
+                }
+            }
+        }
+        source = current.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod history_init_tests {
+    use super::is_history_corruption;
+    use rusqlite_migration::Migrations;
+
+    /// Reproduce the GUI's own migration (`HistoryManager::init_database`) on
+    /// an existing file and return the error, if it fails.
+    fn run_gui_migrations(db: &std::path::Path) -> Result<(), anyhow::Error> {
+        let mut conn = rusqlite::Connection::open(db)?;
+        Migrations::new(crate::managers::history::MIGRATIONS.to_vec()).to_latest(&mut conn)?;
+        Ok(())
+    }
+
+    /// The documented daemon-first install (systemd unit up before the GUI
+    /// ever ran): the daemon creates the full 11-column table. Invariant
+    /// (crawler D2 / P5): the GUI must then migrate that DB to latest — NOT
+    /// fail on "duplicate column" and exit. The daemon stamps the table it
+    /// creates with the `user_version` whose schema that DDL is, so M1 is a
+    /// no-op (`IF NOT EXISTS`), M2–M5 are already satisfied, and M8/M9 run.
+    /// Before the fix the table was left at `user_version=0`, M2's
+    /// `ALTER TABLE … ADD COLUMN` hit "duplicate column name", and since
+    /// `f5f60d4` that is a fatal dialog on EVERY launch with the SDK rows
+    /// unreachable.
+    #[test]
+    fn daemon_first_schema_migrates_to_latest_and_keeps_rows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        let conn = rusqlite::Connection::open(&db).expect("open");
+        // Exactly what `service::audio_record::save_gui_history_entry`
+        // creates on a fresh install, twice (two SDK requests).
+        for (name, text) in [("voxix-1.wav", "first"), ("voxix-2.wav", "second")] {
+            crate::service::audio_record::save_gui_history_entry(
+                dir.path(),
+                name,
+                text,
+                None,
+                None,
+            )
+            .expect("daemon writes into a fresh db");
+        }
+        // The daemon must have stamped the version its DDL corresponds to
+        // (the pre-index version: the daemon's DDL has no unique index).
+        let stamped: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(
+            stamped,
+            crate::managers::history::UNIQUE_FILE_NAME_VERSION - 1,
+            "the daemon must stamp user_version on the table it creates"
+        );
+        drop(conn);
+
+        // THE DEFECT: the GUI's chain failed here on "duplicate column name".
+        run_gui_migrations(&db).expect("a daemon-created DB must migrate to latest");
+
+        let conn = rusqlite::Connection::open(&db).expect("reopen");
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, crate::managers::history::UNIQUE_FILE_NAME_VERSION);
+        // The user's SDK rows are intact and reachable.
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT file_name, transcription_text FROM transcription_history ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect");
+        assert_eq!(
+            rows,
+            vec![
+                ("voxix-1.wav".to_string(), "first".to_string()),
+                ("voxix-2.wav".to_string(), "second".to_string())
+            ]
+        );
+        // And the index landed on the daemon-written table.
+        let indexed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name='transcription_history_file_name_uq'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(indexed, 1);
+    }
+
+    /// The B1 half still holds: a daemon-created table that is NOT
+    /// stampable — modelled here as the raw DDL at `user_version=0` — is a
+    /// schema conflict, never corruption. This pins the classifier so the
+    /// fatal-dialog path cannot regress into quarantine.
+    #[test]
+    fn daemon_first_schema_at_version_zero_is_not_treated_as_corruption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        let conn = rusqlite::Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE transcription_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_name TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                saved BOOLEAN NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                transcription_text TEXT NOT NULL,
+                post_processed_text TEXT,
+                post_process_prompt TEXT,
+                post_process_requested BOOLEAN NOT NULL DEFAULT 0,
+                client_label TEXT,
+                client_icon TEXT
+            );",
+        )
+        .expect("unstamped daemon-shaped table");
+        drop(conn);
+
+        let err = run_gui_migrations(&db).expect_err("unstamped schema conflicts with M2");
+
+        assert!(
+            !is_history_corruption(&err),
+            "a migration error must never be classified as corruption: {err:#}"
+        );
+        // The message names the schema conflict so the user can act on it.
+        let text = format!("{err:#}");
+        assert!(text.contains("duplicate column name"), "{text}");
+        assert!(text.contains("ALTER TABLE transcription_history"), "{text}");
+    }
+
+    /// A genuinely corrupt file is still corruption: `SQLITE_NOTADB` for
+    /// garbage bytes (the exact bytes a truncated/interrupted write leaves).
+    #[test]
+    fn garbage_file_is_corruption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        std::fs::write(&db, b"this is not a database at all, just garbage bytes")
+            .expect("write garbage");
+
+        let err = run_gui_migrations(&db).expect_err("garbage is not a database");
+        assert!(
+            is_history_corruption(&err),
+            "SQLITE_NOTADB must still be classified as corruption: {err:#}"
+        );
+    }
+
+    /// An empty (zero-byte) file is what a fresh `Connection::open` leaves
+    /// before any DDL; SQLite treats it as a brand-new database. The GUI must
+    /// migrate it normally, so this is neither an error nor corruption.
+    #[test]
+    fn empty_file_migrates_cleanly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("history.db");
+        std::fs::write(&db, b"").expect("write empty");
+        run_gui_migrations(&db).expect("an empty file is a valid new database");
+    }
+
+    /// Other SQLite failure codes must not be mistaken for corruption. Built
+    /// directly so the test pins the code→verdict mapping, independent of
+    /// whether a given failure can be reproduced on this host.
+    #[test]
+    fn only_corrupt_and_notadb_are_corruption() {
+        use rusqlite::{ffi::Error as FfiError, Error as SqliteError};
+        let corruption = |code| {
+            let e: anyhow::Error = SqliteError::SqliteFailure(FfiError::new(code), None).into();
+            is_history_corruption(&e)
+        };
+        assert!(corruption(rusqlite::ffi::SQLITE_CORRUPT));
+        assert!(corruption(rusqlite::ffi::SQLITE_NOTADB));
+        // SQLITE_ERROR (1): the "duplicate column name" family — the B1 case.
+        assert!(!corruption(rusqlite::ffi::SQLITE_ERROR));
+        assert!(!corruption(rusqlite::ffi::SQLITE_BUSY));
+        assert!(!corruption(rusqlite::ffi::SQLITE_READONLY));
+        assert!(!corruption(rusqlite::ffi::SQLITE_CANTOPEN));
+        assert!(!corruption(rusqlite::ffi::SQLITE_IOERR));
+    }
+
+    /// Non-SQLite errors (e.g. a plain I/O error wrapped by anyhow) are never
+    /// corruption.
+    #[test]
+    fn io_error_is_not_corruption() {
+        let e: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "x").into();
+        assert!(!is_history_corruption(&e));
     }
 }
 
@@ -219,6 +581,144 @@ fn quarantine_history_db(app_handle: &AppHandle) {
                 e
             ),
         }
+    }
+}
+
+/// Best-effort auto-start of the voxix service daemon at GUI launch.
+///
+/// If the daemon is already running (discovery.json present and /alive
+/// returns 200), this is a no-op. If not, it spawns `<this-binary> serve
+/// --token-stdout always` and waits briefly for the discovery document to
+/// appear. Failure is non-fatal — the user can still start it manually.
+///
+/// On Unix, the child's nice level is reset to 0 via `pre_exec` before exec
+/// so the daemon is never penalized for the GUI's scheduling class.
+fn auto_start_service_daemon(app_handle: &AppHandle) {
+    use std::io::{BufRead, BufReader};
+
+    let state_dir = match crate::portable::app_data_dir(app_handle)
+        .map(|d| d.join("state"))
+        .map_err(|e| format!("cannot resolve state dir: {e}"))
+    {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("auto-start: {e}");
+            return;
+        }
+    };
+
+    // Check if the daemon is already running.
+    if let Some(doc) = service::discovery::read_document(&state_dir) {
+        if service::discovery::alive_probe(doc.port) {
+            log::info!("auto-start: daemon already running on port {}", doc.port);
+            return;
+        }
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!("auto-start: cannot resolve current executable: {e}");
+            return;
+        }
+    };
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("serve")
+        .arg("--token-stdout")
+        .arg("always")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // The daemon is a background child; never give it a console window (a
+    // debug build is console-subsystem and would otherwise create or inherit one).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    // Reset the child's nice level to 0 so the daemon is not penalized for
+    // the GUI's scheduling class (SSH sessions may inherit nice 1–9).
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("auto-start: failed to spawn daemon: {e}");
+            return;
+        }
+    };
+
+    // Drain stdout: capture first-run token and seed the holder if needed.
+    if let Some(stdout) = child.stdout.take() {
+        if let Some(holder) = app_handle.try_state::<commands::service::ServiceTokenHolder>() {
+            let token_slot = std::sync::Arc::clone(&holder.0);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("vx_") {
+                        let mut guard = token_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        // Only update if the holder is still empty (the
+                        // gui-client token from ensure_client_for_gui() is
+                        // preferred and was already seeded above).
+                        if guard.is_none() {
+                            *guard = Some(trimmed.to_string());
+                            log::info!("auto-start: captured first-run daemon token");
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    // Drain stderr so the child never blocks on a full pipe. Each line is
+    // re-logged at the level the daemon gave it (ERROR stays ERROR), so a
+    // daemon error is visible in voxix.log at any Log Level >= it.
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                match line {
+                    Ok(line) => service::log_forwarded_daemon_line("auto-start serve", &line),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    // Keep the child handle so the GUI can stop a daemon it auto-started
+    // (the same stop path service_start uses). The handle is otherwise
+    // dropped here, leaving the stop command with nothing to signal.
+    if let Some(slot) = app_handle.try_state::<commands::service::ServiceDaemonChild>() {
+        if let Ok(mut guard) = slot.0.lock() {
+            *guard = Some(child);
+        }
+    }
+
+    // Wait (bounded) for the daemon to publish its discovery document.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(doc) = service::discovery::read_document(&state_dir) {
+            if service::discovery::alive_probe(doc.port) {
+                log::info!("auto-start: daemon ready on port {}", doc.port);
+                return;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            log::warn!("auto-start: daemon did not become ready within 10 s");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -262,10 +762,26 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // path as the phone and any SDK client; no in-process service anymore.
     match service::inproc::ensure_client_for_gui() {
         Ok((base, token)) => {
+            // Push the gui-client token into ServiceTokenHolder so the GUI
+            // can probe /v1/health and /v1/status immediately without the
+            // user ever pasting a token.
+            if let Some(holder) = app_handle.try_state::<commands::service::ServiceTokenHolder>() {
+                if let Ok(mut guard) = holder.0.lock() {
+                    *guard = Some(token.clone());
+                    log::info!("gui-client token seeded into ServiceTokenHolder");
+                }
+            }
             app_handle.manage(service::inproc::GuiClientState(std::sync::Mutex::new(
                 Some((base, token)),
             )));
             log::info!("voxix service client registered (url recorded; bearer in state dir)");
+
+            // Auto-start the daemon if it is not already running. This is a
+            // best-effort background attempt; failure is non-fatal.
+            let auto_start_handle = app_handle.clone();
+            std::thread::spawn(move || {
+                auto_start_service_daemon(&auto_start_handle);
+            });
         }
         Err(e) => {
             log::warn!("voxix service client registration failed: {e}")
@@ -276,6 +792,32 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // The frontend is responsible for calling the `initialize_shortcuts` command
     // after permissions are confirmed (on macOS) or after onboarding completes.
     // This matches the pattern used for Enigo initialization.
+
+    // Own the Hyprland key-sink lifecycle: the manager must exist before
+    // `initialize_shortcuts` runs so the checked registration paths can route
+    // through it. It self-gates to Hyprland + Wayland sessions (inert
+    // elsewhere) and starts its event monitor only where the policy applies.
+    #[cfg(target_os = "linux")]
+    app_handle.manage(
+        shortcut::linux_hotkey_sink::HotkeySinkManager::<tauri::Wry>::new(app_handle.clone()),
+    );
+
+    // GlobalShortcuts portal consent state (GNOME 48+ / KDE Wayland, Batch
+    // C): one managed cell the gate's Portal branch uses as bookkeeping for
+    // in-flight consent polls (which bindings are Pending). Each printable
+    // registration spawns its own consent task owning its `PortalBackend`;
+    // this is the shared anchor beside the Hyprland sink manager so the
+    // bookkeeping survives across registration calls and is inspectable
+    // from any `AppHandle`.
+    #[cfg(target_os = "linux")]
+    app_handle.manage(shortcut::portal_backend::PortalGateState::default());
+
+    // Backend-side re-verify triggers (Linux: logind resume-from-suspend).
+    // Best-effort monitors that heal silently-dropped listeners through the
+    // shared re-verify pass; the frontend focus/visibility triggers cover
+    // the rest.
+    #[cfg(target_os = "linux")]
+    shortcut::system_triggers::start_reverify_monitors(app_handle);
 
     // Set up signal handlers for toggling transcription. On Linux, SIGUSR1 is
     // deliberately not handled — it belongs to WebKitGTK's garbage collector
@@ -489,6 +1031,81 @@ mod headless_guard_tests {
     }
 }
 
+#[cfg(test)]
+mod log_filter_tests {
+    use super::*;
+    use log::Log as _;
+
+    fn record(target: &'static str, level: log::Level) -> log::Record<'static> {
+        log::Record::builder()
+            .level(level)
+            .target(target)
+            .args(format_args!("x"))
+            .build()
+    }
+
+    /// The `ort::lifetime` TRACE firehose (one line per ONNX Value) rotated
+    /// the file log ring in ~2 minutes and hid real diagnostics. The default
+    /// directive list must silence it.
+    #[test]
+    fn default_directives_silence_ort_lifetime() {
+        let f = build_filter_for(None, log::LevelFilter::Trace);
+        assert!(
+            !f.matches(&record("ort::lifetime", log::Level::Trace)),
+            "ort::lifetime TRACE must be off by default, even at a Trace log level"
+        );
+    }
+
+    /// Silencing is per target: everything else still passes at its level.
+    #[test]
+    fn quiet_targets_do_not_affect_other_targets() {
+        let f = build_filter_for(None, log::LevelFilter::Trace);
+        assert!(f.matches(&record("ort::session", log::Level::Trace)));
+        assert!(f.matches(&record("service::batch", log::Level::Info)));
+        assert!(f.matches(&record("voxix_app_lib::actions", log::Level::Debug)));
+    }
+
+    /// A user `RUST_LOG` still overrides the default: the directive is added
+    /// BEFORE the spec is parsed, and the later directive wins.
+    #[test]
+    fn rust_log_overrides_the_default() {
+        let f = build_filter_for(Some("trace,ort::lifetime=trace"), log::LevelFilter::Info);
+        assert!(
+            f.matches(&record("ort::lifetime", log::Level::Trace)),
+            "an explicit RUST_LOG directive must win over the default"
+        );
+    }
+
+    /// A user spec that does not mention the target keeps the default.
+    #[test]
+    fn rust_log_without_the_target_keeps_it_quiet() {
+        let f = build_filter_for(Some("trace"), log::LevelFilter::Info);
+        assert!(!f.matches(&record("ort::lifetime", log::Level::Trace)));
+        assert!(f.matches(&record("anything_else", log::Level::Trace)));
+    }
+
+    /// A spec `env_filter` genuinely rejects (`=maybe` is not a level; a
+    /// bare non-level token is accepted as a module directive, which the
+    /// daemon separately warns about) falls back to the default level, and
+    /// the noise stays quiet.
+    #[test]
+    fn invalid_rust_log_falls_back_and_stays_quiet() {
+        let f = build_filter_for(Some("service::x=maybe"), log::LevelFilter::Info);
+        assert!(!f.matches(&record("ort::lifetime", log::Level::Trace)));
+        assert!(f.matches(&record("service::x", log::Level::Info)));
+    }
+
+    /// The file/webview targets filter on a plain level; they must apply the
+    /// same noise list, since that is where the firehose actually landed.
+    #[test]
+    fn is_quiet_log_target_matches_only_the_noise_target() {
+        assert!(is_quiet_log_target("ort::lifetime", log::Level::Trace));
+        assert!(is_quiet_log_target("ort::lifetime", log::Level::Error));
+        assert!(!is_quiet_log_target("ort::session", log::Level::Trace));
+        assert!(!is_quiet_log_target("voxix_app_lib", log::Level::Trace));
+    }
+}
+
 /// Headless one-shot transcription for the `--transcribe-file` / `--list-devices`
 /// path. Drives the same `TranscriptionManager::transcribe` the app uses; no
 /// mic, no VAD, no download. Returns a process exit code (0 ok, 1 runtime
@@ -691,7 +1308,7 @@ pub fn run(cli_args: CliArgs) {
     let console_filter = build_console_filter();
 
     let specta_builder = Builder::<tauri::Wry>::new()
-        .commands(collect_commands![
+        .commands(app_commands![
             shortcut::change_binding,
             shortcut::reset_binding,
             shortcut::change_ptt_setting,
@@ -741,12 +1358,15 @@ pub fn run(cli_args: CliArgs) {
             shortcut::voxix_keys::start_voxix_keys_recording,
             shortcut::voxix_keys::stop_voxix_keys_recording,
             commands::cancel_operation,
+            overlay::report_overlay_content_size,
             commands::get_app_settings,
             commands::get_default_settings,
             commands::set_log_level,
             commands::initialize_enigo,
             commands::initialize_shortcuts,
+            commands::verify_shortcuts,
             commands::set_setting_value,
+            macos_permissions::macos_permission_status_command,
             commands::models::get_available_models,
             commands::models::download_model,
             commands::models::delete_model,
@@ -759,7 +1379,9 @@ pub fn run(cli_args: CliArgs) {
             commands::service::service_start,
             commands::service::service_stop,
             commands::service::service_set_token,
+            commands::service::service_get_gui_token,
             commands::service::service_rotate_token,
+            commands::service::service_get_tailscale_info,
             commands::audio::update_microphone_mode,
             commands::audio::get_available_microphones,
             commands::audio::set_selected_microphone,
@@ -769,6 +1391,7 @@ pub fn run(cli_args: CliArgs) {
             commands::audio::check_custom_sounds,
             commands::audio::set_clamshell_microphone,
             commands::history::get_history_entries,
+            commands::history::set_client_icon,
             commands::history::get_audio_file_path,
             commands::history::delete_history_entry,
             commands::history::delete_all_history,
@@ -776,7 +1399,7 @@ pub fn run(cli_args: CliArgs) {
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
         ])
-        .events(collect_events![
+        .events(app_events![
             managers::history::HistoryUpdatePayload,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,
@@ -787,12 +1410,18 @@ pub fn run(cli_args: CliArgs) {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
             .map(|dir| PathBuf::from(dir).join("../ui/bindings.ts"))
             .unwrap_or_else(|_| PathBuf::from("../ui/bindings.ts"));
-        specta_builder
-            .export(
-                Typescript::default().bigint(BigIntExportBehavior::Number),
-                &manifest_dir,
-            )
-            .expect("Failed to export typescript bindings");
+        // Regenerating bindings is a developer convenience. An installed debug
+        // build runs from an arbitrary working directory where this relative
+        // path may not exist or be writable, so never abort the app over it.
+        if let Err(err) = specta_builder.export(
+            Typescript::default().bigint(BigIntExportBehavior::Number),
+            &manifest_dir,
+        ) {
+            log::warn!(
+                "failed to export typescript bindings to {}: {err}",
+                manifest_dir.display()
+            );
+        }
     }
 
     let invoke_handler = specta_builder.invoke_handler();
@@ -840,6 +1469,7 @@ pub fn run(cli_args: CliArgs) {
                     .filter(|metadata| {
                         let file_level = FILE_LOG_LEVEL.load(Ordering::Relaxed);
                         metadata.level() <= level_filter_from_u8(file_level)
+                            && !is_quiet_log_target(metadata.target(), metadata.level())
                     }),
                     // Stream logs to the webview (via the `log://log` event) so the
                     // debug panel's live log viewer can show them in real time. Only
@@ -849,6 +1479,7 @@ pub fn run(cli_args: CliArgs) {
                         WEBVIEW_LOG_STREAMING.load(Ordering::Relaxed)
                             && metadata.level()
                                 <= level_filter_from_u8(FILE_LOG_LEVEL.load(Ordering::Relaxed))
+                            && !is_quiet_log_target(metadata.target(), metadata.level())
                     }),
                 ])
                 .build(),
@@ -893,6 +1524,7 @@ pub fn run(cli_args: CliArgs) {
         ))
         .manage(commands::service::ServiceTokenHolder::default())
         .manage(commands::service::ServiceDaemonChild::default())
+        .manage(settings::SettingsCacheCell::<tauri::Wry>::default())
         .manage(cli_args.clone())
         .setup(move |app| {
             specta_builder.mount_events(app);
@@ -991,6 +1623,15 @@ pub fn run(cli_args: CliArgs) {
             // the Carbon fallback. See secure_input.rs and issue #1578.
             secure_input::init(&app_handle);
 
+            // Startup permission diagnostics (macOS): warn once when the
+            // tap would silently deliver only FlagsChanged (Accessibility
+            // granted, Input Monitoring missing — VoiceInk #735 class) or
+            // when paste injection is missing Accessibility. Same
+            // status surface as the `macos_permission_status_command`
+            // read; no prompt is ever shown.
+            #[cfg(target_os = "macos")]
+            crate::macos_permissions::log_startup_permissions();
+
             // Populate the overlay-enabled cache from initial settings so the
             // audio path (overlay::emit_levels, called ~24 Hz during recording)
             // can do a single atomic load instead of reading the Tauri store.
@@ -1017,7 +1658,8 @@ pub fn run(cli_args: CliArgs) {
             // CLI --start-hidden flag overrides the setting.
             // But if permission onboarding is required, always show the window.
             let should_hide = settings.start_hidden || cli_args.start_hidden;
-            let should_force_show = should_force_show_permissions_window(&app_handle);
+            let should_force_show = should_force_show_model_onboarding(&app_handle)
+                || should_force_show_permissions_window(&app_handle);
 
             // If start_hidden but tray is disabled, we must show the window
             // anyway. Without a tray icon, the dock is the only way back in.
@@ -1069,6 +1711,16 @@ pub fn run(cli_args: CliArgs) {
             tauri::RunEvent::Exit => {
                 if let Some(tm) = app.try_state::<Arc<TranscriptionManager>>() {
                     let _ = tm.unload_model();
+                }
+                // Stop the hotkey-sink monitor, unregister listeners, and
+                // remove process-owned Hyprland sinks (external binds are
+                // never touched). No-op where the manager was not managed;
+                // the state only exists on Linux.
+                #[cfg(target_os = "linux")]
+                if let Some(manager) =
+                    app.try_state::<Arc<shortcut::linux_hotkey_sink::HotkeySinkManager>>()
+                {
+                    manager.shutdown();
                 }
             }
             _ => {}

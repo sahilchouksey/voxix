@@ -1,6 +1,7 @@
 name: "Release"
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 
 concurrency:
   group: release
@@ -73,9 +74,11 @@ jobs:
           - platform: "macos-26" # for Arm based macs (M1 and above). Uses macOS 26 for Apple Intelligence SDK.
             args: "--target aarch64-apple-darwin"
             target: "aarch64-apple-darwin"
+            sign-macos: true
           - platform: "macos-latest" # for Intel based macs. macos-latest resolves to ARM64 since July 2026; use -large for x64.
             args: "--target x86_64-apple-darwin"
             target: "x86_64-apple-darwin"
+            sign-macos: true
           - platform: "ubuntu-22.04" # Build .deb on 22.04
             args: "--bundles deb"
             target: "x86_64-unknown-linux-gnu"
@@ -86,11 +89,8 @@ jobs:
             args: "--bundles appimage,deb,rpm"
             target: "aarch64-unknown-linux-gnu"
           - platform: "windows-latest"
-            args: ""
+            args: "--bundles msi,nsis"
             target: "x86_64-pc-windows-msvc"
-          - platform: "windows-11-arm" # for ARM64 Windows runner
-            args: "--target aarch64-pc-windows-msvc"
-            target: "aarch64-pc-windows-msvc"
 
     uses: ./.github/workflows/build.yml
     with:
@@ -98,6 +98,7 @@ jobs:
       target: ${{ matrix.target }}
       build-args: ${{ matrix.args }}
       sign-binaries: false
+      sign-macos: ${{ matrix.sign-macos || false }}
       asset-prefix: "voxix"
       upload-artifacts: false
       release-id: ${{ needs.create-release.outputs.release-id }}
@@ -108,6 +109,7 @@ jobs:
 
   verify:
     needs: [create-release, publish-tauri]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' && needs.publish-tauri.result != 'failure' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

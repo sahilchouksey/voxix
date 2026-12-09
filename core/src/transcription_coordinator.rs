@@ -63,6 +63,10 @@ enum ExecCommand {
     Discard {
         epoch: ProcessingId,
     },
+    /// A lone double-tap-only tap: show a hint, touch no stage.
+    Hint {
+        binding_id: String,
+    },
     Cancel {
         epoch: ProcessingId,
     },
@@ -354,6 +358,13 @@ fn apply(
             *stage = Stage::Idle;
             ExecCommand::Discard { epoch }
         }
+        Output::Hint { binding } => {
+            // No stage transition: nothing started or stopped, we only tell
+            // the user how to trigger the gesture.
+            ExecCommand::Hint {
+                binding_id: binding,
+            }
+        }
         Output::Cancel => {
             let epoch = take_epoch(next_epoch);
             if !matches!(stage, Stage::Processing { .. }) {
@@ -443,6 +454,7 @@ fn executor_loop(app: AppHandle, rx: Receiver<ExecCommand>, result_tx: Sender<Co
             ExecCommand::Stop { epoch, .. }
             | ExecCommand::Discard { epoch }
             | ExecCommand::Cancel { epoch } => ExecResult::Failed { epoch: *epoch },
+            ExecCommand::Hint { .. } => ExecResult::Discarded,
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute_command(&app, command)
@@ -495,6 +507,18 @@ fn execute_command(app: &AppHandle, command: ExecCommand) -> ExecResult {
         }
         ExecCommand::Discard { .. } => {
             run_discard(app);
+            ExecResult::Discarded
+        }
+        ExecCommand::Hint { binding_id } => {
+            let hotkey = crate::settings::get_settings(app)
+                .bindings
+                .get(&binding_id)
+                .map(|binding| binding.current_binding.clone())
+                .unwrap_or_else(|| "the shortcut".to_string());
+            crate::overlay::show_error_overlay(
+                app,
+                &format!("Double-tap {hotkey} to start recording"),
+            );
             ExecResult::Discarded
         }
         ExecCommand::Cancel { .. } => {

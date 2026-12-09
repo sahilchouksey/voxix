@@ -82,6 +82,11 @@ pub(crate) enum Output {
     Discard {
         binding: String,
     },
+    /// A lone tap in double-tap-only mode: nothing started, so tell the user
+    /// to double-tap instead of leaving the press unexplained.
+    Hint {
+        binding: String,
+    },
     Cancel,
     None,
 }
@@ -207,6 +212,13 @@ impl Gesture {
         self.contaminated = false;
         self.state = State::Idle;
         let Some(recording) = self.recording.take() else {
+            // A lone tap in double-tap-only mode started nothing; hint the
+            // double tap instead of staying silent.
+            if settings.double_tap_only {
+                return Output::Hint {
+                    binding: armed.binding,
+                };
+            }
             return Output::None;
         };
         let held = armed
@@ -671,7 +683,8 @@ mod tests {
         let mut g = Gesture::new();
         assert_eq!(press(&mut g, 0, s), Output::None);
         assert_eq!(release(&mut g, 50, s), Output::None);
-        assert_eq!(timeout(&mut g, 400, s), Output::None); // lone tap: nothing
+        // Lone tap: nothing starts, but the user is told to double-tap.
+        assert_eq!(timeout(&mut g, 400, s), Output::Hint { binding: binding() });
         assert_eq!(press(&mut g, 500, s), Output::None); // fresh lone tap
         assert_eq!(release(&mut g, 550, s), Output::None);
 

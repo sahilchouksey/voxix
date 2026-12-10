@@ -1,5 +1,5 @@
 //! Service state: shared config, engine, auth verifier, session registry,
-//! admission capacity, and the single-permit inference lease (SDK plan §3.3).
+//! admission capacity, and the single-permit inference lease.
 
 use crate::service::api::{SessionResponse, StatusResponse};
 use crate::service::auth::AuthFailureObserver;
@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, OwnedSemaphorePermit, Semaphore};
 
 // ---------------------------------------------------------------------------
-// M3: Patchable configuration (PATCH /v1/config live-apply).
+// Patchable configuration (PATCH /v1/config live-apply).
 // ---------------------------------------------------------------------------
 
 /// The subset of config that can be mutated at runtime via PATCH /v1/config.
@@ -32,7 +32,7 @@ pub struct PatchableConfig {
     pub pause_max_ms: u64,
     pub save_history_default: bool,
     pub vad_enabled_default: bool,
-    /// Opt-in Opus codec for the v1 audio plane (SDK plan §6; default off).
+    /// Opt-in Opus codec for the v1 audio plane (default off).
     /// Live-patchable while the `service-opus` feature is compiled in.
     pub opus_enabled: bool,
 }
@@ -53,7 +53,7 @@ impl PatchableConfig {
 }
 
 // ---------------------------------------------------------------------------
-// M3: Batch job registry.
+// Batch job registry.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +89,7 @@ pub struct BatchJob {
 }
 
 // ---------------------------------------------------------------------------
-// M3: WS ticket (one-use, 60 s, session-bound).
+// WS ticket (one-use, 60 s, session-bound).
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -102,10 +102,10 @@ pub struct WsTicket {
     /// Set to true after first use.
     pub consumed: bool,
 }
-/// Terminal sessions remain queryable this long (SDK plan §9: 10 minutes).
+/// Terminal sessions remain queryable this long (10 minutes).
 pub const SESSION_TERMINAL_RETENTION_MS: u64 = 600_000;
 
-/// Per-session outbound queue capacity (SDK plan §6/§15 S1): stale `partial`
+/// Per-session outbound queue capacity: stale `partial`
 /// coalescing keeps the newest of each turn; the terminal pair (final + its
 /// terminal error/close) always fits via reserve before overflow is declared.
 pub const OUTBOUND_QUEUE_CAPACITY: usize = 32;
@@ -141,7 +141,7 @@ pub struct SessionState {
     pub audio_received_ms: u64,
     pub last_audio_seq: u64,
     pub last_event_seq: u64,
-    /// Effective VAD configuration negotiated at create (§3.4).
+    /// Effective VAD configuration negotiated at create.
     pub vad: crate::service::api::VadConfig,
     /// Whether the session wants partial events.
     pub partial_results: bool,
@@ -149,7 +149,7 @@ pub struct SessionState {
     pub negotiated_audio: crate::service::api::NegotiatedAudio,
     pub final_result: Option<Value>,
     pub error: Option<Value>,
-    // M3 resume fields (§15 S2/S3): memory-only, never projected to clients.
+    // Resume fields: memory-only, never projected to clients.
     /// Current resume token (rotated on each successful resume). None until
     /// the first `started` event is emitted.
     pub resume_token: Option<String>,
@@ -254,7 +254,7 @@ pub struct ServiceState {
     /// Broadcast to WS tasks when a rotation occurs.
     pub auth_epoch_tx: broadcast::Sender<u64>,
     /// Broadcast bus for engine stream-text partials → active WS sessions
-    /// (§6 `partial`; service owns the single bus, sessions attribute).
+    /// (`partial`; service owns the single bus, sessions attribute).
     pub stream_text: broadcast::Sender<StreamTextFrame>,
     /// Nonterminal session registry.
     pub live: Mutex<HashMap<String, SessionState>>,
@@ -273,22 +273,22 @@ pub struct ServiceState {
     /// Fires when a session transitions terminal via REST (cancel/finish) so
     /// an in-flight WS task can observe and tear down without re-terminalizing.
     pub cancelled_notifications: broadcast::Sender<String>,
-    /// Compare-and-swap slot for model preparation (§15 G7 single-flight):
+    /// Compare-and-swap slot for model preparation (single-flight):
     /// exactly one prepare runs at a time; a concurrent CAS refusal answers
     /// 409 `prepare-busy`. Held for the whole prepare including the SSE tail.
     pub prepare_slot: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Live prepare stages keyed by model id (polling fallback projection).
     pub prepares:
         std::sync::Mutex<std::collections::HashMap<String, crate::service::api::PrepareStage>>,
-    /// M3: The command slot shared between prepare and batch admission. A
+    /// The command slot shared between prepare and batch admission. A
     /// concurrent batch → prepare returns 409 prepare-busy; concurrent batch
     /// → batch returns 429 queue-full.
     pub command_slot: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// M3: Batch job registry keyed by job_id.
+    /// Batch job registry keyed by job_id.
     pub jobs: Mutex<HashMap<String, BatchJob>>,
-    /// M3: One-use WS tickets keyed by ticket string.
+    /// One-use WS tickets keyed by ticket string.
     pub ws_tickets: Mutex<HashMap<String, WsTicket>>,
-    /// M3: Service-owned history database (optional; None if init failed).
+    /// Service-owned history database (optional; None if init failed).
     pub service_history: Option<Arc<crate::service::history::ServiceHistory>>,
     pub started_at_ms: u64,
 }
@@ -391,7 +391,7 @@ impl ServiceState {
     }
 
     /// Session-token sub-credential check. Wrong or missing token behaves
-    /// identically to an unknown id, so ids cannot be probed (§15 G9/G14).
+    /// identically to an unknown id, so ids cannot be probed.
     pub fn verify_session_token(&self, session_id: &str, presented: Option<&str>) -> bool {
         let Some(token) = presented else {
             return false;
@@ -469,7 +469,7 @@ impl ServiceState {
         let _ = self.cancelled_notifications.send(id.to_string());
     }
 
-    /// Engine status projection + service-level fields (§15 S6/S8).
+    /// Engine status projection + service-level fields.
     pub fn status(&self) -> StatusResponse {
         let st: EngineRuntimeStatus = EngineRuntime::status(&*self.engine);
         let lease_holder = self
@@ -494,7 +494,7 @@ impl ServiceState {
     }
 
     // ------------------------------------------------------------------
-    // M3: auth epoch / rotation helpers.
+    // Auth epoch / rotation helpers.
     // ------------------------------------------------------------------
 
     /// Rotate the primary bearer token: store the new verifier, bump the epoch,
@@ -558,7 +558,7 @@ impl ServiceState {
     }
 
     // ------------------------------------------------------------------
-    // M3: WS ticket helpers.
+    // WS ticket helpers.
     // ------------------------------------------------------------------
 
     /// Mint and register a one-use ticket. Returns `(ticket_string, expires_at_rfc3339)`.
@@ -607,7 +607,7 @@ impl ServiceState {
     }
 
     // ------------------------------------------------------------------
-    // M3: batch job registry.
+    // Batch job registry.
     // ------------------------------------------------------------------
 
     pub fn register_job(&self, job: BatchJob) {
@@ -644,7 +644,7 @@ impl ServiceState {
     }
 
     // ------------------------------------------------------------------
-    // M3: resume token helpers.
+    // Resume token helpers.
     // ------------------------------------------------------------------
 
     /// Update the resume token + epoch for a live session. Called when the

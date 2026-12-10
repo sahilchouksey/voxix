@@ -1,5 +1,5 @@
 /**
- * Browser capture → SDK core mapping (spec §8 web helper): getUserMedia →
+ * Browser capture → SDK core mapping: getUserMedia →
  * AudioWorklet (real device rate, downmixed mono) → RtResampler → 16 kHz
  * PCM16 frames feeding `session.pushAudio`. No ScriptProcessorNode anywhere;
  * mic capture requires HTTPS/localhost.

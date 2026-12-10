@@ -1,5 +1,5 @@
 /** PCM16 conversion helpers shared by the web capture path (session pushes
- * decode as i16/32768.0, §6). */
+ * decode as i16/32768.0). */
 
 /** Clamp [-1..1] + scale to i16. */
 export function packPcm16(samples: number[]): Int16Array {

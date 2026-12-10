@@ -1,4 +1,4 @@
-//! Process-policy acceptance (SDK plan §15 G8/G22).
+//! Process-policy acceptance.
 //!
 //! Acceptance gates: interactive QoS for spawned/transcription processes (no
 //! background/eco throttling) and, on Linux, a systemd unit of `Type=notify`

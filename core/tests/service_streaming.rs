@@ -1,10 +1,10 @@
-//! M2 streaming integration suite (SDK plan §6/§11/§12-M2/§15).
+//! Service streaming integration suite.
 //!
 //! Full Axum router + tokio-tungstenite WS client over the deterministic
-//! TestEngine. Covers the M2 acceptance rows: ordered hello→started once per
+//! TestEngine. Covers the streaming behavior: ordered hello→started once per
 //! session, single-socket admission refusal (503 + Retry-After, the HTTP
 //! mirror of the WS 1013 overflow), cumulative acks, final-only turns,
-//! client-VAD mode, pause/ping/resume flow, cancel semantics, the §6 gap
+//! client-VAD mode, pause/ping/resume flow, cancel semantics, the frame gap
 //! rules, and the exactly-one-terminal invariant.
 
 use std::net::SocketAddr;

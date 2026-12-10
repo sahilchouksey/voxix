@@ -1,7 +1,7 @@
 //! GlobalShortcuts portal backend (GNOME 48+ / KDE Wayland) — the
 //! suppression + legitimacy layer behind the fail-closed gate.
 //!
-//! Design consequence (plan §2.3): VoxiX's *trigger* stays evdev
+//! Design consequence: VoxiX's *trigger* stays evdev
 //! (voxix-keys) on Wayland; the portal only stops the focused app from also
 //! receiving the printable key. `Activated`/`Deactivated` streams are
 //! liveness evidence and are **never dispatched** as a second trigger path
@@ -47,7 +47,7 @@ pub(crate) const PORTAL_APP_ID: &str = "dev.xix3r.voxix";
 const POLL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long the caller may keep re-polling before settling Blocked (15 s ×
-/// 10 min, §6.1). Purely informational here — the timer lives with the gate.
+/// 10 min). Purely informational here — the timer lives with the gate.
 pub(crate) const CONSENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 pub(crate) const CONSENT_POLL_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -131,7 +131,7 @@ pub(crate) fn next_state(state: PortalConsent, event: ConsentEvent) -> PortalCon
 }
 
 /// User-facing message for a binding waiting on portal consent (the
-/// Pending banner text, §6.1). The re-poll is bounded: 15 s × 10 min, then
+/// Pending banner text). The re-poll is bounded: 15 s × 10 min, then
 /// the binding settles Blocked with the same text — the user must act.
 pub(crate) fn portal_pending_message(raw: &str, compositor: &str) -> String {
     let settings_hint = match compositor {
@@ -149,7 +149,7 @@ pub(crate) fn portal_pending_message(raw: &str, compositor: &str) -> String {
 }
 
 /// User-facing message when the portal registration failed after a grant
-/// existed (retryable runtime failure, §6.1's `PortalFailed` class).
+/// existed (retryable runtime failure, the `PortalFailed` class).
 pub(crate) fn portal_failed_message(raw: &str, detail: &str) -> String {
     format!(
         "Voxix lost its portal registration for '{raw}' ({detail}). \
@@ -239,8 +239,8 @@ pub(crate) struct PortalBackend {
     session_death: Option<Mutex<std::sync::mpsc::Receiver<bool>>>,
 }
 
-/// Managed app state anchoring the gate's portal bookkeeping (Batch C
-/// integration): which bindings currently have a consent poll in flight.
+/// Managed app state anchoring the gate's portal bookkeeping: which
+/// bindings currently have a consent poll in flight.
 /// The gate records a binding when its Portal branch reports Pending and
 /// clears the record when the binding is re-registered, so repeated
 /// registrations (resume, re-save) don't read a finished poller as live.
@@ -272,7 +272,7 @@ impl PortalBackend {
         })
     }
 
-    /// Portal interface version, for init diagnostics (§6.1).
+    /// Portal interface version, for init diagnostics.
     pub fn version(&self) -> u32 {
         self.portal.version()
     }
@@ -391,7 +391,7 @@ impl PortalBackend {
 
     /// Arm the death evidence the gate's consent task reacts to: a
     /// session ends either by the portal closing its bus name (portal
-    /// restart — the §6.1 StreamDeath trigger) or an explicit Closed.
+    /// restart — the StreamDeath trigger) or an explicit Closed.
     ///
     /// ashpd 0.13's `Session::receive_closed` returns a stream that
     /// borrows the session (no `+ use<>` in this release — `receive_
@@ -460,7 +460,7 @@ impl PortalBackend {
 
     /// Subscribe to the portal's Activated stream. **Log-only**: these
     /// events prove the portal sees the chord, but the evdev listener is
-    /// the trigger — dispatching here would double-fire (§2.3 guard).
+    /// the trigger — dispatching here would double-fire.
     /// The stream ends on portal restart, which the caller maps to
     /// `StreamDeath` → `rebind_all`.
     pub async fn spawn_liveness_logger(&self) -> Result<(), PortalError> {
@@ -630,7 +630,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Message fixtures (§6.1 wording)
+    // Message fixtures
     // ------------------------------------------------------------------
 
     #[test]

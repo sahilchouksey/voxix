@@ -3,7 +3,7 @@
 #
 # Demonstrates:
 #   POST   /v1/sessions        — admission-controlled create. Body is
-#                                {"model_id"|"model"?, "language"?} plus the M2 keys
+#                                {"model_id"|"model"?, "language"?} plus the session keys
 #                                (task/audio/vad/partial_results/save_history/
 #                                client_session_key); unknown fields → 422.
 #                                503 service_full (admission) / 503 service_busy
@@ -77,7 +77,7 @@ print('--- POST /v1/sessions {"model_idd": "typo"} (unknown field → 422) ---')
 status, body = call("POST", "/v1/sessions", {"model_idd": "typo"})
 show("POST /v1/sessions (unknown field)", status, body)
 if status != 422:
-    print(f"note: expected 422 for unknown field, got {status} — is this an M3+ build?", file=sys.stderr)
+    print(f"note: expected 422 for unknown field, got {status} — is this a recent build?", file=sys.stderr)
 
 # --- POST /v1/sessions — the real create -------------------------------------
 print("--- POST /v1/sessions ---")

@@ -7,7 +7,7 @@
 #     GET /v1/sessions/{id}/stream with `?ticket=…` instead of the bearer
 #     header (runtimes where Authorization cannot be attached to a socket).
 #
-# Semantics ( §11 + bearer middleware):
+# Semantics (session protocol + bearer middleware):
 #   * Bearer remains required for REST; the ticket substitutes for the bearer
 #     ONLY on the WS upgrade path — and only when it is valid, unexpired and
 #     unconsumed. Consumption happens inside the upgrade handler.

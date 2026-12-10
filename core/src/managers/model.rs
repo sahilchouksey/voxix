@@ -1113,7 +1113,7 @@ impl ModelManager {
     /// The only ordered way to reconcile the selection: re-derive
     /// `is_downloaded` from disk **first**, then consult it.
     ///
-    /// Invariant (BUG2 row H): never call
+    /// Invariant: never call
     /// [`reconcile_selected_model_if_needed`](Self::reconcile_selected_model_if_needed)
     /// on the daemon's registry without a prior
     /// [`update_download_status`](Self::update_download_status) in the same
@@ -2377,7 +2377,7 @@ mod tests {
         fs::write(repo_dir.join("refs").join(revision), revision).unwrap();
     }
 
-    /// Regression (BUG2): a registry built while the artifact was absent must
+    /// Regression: a registry built while the artifact was absent must
     /// flip to downloaded once the HF cache layout appears on disk — this is
     /// exactly what the daemon's registry sees after the GUI downloads.
     #[test]
@@ -2416,7 +2416,7 @@ mod tests {
     /// The load path must consult the filesystem, not a stale flag: after the
     /// refresh the selection must survive reconciliation. With the stale
     /// flag `reconcile_selected_model_if_needed` would clear the user's
-    /// selection and onboarding — the latent BUG2 row H.
+    /// selection and onboarding — a latent stale-registry bug.
     #[test]
     fn reconcile_keeps_selection_once_artifact_appears() {
         let temp = TempDir::new().unwrap();

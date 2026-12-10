@@ -1,10 +1,10 @@
 /**
- * VoxixSession — one WS media-plane session (protocol v1 §6/§11, as
+ * VoxixSession — one WS media-plane session (protocol v1, as
  * implemented by the service):
  *
  *   connect() → hello         (barrier: no start before hello)
  *   start()   → started       (barrier: no audio before it)
- *   pushAudio(frame, ms)      (§6 binary frames, client seq from 0)
+ *   pushAudio(frame, ms)      (binary frames, client seq from 0)
  *   pause()   → paused        (the audio-acceptance barrier)
  *   resume()  → wire `resume` (no wire event; the tap gets a synthesized one)
  *   stop()    → final (exactly one), then the server closes 1000
@@ -12,7 +12,7 @@
  *   close()   → local teardown (idempotent)
  *
  * `events` is a bounded drop-oldest single-consumer AsyncIterable tap
- * (§15 G25): a second concurrent consumer errors strictly.
+ * (bounded drop-oldest): a second concurrent consumer errors strictly.
  *
  * Ordering: every pushAudio validates, encodes, and sends synchronously
  * before its promise resolves (any bufferedAmount backpressure happens
@@ -65,7 +65,7 @@ export type SessionPhase =
   | "failed"
   | "closed";
 
-/** start() additions: optional M3 resume fencing pair (echoed in `start`). */
+/** start() additions: optional resume fencing pair (echoed in `start`). */
 export interface SessionStartOptions {
   resume?: { resume_token: string; resume_epoch: number };
 }
@@ -87,7 +87,7 @@ export interface VoxixSessionConfig {
   finalMs?: number;
   /** cancel grace: server close after the control (ms). */
   closeGraceMs?: number;
-  /** App-level ping cadence (§15 S5 liveness; also refreshes paused
+  /** App-level ping cadence (liveness; also refreshes paused
    * budgets). */
   pingIntervalMs?: number;
 }
@@ -199,7 +199,7 @@ export class VoxixSession {
     return this.created.streaming_mode;
   }
 
-  /** Mutable session facts after `started` (M3 fencing pair). */
+  /** Mutable session facts after `started` (fencing pair). */
   get resumeCredentials(): ResumeCredentials | undefined {
     return this.lastResume;
   }
@@ -239,7 +239,7 @@ export class VoxixSession {
 
   /**
    * Send the start barrier and await `started` — the model snapshot, the
-   * backend, and the M3 resume pair (minted on first start; rotated on a
+   * backend, and the resume pair (minted on first start; rotated on a
    * resumed start) arrive with it.
    */
   async start(options?: SessionStartOptions): Promise<void> {
@@ -402,7 +402,7 @@ export class VoxixSession {
     }
   }
 
-  /** Suppress results (G5): no final ever arrives; resolves when the
+  /** Suppress results: no final ever arrives; resolves when the
    * service closes the socket or the bounded grace elapses. */
   async cancel(): Promise<void> {
     if (this.cancelWaiter) {
@@ -513,7 +513,7 @@ export class VoxixSession {
       signal.addEventListener("abort", () => {
         if (this.isTerminal) return;
         // Local abort: close the socket; the service tears the session down
-        // (M2 §7 socket-death semantics) — waiters reject cancelled.
+        // (socket-death semantics) — waiters reject cancelled.
         try {
           socket.onclose?.({ code: 1000, reason: "aborted" });
           socket.close(1000, "aborted");
@@ -748,7 +748,7 @@ export class VoxixSession {
     }
   }
 
-  /** App-level ping loop (§15 S5: pings refresh paused/idle liveness). */
+  /** App-level ping loop (pings refresh paused/idle liveness). */
   private armPings(): void {
     this.pingTimerClear();
     this.pingTimer = setInterval(() => {
@@ -843,7 +843,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Map a WS close code onto the tagged errors (§9 close-code table). */
+/** Map a WS close code onto the tagged errors (close-code table). */
 export function closeError(
   code: number,
   reason: string,

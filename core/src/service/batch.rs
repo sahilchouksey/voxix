@@ -1,4 +1,4 @@
-//! M3 batch transcription surface (SDK plan §7 / §15 G11).
+//! Batch transcription surface.
 //!
 //! POST /v1/transcriptions:
 //! - Admission slot taken BEFORE body read (anti-slowloris).
@@ -21,7 +21,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-/// 64 MiB body cap (§15 G11).
+/// 64 MiB body cap.
 pub const BATCH_BODY_CAP: usize = 64 * 1024 * 1024;
 /// Normalized-sample cap: 16,777,216 f32 samples ≈ 17.5 min at 16 kHz.
 pub const BATCH_SAMPLE_CAP: usize = 16_777_216;
@@ -380,7 +380,7 @@ pub async fn post_transcriptions(
     // `X-History-Mode: gui`: the GUI is the one caller that has already
     // saved the file, so skipping `persist_wav` is safe for it. In service
     // mode a bare name must NOT suppress persistence, or the row points at
-    // a file the daemon never wrote (BUG3 review H1 / crawler D5) — so the
+    // a file the daemon never wrote — so the
     // header is ignored unless the mode is `gui`.
     let caller_recording = match history_mode {
         HistoryMode::Gui => request
@@ -534,7 +534,7 @@ pub async fn post_transcriptions(
         // entry the user can Retry. The GUI sends X-History-Mode: gui and
         // writes its own single row (success or failure) keyed on its own
         // WAV name, so the service never produces a second row for the same
-        // recording (I2).
+        // recording.
         let mut history_entry_id = None;
         if still_processing && history_mode == HistoryMode::Service {
             let text = result_field

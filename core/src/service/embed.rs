@@ -1,4 +1,4 @@
-//! Embedded child launch mode (SDK plan §15 G1.1).
+//! Embedded child launch mode.
 //!
 //! `serve --embed` binds `127.0.0.1:0`, generates a fresh per-child token,
 //! writes no discovery file, takes no instance/engine locks, and sends no
@@ -50,7 +50,7 @@ pub async fn stdin_eof() {
         match stdin.read(&mut buf).await {
             Ok(0) | Err(_) => return,
             Ok(_) => {
-                // Inputs on stdin are ignored in M1: the handshake speaks
+                // Inputs on stdin are ignored: the handshake speaks
                 // typed JSON on stdout only.
                 continue;
             }
@@ -58,7 +58,7 @@ pub async fn stdin_eof() {
     }
 }
 
-/// Bind an ephemeral loopback listener (G1.1: `127.0.0.1:0`).
+/// Bind an ephemeral loopback listener (`127.0.0.1:0`).
 pub async fn bind_embed_listener() -> Result<TcpListener, String> {
     TcpListener::bind("127.0.0.1:0")
         .await

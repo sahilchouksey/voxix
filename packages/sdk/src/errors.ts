@@ -1,6 +1,6 @@
 /**
  * The SDK error model: exactly six concrete, tagged classes — every failure
- * maps onto one of them (spec §15 G4: no per-failure class taxonomy).
+ * maps onto one of them (no per-failure class taxonomy).
  *
  * Every error carries:
  * - `code`       — the SDK-side tag (`transport` | `auth` | `protocol` | `service` | `model` | `cancelled`)

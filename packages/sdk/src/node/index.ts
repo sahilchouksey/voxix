@@ -1,5 +1,5 @@
 /** Node subpath: file helpers + the embedded-child `create()`. This module
- * is imported only from Node/Bun-shaped runtimes (spec §10 node helpers). */
+ * is imported only from Node/Bun-shaped runtimes (node helpers). */
 export {
   create,
   parseReadyLine,

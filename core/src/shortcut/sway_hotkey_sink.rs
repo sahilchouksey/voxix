@@ -1,4 +1,4 @@
-//! sway i3-IPC sink driver (Batch B) — runtime `bindcode`/`bindsym` over
+//! sway i3-IPC sink driver — runtime `bindcode`/`bindsym` over
 //! `$SWAYSOCK`, reload reconciliation, and the fail-closed reconnect model.
 //!
 //! sway exposes binding modes and config text, not applied runtime binds:
@@ -507,7 +507,7 @@ impl CompositorSinkDriver for SwayDriver {
 
     fn ensure(&self, spec: &SinkSpec) -> Result<EnsureReceiptKind, HotkeySafetyError> {
         // Primary: the layout-independent code form. Rejected => ONE
-        // keysym-form retry (mirrors Batch A's bounded fallback); both
+        // keysym-form retry (the same bounded fallback); both
         // failing is the typed ApplyFailed path — the manager blocks.
         match self.apply_form(spec, SwayBindForm::Code) {
             Ok(()) => {
@@ -594,7 +594,7 @@ mod tests {
 
     #[test]
     fn sway_bind_args_fixtures() {
-        // Code form (plan §5.3 fixture strings; --no-warn is part of the
+        // Code form (fixture strings; --no-warn is part of the
         // argument because the health check re-applies silently).
         let spec = sway_spec("super+/", SinkBindMode::Code);
         assert_eq!(
@@ -952,7 +952,7 @@ mod tests {
     }
 
     // ==================================================================
-    // Manager integration (Batch B commit 3): the sink state machine
+    // Manager integration: the sink state machine
     // driven by the sway driver.
     // ==================================================================
 

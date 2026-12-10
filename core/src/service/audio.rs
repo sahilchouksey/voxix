@@ -1,6 +1,6 @@
-//! Per-session audio pipeline (SDK plan §6/§3.4/§11).
+//! Per-session audio pipeline.
 //!
-//! - The §6 binary frame header imported exactly as numbered there: `VX`
+//! - The binary frame header imported exactly as numbered there: `VX`
 //!   magic, version 1, codec `1=pcm_s16le`, big-endian u32 audio sequence
 //!   (starts 0), big-endian u16 frame duration (10/20/30/40/60), big-endian
 //!   u16 flags (bit 0 = discontinuity, others zero), then little-endian
@@ -13,9 +13,9 @@
 //!   20 ms network frames are re-batched, never re-implemented), gates the
 //!   audio the decoder receives (speech-only, as the desktop recorder does),
 //!   and reports speech boundaries for `speech_start`/`speech_end` plus the
-//!   `auto_finalize_ms` countdown (§3.4/§15 G7).
+//!   `auto_finalize_ms` countdown.
 //! - The bounded normalized-audio accumulator is the WAV-accumulator role
-//!   from §12 M2: the final-only fallback decodes exactly what was received,
+//!   for streaming: the final-only fallback decodes exactly what was received,
 //!   capped by the session duration bound.
 
 use crate::audio_toolkit::vad::{
@@ -27,13 +27,13 @@ use anyhow::Result;
 pub const SAMPLE_RATE_HZ: u32 = 16_000;
 pub const VAD_FRAME_MS: u32 = 30;
 pub const VAD_FRAME_SAMPLES: usize = (SAMPLE_RATE_HZ as usize) * VAD_FRAME_MS as usize / 1000;
-/// Audio frame codec identifiers (§6 binary header): `1 = pcm_s16le` (mandatory
+/// Audio frame codec identifiers (binary header): `1 = pcm_s16le` (mandatory
 /// baseline), `2 = opus` (negotiated when the `service-opus` feature is on).
 pub const CODEC_PCM_S16LE: u8 = 1;
 pub const CODEC_OPUS: u8 = 2;
 pub const AUDIO_HEADER_BYTES: usize = 12;
 pub const FLAG_DISCONTINUITY: u16 = 1;
-/// Legal frame durations per §6 binary header table.
+/// Legal frame durations per the binary header table.
 pub const LEGAL_FRAME_DURATIONS: [u16; 5] = [10, 20, 30, 40, 60];
 
 /// A parsed client audio frame.
@@ -86,7 +86,7 @@ pub fn frame_payload_samples(duration_ms: u16) -> usize {
     (SAMPLE_RATE_HZ as usize) * duration_ms as usize / 1000
 }
 
-/// Parse the fixed §6 binary frame.
+/// Parse the fixed binary frame.
 pub fn parse_audio_frame(bytes: &[u8]) -> Result<AudioFrame, FrameError> {
     if bytes.len() < AUDIO_HEADER_BYTES {
         return Err(FrameError::Short);
@@ -129,7 +129,7 @@ pub fn parse_audio_frame(bytes: &[u8]) -> Result<AudioFrame, FrameError> {
     })
 }
 
-/// Serialize a frame back to its §6 wire shape (tests + golden vectors).
+/// Serialize a frame back to its wire shape (tests + golden vectors).
 pub fn encode_audio_frame(frame: &AudioFrame) -> Vec<u8> {
     let mut out = Vec::with_capacity(AUDIO_HEADER_BYTES + frame.pcm.len() * 2);
     out.push(b'V');
@@ -150,7 +150,7 @@ pub fn encode_audio_frame(frame: &AudioFrame) -> Vec<u8> {
     out
 }
 
-/// `i16 / 32768.0 → f32` per §6.
+/// `i16 / 32768.0 → f32`.
 pub fn pcm_to_f32(pcm: &[i16]) -> Vec<f32> {
     pcm.iter().map(|s| *s as f32 / 32768.0).collect()
 }
@@ -161,7 +161,7 @@ pub fn silence_f32(duration_ms: u64) -> Vec<f32> {
 }
 
 /// Merge arbitrary input chunk durations into the exact 30 ms frames the
-/// canonical VAD consumes (§6: "server re-batches to 30 ms for existing
+/// canonical VAD consumes ("server re-batches to 30 ms for existing
 /// VAD"). The carry never exceeds one frame.
 pub struct Rebatcher {
     carry: Vec<f32>,
@@ -189,8 +189,8 @@ impl Rebatcher {
     }
 }
 
-/// Boundary events surfaced for the WS layer (§6 `speech_start`/`speech_end`,
-/// §15 G7 `finalizing {source:"vad"}`).
+/// Boundary events surfaced for the WS layer (`speech_start`/`speech_end`,
+/// `finalizing {source:"vad"}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VadEvent {
     SpeechStarted { audio_ms: u64 },
@@ -210,12 +210,12 @@ pub struct VadEffects {
 
 /// The session's server-VAD wrapper. `client`/`disabled` modes bypass the
 /// detector entirely (speech-only input / all-input respectively) and never
-/// emit boundaries (§3.4).
+/// emit boundaries.
 pub struct SessionVad {
     mode: crate::service::api::VadMode,
     detector: Option<Box<dyn VoiceActivityDetector>>,
     in_speech: bool,
-    /// Whether speech was ever seen (§3.4: `auto_finalize_ms` is silence
+    /// Whether speech was ever seen (`auto_finalize_ms` is silence
     /// AFTER speech; pre-speech silence never consumes the budget).
     saw_speech: bool,
     silence_ms: u64,
@@ -327,7 +327,7 @@ impl SessionVad {
                 effects.engine_chunks.push(chunk);
             } else {
                 // Noise 30 ms frames are dropped; the trailing silence budget
-                // (§3.4) counts only after speech exists.
+                // counts only after speech exists.
                 if self.saw_speech {
                     self.silence_ms += VAD_FRAME_MS as u64;
                 }
@@ -371,7 +371,7 @@ impl AudioAccumulator {
     }
 
     /// Push samples; `false` when the accumulator is full and the input was
-    /// refused (callers surface the duration-limit policy error, §4.5).
+    /// refused (callers surface the duration-limit policy error).
     pub fn push(&mut self, samples: &[f32]) -> bool {
         if self.samples.len() + samples.len() > self.cap_samples {
             return false;
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn header_golden_vector_roundtrip() {
-        // 20 ms = 320 samples / 640 bytes per §6; header is 12 bytes.
+        // 20 ms = 320 samples / 640 bytes; header is 12 bytes.
         let pcm = vec![0x0100i16; 320];
         let bytes = frame(7, 20, pcm.clone());
         assert_eq!(bytes.len(), 12 + 640);
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn pcm_conversion_uses_i16_over_32768() {
-        // §6: i16 / 32768.0. i16::MIN maps to exactly -1.0; i16::MAX maps to
+        // i16 / 32768.0. i16::MIN maps to exactly -1.0; i16::MAX maps to
         // 0.99997 (32767/32768) — one LSB below full scale by design.
         let out = pcm_to_f32(&[i16::MIN, -16384, 0, 16384, i16::MAX]);
         assert_eq!(out[0], -1.0);

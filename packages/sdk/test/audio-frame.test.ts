@@ -11,7 +11,7 @@ import {
   samplesFor,
 } from "../src/protocol/audio.js";
 
-describe("§6 binary audio frame codec", () => {
+describe("binary audio frame codec", () => {
   test("20 ms header is byte-exact: VX, version 1, codec 1, BE seq, BE duration, BE flags, LE payload", () => {
     const samples = samplesFor(20); // 320
     const pcm = new Int16Array(samples);
@@ -117,7 +117,7 @@ describe("§6 binary audio frame codec", () => {
   });
 });
 
-describe("§6 opus framing (codec 2; client framing only)", () => {
+describe("opus framing (codec 2; client framing only)", () => {
   // Committed deterministic Opus packet fixture (generated offline from a
   // deterministic 20 ms PCM frame). The same bytes live in the service's
   // `src/service/opus.rs` decode test; decode stays native (opus-rs).

@@ -1,6 +1,6 @@
-//! M3 model REST surface integration suite (SDK plan §5 / §12-M3 / §15-G7).
+//! Service model REST surface integration suite.
 //!
-//! Full Axum router + deterministic TestEngine over HTTP for the M3 model
+//! Full Axum router + deterministic TestEngine over HTTP for the model
 //! mechanisms:
 //! - `GET /v1/models` catalog projection (+ `?installed=` filter, selection ids).
 //! - `GET /v1/models/{id}` polling projection `{model, prepare}` and wildcard
@@ -339,7 +339,7 @@ async fn selected_lazy_eager_and_rejections() {
     .expect("PUT selected unknown");
     assert_eq!(response.status(), 404);
 
-    // Not-installed model → 409 model_not_ready (explicit/prepaid §15 G7).
+    // Not-installed model → 409 model_not_ready (preparation is explicit).
     let response = req(
         &http,
         reqwest::Method::PUT,
@@ -364,7 +364,7 @@ async fn selected_refused_while_lease_held_and_failed_load_keeps_warm_runtime() 
     engine.insert_test_model(MODEL_A, true);
     engine.insert_test_model(MODEL_B, true);
 
-    // 409 during inference (§5): hold the single-permit lease from the test.
+    // 409 during inference: hold the single-permit lease from the test.
     let lease = state_for_lease
         .inference
         .clone()
@@ -387,7 +387,7 @@ async fn selected_refused_while_lease_held_and_failed_load_keeps_warm_runtime() 
 
     // Warm the runtime on MODEL_A, then script a failure and eager-select
     // MODEL_B: the runtime must keep MODEL_A resident (artifact publication
-    // ≠ runtime activation, §15 G7).
+    // ≠ runtime activation).
     engine.set_load_hold(None);
     let response = req(
         &http,
@@ -1082,7 +1082,7 @@ async fn history_empty_and_unavailable_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// POST /v1/transcriptions — history ownership (BUG3: one row per recording)
+// POST /v1/transcriptions — history ownership (one row per recording)
 // ---------------------------------------------------------------------------
 
 /// Read `transcription_history` straight out of the GUI's `history.db` the
@@ -1138,7 +1138,7 @@ async fn settle_job(http: &reqwest::Client, base: &str, job_id: &str) -> serde_j
 
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_gui_mode_writes_no_history_row_and_no_wav() {
-    // Invariant (I2 + I5): when the caller declares X-History-Mode: gui and
+    // Invariant: when the caller declares X-History-Mode: gui and
     // names the recording it already saved, the daemon writes no
     // transcription_history row and no WAV copy — whatever the outcome.
     let (state, _engine) = test_state();
@@ -1183,7 +1183,7 @@ async fn batch_gui_mode_writes_no_history_row_and_no_wav() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn batch_recording_name_without_gui_mode_is_ignored_and_the_wav_persisted() {
-    // BUG3 review H1 / crawler D5: X-Recording-Name is honoured ONLY when
+    // X-Recording-Name is honoured ONLY when
     // the caller also declares X-History-Mode: gui (the GUI is the only
     // caller that has already saved the file). A client that sends the
     // name without the mode gets the service contract: the WAV is

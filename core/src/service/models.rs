@@ -1,4 +1,4 @@
-//! M3 model REST surface (SDK plan §5 Models + §15 G7).
+//! Model REST surface.
 //!
 //! Routes:
 //! - `GET /v1/models` (optional `?installed=true|false` filter) →
@@ -16,7 +16,7 @@
 //! - `DELETE /v1/models/{id}/download` (v1.1 additive) → cancel an in-flight
 //!   managed download; partials are kept for resume.
 //!
-//! Owner-blocked data note (§15 G7 / repo law): catalog download data stays
+//! Owner-blocked data note (repo law): catalog download data stays
 //! untouched — prepare intentionally serves models that are already present
 //! locally and never fabricates a download URL or a managed-download state.
 
@@ -254,8 +254,7 @@ pub async fn download_model(
     let id = crate::service::routes::decode_model_id(&id);
     // `is_downloaded` is a per-process cache; the GUI may have installed this
     // model after the daemon built its registry. Re-derive before branching so
-    // an installed model answers 200 `completed` instead of a spurious 202
-    // (BUG2 row D).
+    // an installed model answers 200 `completed` instead of a spurious 202.
     state.engine.refresh_model_status();
     let Some(info) = state.engine.model_info(&id) else {
         return error_response(
@@ -370,12 +369,12 @@ pub async fn put_selected(
     };
     let model_id = request.model_id;
 
-    // Same per-process cache hazard as `download_model` (BUG2 row C): the
+    // Same per-process cache hazard as `download_model`: the
     // `is_downloaded` gate below must see an artifact the GUI installed after
     // this process started, or an installed model gets a false 409.
     state.engine.refresh_model_status();
 
-    // 409 during inference (§5: "409 during inference").
+    // 409 during inference.
     if state.inference.available_permits() == 0 {
         return error_response(
             StatusCode::CONFLICT,
@@ -399,7 +398,7 @@ pub async fn put_selected(
             );
         }
     };
-    // Preparation is explicit/prepaid (§15 G7): selection requires the
+    // Preparation is explicit: selection requires the
     // artifact to already be local; the service never implicitly downloads.
     if !model_info.is_downloaded {
         return error_response(
@@ -474,7 +473,7 @@ pub async fn prepare_model(State(state): State<Arc<ServiceState>>, model_id: Str
         );
     };
 
-    // Same per-process cache hazard as `put_selected` (BUG2 row C): the
+    // Same per-process cache hazard as `put_selected`: the
     // `is_downloaded` gate below must see an artifact the GUI installed after
     // this process started, or an installed model gets a non-retryable
     // `model_not_ready`. After the CAS so a refused `prepare-busy` pays no

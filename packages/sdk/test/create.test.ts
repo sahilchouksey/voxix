@@ -55,7 +55,7 @@ function fakeChild(lines: {
   return child as ChildProcessLike & { __ends: number[]; __kills: string[] };
 }
 
-describe("embedded-child create() (§15 G1.1/G24)", () => {
+describe("embedded-child create()", () => {
   test("parseReadyLine accepts the dual-key contract; rejects violations", () => {
     const line = JSON.stringify({
       type: "ready",

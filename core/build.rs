@@ -4,7 +4,7 @@ fn main() {
     // one app-data tree).
     println!("cargo:rustc-env=VOXIX_IDENTIFIER=dev.xix3r.voxix");
 
-    // Engine version handoff (§15 G6/G21): the short commit SHA rides with
+    // Engine version handoff: the short commit SHA rides with
     // the build version.
     let sha = discover_git_sha();
     println!("cargo:rustc-env=VOXIX_BUILD_SHA={sha}");

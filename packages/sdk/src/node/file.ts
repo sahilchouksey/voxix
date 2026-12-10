@@ -80,7 +80,7 @@ export function readWavHeader(bytes: Uint8Array): WavInfo {
 
 /**
  * Extract mono PCM16 samples — downmixing stereo, converting
- * i8/i16/i24/i32/f32. Returns raw samples (not §6 framed).
+ * i8/i16/i24/i32/f32. Returns raw samples (not framed).
  */
 export function wavToMonoPcm16(bytes: Uint8Array): {
   samples: Int16Array;

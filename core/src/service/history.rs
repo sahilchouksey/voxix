@@ -1,4 +1,4 @@
-//! Service-owned history database (SDK plan §12 M3).
+//! Service-owned history database.
 //!
 //! A lightweight SQLite store for batch/stream transcription history that is
 //! entirely independent of the Tauri `AppHandle`-bound

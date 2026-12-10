@@ -9,7 +9,7 @@ fn main() {
 
     // `serve` is dispatched before anything Tauri/GTK: the headless daemon
     // initializes no windows, webviews, tray, overlay, mic, shortcuts, or
-    // paste machinery (SDK plan §3.1).
+    // paste machinery.
     if let Some(Command::Serve {
         bind,
         data_dir,
@@ -21,8 +21,8 @@ fn main() {
     }) = cli_args.command.clone()
     {
         if check_process_policy {
-            // Hidden gate: automated no-background-throttling assertion (§15
-            // G8/G22); unit shape `Type=notify` is documented for M5.
+            // Hidden gate: automated no-background-throttling assertion; the
+            // unit shape `Type=notify` is documented for the service package.
             match voxix_app_lib::service::notify::check_self_policy() {
                 Ok(report) => {
                     println!("{}", serde_json::json!(report));

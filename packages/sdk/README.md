@@ -44,7 +44,7 @@ const client = new VoxixClient({
 });
 
 const session = await client.createSession({
-  vad: { mode: "server" }, // §3.4: server | client | disabled
+  vad: { mode: "server" }, // server | client | disabled
   partial_results: true,
 });
 
@@ -62,7 +62,7 @@ void (async () => {
   }
 })();
 
-// Push §6 binary frames (20 ms = 320 samples at 16 kHz mono):
+// Push binary frames (20 ms = 320 samples at 16 kHz mono):
 for await (const frame of capturePcm16Frames()) {
   // your own capture
   await session.pushAudio(frame.samples, 20);
@@ -131,7 +131,7 @@ resume_epoch}`; `start({resume: pair})` echoes them. A mismatched/stale
 - Handshake timeouts are per-client options (`timeouts`: hello 10 s,
   started 30 s, final 60 s, close grace 5 s, app-level ping every 5 s).
 
-## Errors — six tagged classes (§15 G4)
+## Errors — six tagged classes
 
 `VoxixError` carries `code` (`transport` / `auth` / `protocol` / `service`
 / `model` / `cancelled`), optional `status`, `remoteCode` (the server's

@@ -1,4 +1,4 @@
-//! M1 service integration suite (SDK plan §15 acceptance rows for M1).
+//! Service discovery integration suite.
 //!
 //! Two layers:
 //! 1. **Process tests** run the real `voxix serve` binary via
@@ -285,7 +285,7 @@ async fn alive_is_public_and_health_requires_auth_with_engine_version() {
         assert_eq!(response.text().await.unwrap(), "", "401 body is empty");
     }
 
-    // Correct bearer: health carries the engine_version handoff (G6/G21).
+    // Correct bearer: health carries the engine_version handoff.
     let health = http
         .get(format!("{base}/v1/health"))
         .header(reqwest::header::AUTHORIZATION, bearer(IN_PROCESS_TOKEN))
@@ -719,7 +719,7 @@ async fn daemon_serves_rest_and_removes_its_discovery_on_sigterm() {
     assert_eq!(got.status(), reqwest::StatusCode::OK);
 
     // SIGTERM proves the graceful ladder: exit 0 + owned removal, and the
-    // process output never reports background throttling (G8).
+    // process output never reports background throttling.
     sigterm(&child);
     assert_eq!(wait_exit(&mut child, Duration::from_secs(20)), Some(0));
     let output = drain_stderr(&mut child);
@@ -868,7 +868,7 @@ fn check_process_policy_helper_reports_interactive_qos() {
     );
     let value: serde_json::Value = serde_json::from_str(&line).expect("JSON policy report");
     assert_eq!(value["interactive"], true);
-    // No-background-throttling assertion (G8) mirrored on the parsed value:
+    // No-background-throttling assertion mirrored on the parsed value:
     // nice must remain at the OS default (no voluntary down-prioritization).
     assert_eq!(value["nice"].as_i64().unwrap(), 0);
 

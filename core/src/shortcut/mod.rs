@@ -23,8 +23,7 @@ pub(crate) mod hotkey_timing;
 /// evdev keycode mapping, and the sway/portal IPC all assume a Linux session.
 #[cfg(target_os = "linux")]
 pub mod linux_hotkey_sink;
-/// GlobalShortcuts portal backend (Batch C; the gate branch that drives it
-/// lands with C-integration).
+/// GlobalShortcuts portal backend (the gate branch that drives it).
 #[cfg(target_os = "linux")]
 pub mod portal_backend;
 #[cfg(target_os = "linux")]
@@ -647,7 +646,7 @@ fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Optio
         // unsupported session: let the unchecked path register (same as
         // today) rather than block on our own initialization order.
         SinkSupport::HyprlandSink => return None,
-        // Batch B landed: sway is managed whenever a usable control plane
+        // Sway is managed whenever a usable control plane
         // exists (SWAYSOCK set). Reaching this branch means the manager is
         // absent — i.e. `$SWAYSOCK` is not set (or not Wayland), so there
         // is no sway IPC to drive; block with the config-line hint (fail
@@ -676,8 +675,8 @@ fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Optio
     Some(message)
 }
 
-/// The gate's `SinkSupport::Portal` branch (GNOME 48+ / KDE Wayland,
-/// Batch C): probe the GlobalShortcuts portal and drive consent to a
+/// The gate's `SinkSupport::Portal` branch (GNOME 48+ / KDE Wayland):
+/// probe the GlobalShortcuts portal and drive consent to a
 /// terminal-for-now state synchronously, then keep polling in the
 /// background on the state machine's bounded budget (15 s × 10 min) so a
 /// later grant flips the banner to Healthy without user action.
@@ -692,7 +691,7 @@ fn gate_unsupported_session(app: &AppHandle, binding: &ShortcutBinding) -> Optio
 /// the timeout (interface absence errors immediately), Pending returns
 /// to the caller while the task keeps polling and emits transitions.
 ///
-/// Double-fire guard (§2.3): Activated/Deactivated are log-only in
+/// Double-fire guard: Activated/Deactivated are log-only in
 /// `spawn_liveness_logger`; nothing here dispatches portal triggers.
 ///
 /// Returns `None` on Granted (register normally), `Some(message)` for the
@@ -745,7 +744,7 @@ fn portal_gate(app: &AppHandle, binding: &ShortcutBinding, compositor: &str) -> 
     // StreamDeath → `rebind_all` recovery; budget exhausted settles
     // Blocked with the same pending text (retryable).
     tauri::async_runtime::spawn(async move {
-        // Phase 1 — probe + create session + bind. Any error lands
+        // Step 1 — probe + create session + bind. Any error lands
         // Unavailable (the state machine's BindErr edge).
         let mut backend = match PortalBackend::connect().await {
             Ok(backend) => backend,
@@ -763,7 +762,7 @@ fn portal_gate(app: &AppHandle, binding: &ShortcutBinding, compositor: &str) -> 
         let _ = backend.spawn_liveness_logger().await;
         backend.watch_session_death().await;
 
-        // Phase 2 — first consent evidence. `poll_consent` carries its own
+        // Step 2 — first consent evidence. `poll_consent` carries its own
         // grace delay and reads the permission store: non-empty ⇒ Granted
         // (pre-granted store, or the GNOME ≥49 response), empty ⇒ Pending
         // (dialog open / dismissed — pending vs denied is not
@@ -776,7 +775,7 @@ fn portal_gate(app: &AppHandle, binding: &ShortcutBinding, compositor: &str) -> 
             return;
         }
 
-        // Phase 3 — bounded re-poll (15 s × 10 min, §6.1). Grant upgrades
+        // Step 3 — bounded re-poll (15 s × 10 min). Grant upgrades
         // Pending → Granted (Healthy); a dead session retries through
         // `rebind_all` (the StreamDeath edge, `Granted` is sticky across
         // it); recovery failure is ProbeUnavailable ⇒ the binding settles
@@ -1090,7 +1089,7 @@ pub(crate) fn register_shortcut_unchecked(
     // state (X11 + Tauri implementation) or a dead manager thread.
     //
     // This is the reference route: `unregister_shortcut_unchecked` must put
-    // the binding in the SAME backend (A2). Its `try_state` check mirrors the
+    // the binding in the same backend. Its `try_state` check mirrors the
     // one below exactly — change them together.
     #[cfg(target_os = "linux")]
     if is_modifier_only(&binding.current_binding) {
@@ -1148,7 +1147,7 @@ pub(crate) fn unregister_shortcut_unchecked(
     // transcription of register's own branch, so the two agree by
     // construction.
     //
-    // A2 (X11): `start_voxix_keys_recording` manages a `VoxixKeysState`
+    // X11: `start_voxix_keys_recording` manages a `VoxixKeysState`
     // lazily on ANY backend. From then on register routes modifier-only
     // bindings into voxix-keys — but this arm used to route on `effective`
     // (always `Tauri` on X11) and skipped voxix-keys, so the listener could
@@ -1185,7 +1184,7 @@ pub(crate) fn unregister_shortcut_unchecked(
     // Tauri plugin never holds modifier-only shortcuts (registration diverts
     // them to rdev), so only the VoxixKeys backend needs the cleanup pass.
     //
-    // Non-Linux only, byte-identical to before A2. There register has no
+    // Non-Linux only, byte-identical to before. There register has no
     // modifier-only diversion (its `#[cfg(target_os = "linux")]` block is
     // compiled out), so BOTH sides route on `effective` — already symmetric,
     // and the Tauri arm's skip is correct because nothing was registered.
@@ -2354,7 +2353,7 @@ mod tests {
     }
 
     // ==================================================================
-    // Batch A: fail-closed gate routing (manager-absent + Wayland)
+    // Fail-closed gate routing (manager-absent + Wayland)
     // ==================================================================
 
     /// The gate classification is pure-compositor/env; test the decision
@@ -2389,7 +2388,7 @@ mod tests {
         assert_eq!(
             support,
             linux_hotkey_sink::SinkSupport::Portal,
-            "GNOME Wayland classifies as Portal (blocked until Batch C)"
+            "GNOME Wayland classifies as Portal (blocked pending consent)"
         );
         // Printable → blocked decision (the gate returns a message).
         assert!(linux_hotkey_sink::is_printable_key("super+/"));
@@ -2422,8 +2421,8 @@ mod tests {
     }
 
     // ==================================================================
-    // Batch C: portal gate integration (pure pieces only — the async
-    // consent flow itself needs a live portal, owed to the §8 harness)
+    // Portal gate integration (pure pieces only — the async
+    // consent flow itself needs a live portal and is not covered here)
     // ==================================================================
 
     /// The gate's Pending path uses the state machine's pending message
@@ -2450,9 +2449,9 @@ mod tests {
         assert!(state.pending.lock().unwrap().is_empty());
     }
 
-    /// The Unavailable arm emits `portal_unavailable_message` (the §4.3
+    /// The Unavailable arm emits `portal_unavailable_message` (the
     /// class text naming the interface and version floor), not the
-    /// Batch-A `blocked_no_sink_message` ("support is coming" is gone).
+    /// `blocked_no_sink_message` ("support is coming" is gone).
     #[cfg(target_os = "linux")]
     #[test]
     fn portal_gate_unavailable_message_fixture() {
@@ -2464,20 +2463,20 @@ mod tests {
         assert!(message.contains("would reach the focused app"));
         assert!(
             !message.contains("support is coming"),
-            "Batch-C unavailable text must not carry the Batch-A coming-soon wording: {message}"
+            "unavailable text must not carry the coming-soon wording: {message}"
         );
     }
 
     // ==================================================================
-    // A2: register/unregister routing symmetry for modifier-only
-    // bindings (Linux). The crawler's `_REVIEW_crawler_lifecycle.md`
-    // A2: X11 after the first hotkey-capture session.
+    // Register/unregister routing symmetry for modifier-only bindings
+    // (Linux): whatever backend register chose must be the backend that
+    // unregister removes.
     // ==================================================================
 
     /// A modifier-only binding that register put into voxix-keys must be
     /// taken out of voxix-keys by unregister — on EVERY implementation.
     ///
-    /// This is the A2 scenario end to end on the routing decision: X11
+    /// This is the symmetry scenario end to end on the routing decision: X11
     /// (`effective == Tauri`), the user opened the hotkey recorder once
     /// so a `VoxixKeysState` is lazily managed
     /// (`start_voxix_keys_recording`), then `resume_all_shortcuts`
@@ -2486,7 +2485,7 @@ mod tests {
     /// — the listener could never be removed and fired mid-capture forever.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a2_modifier_only_routes_to_voxix_keys_symmetrically_on_x11() {
+    fn modifier_only_routes_to_voxix_keys_symmetrically_on_x11() {
         let effective = KeyboardImplementation::Tauri; // X11: `effective_keyboard_implementation`
         let raw = "alt"; // the default `transcribe` binding
         let modifier_only = is_modifier_only(raw);
@@ -2515,7 +2514,7 @@ mod tests {
     /// modifier-only binding is served by rdev, on unregister too.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a2_modifier_only_without_state_routes_to_rdev_symmetrically() {
+    fn modifier_only_without_state_routes_to_rdev_symmetrically() {
         for effective in [
             KeyboardImplementation::Tauri,
             KeyboardImplementation::VoxixKeys,
@@ -2534,7 +2533,7 @@ mod tests {
     /// bindings away from the Tauri plugin.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a2_printable_binding_keeps_effective_implementation_routing() {
+    fn printable_binding_keeps_effective_implementation_routing() {
         assert_eq!(
             modifier_backend(false, true, KeyboardImplementation::Tauri),
             BackendOwner::Tauri,
@@ -2554,7 +2553,7 @@ mod tests {
         );
     }
 
-    /// The A2 user-visible failure reproduced on the real `HotkeyMaps`
+    /// The user-visible failure reproduced on the real `HotkeyMaps`
     /// (`voxix_keys.rs`), driven ONLY by the routing decision: the same
     /// `register → suspend` sequence, with the old (`effective`-based) and
     /// the fixed unregister decision.
@@ -2566,7 +2565,7 @@ mod tests {
     /// every map.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a2_unregister_leaves_no_live_modifier_listener_in_any_backend() {
+    fn unregister_leaves_no_live_modifier_listener_in_any_backend() {
         let effective = KeyboardImplementation::Tauri; // X11
         let modifier_only = true;
 
@@ -2648,7 +2647,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Startup registration outcome (audit #2: silent dead hotkeys).
+    // Startup registration outcome (silent dead hotkeys).
     // ------------------------------------------------------------------
 
     fn outcome(id: &str, user_facing: bool, error: Option<&str>) -> InitBindingOutcome {
@@ -2682,7 +2681,7 @@ mod tests {
         assert!(r.is_ok());
     }
 
-    /// THE BUG: a failed transcribe binding used to be only `error!`-logged
+    /// A failed transcribe binding used to be only `error!`-logged
     /// and init returned `Ok`, so `ShortcutsInitialized` was set and the
     /// frontend's Retry never ran. It must fail and name the binding.
     #[test]

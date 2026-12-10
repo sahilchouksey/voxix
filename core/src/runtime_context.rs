@@ -1,4 +1,4 @@
-//! Runtime runtime-context extraction (SDK plan §3.1).
+//! Runtime context extraction.
 //!
 //! Managers depend on a `tauri::AppHandle` for paths, settings, and events.
 //! A real no-display service must be able to run the same engine machinery
@@ -135,7 +135,7 @@ impl DomainEventSink for TauriRuntimeContext {
 /// File-backed context for the standalone daemon: the same app-data layout on
 /// disk, settings persisted atomically as JSON (mode 0600 where the OS
 /// supports it), and events reduced to structured log lines — or delivered to
-/// a service-owned sink (broadcast partials, §3.1) when one is installed.
+/// a service-owned sink (broadcast partials) when one is installed.
 pub struct FileRuntimeContext {
     data_dir: PathBuf,
     resource_dir: Option<PathBuf>,
@@ -260,7 +260,7 @@ impl RuntimeContext {
     }
 
     /// File variant with a domain-event sink installed (service broadcast
-    /// partials — SDK plan §3.1: standalone uses service-owned channels).
+    /// partials: standalone uses service-owned channels).
     pub fn file_with_sink(
         data_dir: PathBuf,
         resource_dir: Option<PathBuf>,
@@ -316,13 +316,13 @@ impl RuntimeContext {
     }
 
     /// Load settings, surfacing an unreadable file instead of papering over
-    /// it with defaults (D3).
+    /// it with defaults.
     ///
     /// `settings()` falls back to `AppSettings::default()` on any load error.
     /// In the daemon that is a silent wrong answer: defaults carry an empty
     /// `selected_model`, so every batch/stream/prepare request then fails
     /// with "no transcription model selected" while the GUI (whose store path
-    /// salvages per-field) happily shows a selected model — the BUG2 shape.
+    /// salvages per-field) happily shows a selected model — the stale-registry shape.
     /// Here the error is logged with the path and retried once (a torn read
     /// under a concurrent atomic rename, or a transient I/O hiccup, clears on
     /// the second try); if it still fails it is returned so the request path

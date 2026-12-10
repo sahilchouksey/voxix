@@ -1026,7 +1026,7 @@ fn stamp(path: &std::path::Path) -> FileStamp {
 /// at build time and never again (`reload()` had no callers). So a daemon
 /// selection was invisible to the GUI, and the GUI's next `write_settings`
 /// serialized its whole stale struct back over the file, silently reverting
-/// the daemon's change (the inverse direction of BUG2).
+/// the daemon's change (the inverse direction of the stale-cache case).
 ///
 /// Invariant: a read reflects daemon writes within one call, and the GUI never
 /// serializes a cached struct over a newer file. Both hold because every read
@@ -2012,7 +2012,7 @@ mod tests {
     }
 }
 
-/// F1 / D1 regression tests: the GUI's settings cache must re-derive from the
+/// Regression tests: the GUI's settings cache must re-derive from the
 /// shared file, and a write must reach disk. These drive the *real*
 /// tauri-plugin-store `Store` (its in-memory cache, `reload`, `set`, `save`)
 /// through `SettingsCache`, on a store whose file is an absolute path inside a
@@ -2127,7 +2127,7 @@ mod settings_cache_tests {
         );
     }
 
-    /// D1: a GUI write is on disk when `set` returns — no 100 ms auto-save
+    /// A GUI write is on disk when `set` returns — no 100 ms auto-save
     /// debounce, no reliance on a `Drop` that `process::exit` never runs.
     #[test]
     fn gui_write_is_on_disk_immediately() {
@@ -2145,7 +2145,7 @@ mod settings_cache_tests {
         assert_eq!(on_disk["settings"]["onboarding_completed"], true);
     }
 
-    /// D1: a write that cannot reach disk is an `Err`, not a silent success.
+    /// A write that cannot reach disk is an `Err`, not a silent success.
     /// The plugin's `save()` re-creates a missing *directory*, so the parent
     /// is replaced by a regular file — a path no `create_dir_all` can fix.
     #[test]
@@ -2250,7 +2250,7 @@ mod settings_cache_tests {
     }
 }
 
-/// D3 regression tests: the daemon must never answer with defaults over an
+/// Regression tests: the daemon must never answer with defaults over an
 /// unreadable settings file, and must still accept a missing one (first run).
 #[cfg(test)]
 mod file_settings_d3_tests {

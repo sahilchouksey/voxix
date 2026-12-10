@@ -1,7 +1,7 @@
-//! Per-session WebSocket media plane (SDK plan §6/§15 S1/S4/S5, §15 G7/G9/G14).
+//! Per-session WebSocket media plane.
 //!
 //! One WS maps to one session. The connection is a state machine over the
-//! §9 states: `created → starting → streaming ↔ paused → finalizing →
+//! Session states: `created → starting → streaming ↔ paused → finalizing →
 //! completed` (terminal `failed`/`cancelled` on error paths).
 //!
 //! Wire contract recap:
@@ -9,10 +9,10 @@
 //!   `heartbeat_ms`, `max_frame_bytes`, `resume_window_ms`,
 //!   `negotiated_audio`, `streaming_mode`). The client text-frames controls
 //!   (`start`/`ping`/`pause`/`resume`/`stop`/`cancel`); audio is binary with
-//!   the fixed 12-byte §6 header handled in [`crate::service::audio`].
+//!   the fixed 12-byte header handled in [`crate::service::audio`].
 //! - Every server event is an envelope `{v:1, type, session_id, seq, ts_ms,
 //!   payload}` with a monotone per-session `seq` assigned when the outbound
-//!   writer dequeues (§15 S1: coalesced stale partials never renumber or gap
+//!   writer dequeues (coalesced stale partials never renumber or gap
 //!   what was sent).
 //! - Terminal invariant: exactly one terminal — a `final` (+ 1000 close) for
 //!   success or an `error` (+ mapped close) for failure — and `stop` is
@@ -35,18 +35,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The §6 connection limits.
+/// The connection limits.
 pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const HEARTBEAT_MS: u64 = 15_000;
-/// `audio_ack` cadence: at most 4 per second (§6).
+/// `audio_ack` cadence: at most 4 per second.
 pub const ACK_INTERVAL_MS: u64 = 250;
-/// Bounded per-session audio intake (§3.3: 100 × 20 ms = 2 s).
+/// Bounded per-session audio intake (100 × 20 ms = 2 s).
 pub const AUDIO_CHANNEL_CAPACITY: usize = 100;
 /// How long a full audio intake channel may stall the reader before the
-/// session is closed as overloaded (the mirror of the S1/S4 1013 path).
+/// session is closed as overloaded (the mirror of the 1013 overload close).
 pub const AUDIO_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Close codes (§6 close-code table).
+/// Close codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsClose {
     Complete,
@@ -90,14 +90,14 @@ impl WsClose {
     }
 }
 
-/// The §9 phases of one connected session.
+/// The phases of one connected session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     /// Post-upgrade, awaiting the client `start`.
     AwaitingStart,
     /// Accepting audio.
     Streaming,
-    /// Audio-acceptance barrier (§6 pause; only ping refreshes budgets, S5).
+    /// Audio-acceptance barrier (`pause`; only ping refreshes budgets).
     Paused,
     /// Flushing the decoder; no further audio or control flow.
     Finalizing,
@@ -110,7 +110,7 @@ pub struct AuthEpochGuard {
     pub epoch_at_upgrade: u64,
 }
 
-/// A queued server event, tagged for the S1 coalescing rules.
+/// A queued server event, tagged for the coalescing rules.
 #[derive(Debug, Clone)]
 pub struct ServerEvent {
     kind: EventKind,
@@ -126,11 +126,11 @@ pub enum EventKind {
     Partial,
     /// Everything else is ordered and never dropped except by overflow.
     Ordered,
-    /// The terminal slot (`final`/`error`): always kept (§15 S1 reserve).
+    /// The terminal slot (`final`/`error`): always kept (reserved).
     Terminal,
 }
 
-/// The S1 outbound queue: bounded, partial/ack coalescing, terminal reserve.
+/// The outbound queue: bounded, partial/ack coalescing, terminal reserve.
 #[derive(Debug, Default)]
 pub struct OutboundQueue {
     items: VecDeque<ServerEvent>,
@@ -182,7 +182,7 @@ impl OutboundQueue {
                 true
             }
             EventKind::Terminal => {
-                // The two-event terminal reserve (§15 S1): the terminal slot
+                // The two-event terminal reserve: the terminal slot
                 // always fits — the pending coalescible (rare: a pending
                 // partial of an unacknowledged turn) or the oldest ordered
                 // event yields.
@@ -228,11 +228,11 @@ impl OutboundQueue {
 pub struct StreamTaskState {
     pub state: Arc<ServiceState>,
     pub session_id: String,
-    /// The session as the flow sees it (§9 states).
+    /// The session as the flow sees it.
     pub phase: std::sync::Mutex<Phase>,
     /// Monotone server `seq`, assigned when the writer dequeues.
     pub next_seq: AtomicU64,
-    /// Set when the flow decided the post-drain close (S1 overflow etc.).
+    /// Set when the flow decided the post-drain close (overflow etc.).
     pub close_after: std::sync::Mutex<Option<WsClose>>,
     /// Whether the connection teardown already ran.
     pub torn_down: AtomicBool,
@@ -250,7 +250,7 @@ pub struct StreamTaskState {
     /// Engine facts resolved at `start` (native vs final_only media path).
     pub media: std::sync::Mutex<Option<MediaFacts>>,
     /// FIFO intake channel: audio frames and finalize/cancel barriers in
-    /// order (§6 stop: "FIFO finalize barrier").
+    /// order (stop: "FIFO finalize barrier").
     pub intake_tx: tokio::sync::mpsc::Sender<IntakeMsg>,
     /// Set when the engine stream/batch session actually began (drives the
     /// teardown cancel-on-drop path).
@@ -258,17 +258,17 @@ pub struct StreamTaskState {
     /// Set when a terminal transition is owned by the finalize/cancel flow
     /// (the teardown then only clears the socket registration).
     pub terminal_owner: AtomicBool,
-    /// M3: auth epoch at WS upgrade; if the service epoch advances → 4001.
+    /// Auth epoch at WS upgrade; if the service epoch advances → 4001.
     pub auth_epoch_at_upgrade: u64,
-    /// M3: resume fields from the `start` control frame (set once by the
+    /// Resume fields from the `start` control frame (set once by the
     /// reader, read by the audio task for the epoch echo-check).
     pub start_resume_token: std::sync::Mutex<Option<String>>,
     pub start_resume_epoch: std::sync::Mutex<Option<u64>>,
-    /// M5 §15 S5: when the session entered the paused phase (reset on every
+    /// When the session entered the paused phase (reset on every
     /// client `ping`, cleared on resume). The per-session pause budget is
     /// drained by the reader's reaper arm — no global sweep.
     pub pause_since: std::sync::Mutex<Option<Instant>>,
-    /// Negotiated-opus decoder (M5 §6): lazily created for sessions whose
+    /// Negotiated-opus decoder: lazily created for sessions whose
     /// negotiated codec is `opus`; `None` until the first opus frame arrives.
     /// Feature-gated: without the `service-opus` feature the negotiated codec
     /// is always `pcm_s16le`, so the slot never exists.
@@ -293,7 +293,7 @@ pub enum IntakeMsg {
 }
 
 /// Envelope builder. `seq` arrives from the writer when the event leaves the
-/// queue (§15 S1: assignment at send time keeps coalescing gap-free).
+/// queue (assignment at send time keeps coalescing gap-free).
 pub fn envelope(session_id: &str, seq: u64, kind: &str, payload: serde_json::Value) -> String {
     json!({
         "v": 1,
@@ -306,7 +306,7 @@ pub fn envelope(session_id: &str, seq: u64, kind: &str, payload: serde_json::Val
     .to_string()
 }
 
-/// Build a terminal `final` payload (§5 `FinalResult` shape; snake_case).
+/// Build a terminal `final` payload (`FinalResult` shape; snake_case).
 /// `history_id` carries the service-history row id when the final was
 /// persisted (null when history is unavailable/disabled).
 #[allow(clippy::too_many_arguments)]
@@ -335,7 +335,7 @@ pub fn final_payload(
     })
 }
 
-/// Error payload (§4/§6: `{code,message,retryable,details?}`).
+/// Error payload (`{code,message,retryable,details?}`).
 pub fn error_payload(code: &str, message: &str, retryable: bool) -> serde_json::Value {
     let mut payload = json!({
         "code": code,
@@ -371,7 +371,7 @@ impl StreamTaskState {
             self.queue_notify.notify_one();
         } else {
             // Overflow: even the terminal reserve could not fit. The writer
-            // drains what is queued and closes 1013 (§15 S1).
+            // drains what is queued and closes 1013.
             let mut close = self.close_after.lock().unwrap_or_else(|e| e.into_inner());
             if close.is_none() {
                 *close = Some(WsClose::Backpressure);
@@ -390,7 +390,7 @@ impl StreamTaskState {
     }
 
     /// Fatal failure: exactly one terminal `error` event, the mapped close
-    /// armed, and the local phase parked at `Terminal` (§6 `error` is fatal).
+    /// armed, and the local phase parked at `Terminal` (`error` is fatal).
     pub fn fail(&self, code: &str, message: &str, retryable: bool, close: WsClose) {
         self.fail_with(error_payload(code, message, retryable), close);
     }
@@ -410,7 +410,7 @@ impl StreamTaskState {
     }
 
     /// Arm a close decision without queueing an event (client-initiated
-    /// `cancel`: no event, the connection just closes — §6 "1000 cancel").
+    /// `cancel`: no event, the connection just closes — "1000 cancel").
     pub fn arm_close(&self, close: WsClose) {
         let mut close_after = self.close_after.lock().unwrap_or_else(|e| e.into_inner());
         if close_after.is_none() {
@@ -420,7 +420,7 @@ impl StreamTaskState {
         self.queue_notify.notify_one();
     }
 
-    /// §15 S5 pause bookkeeping: entering the paused phase (re)starts the
+    /// Pause bookkeeping: entering the paused phase (re)starts the
     /// budget; a client `ping` refreshes it while paused; leaving the phase
     /// clears it.
     pub fn pause_enter(&self) {
@@ -441,7 +441,7 @@ impl StreamTaskState {
 }
 
 /// Why the pause reaper decided to end a paused session (pure policy, unit
-/// tested). §15 S5.
+/// tested).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseReap {
     /// Config opted into `pause_max_ms`: the (lease-held) session outlived
@@ -451,7 +451,7 @@ pub enum PauseReap {
     ResumeWindow,
 }
 
-/// The §15 S5 pause-reaping decision for one paused session snapshot:
+/// The pause-reaping decision for one paused session snapshot:
 ///
 /// - a lease-held paused session is **never** reaped by the resume-window
 ///   rule ("never while an engine lease is held"); only an explicit
@@ -511,7 +511,7 @@ async fn pause_reap_sleep(task: &Arc<StreamTaskState>) {
             // Re-arm at the earliest boundary we could still cross (the
             // decision may flip as the clock advances or config changes). A
             // lease-held session with the cap disabled arms no timer at all
-            // (S5: never reaped by the window).
+            // (a lease-held session is never reaped by the window).
             let horizon: Option<u64> = if lease_held {
                 (pause_max > 0).then_some(pause_max)
             } else if pause_max > 0 {
@@ -553,17 +553,17 @@ fn envelope_event(session_id: &str, seq: u64, event: &ServerEvent) -> Message {
     Message::text(envelope(session_id, seq, kind, payload))
 }
 
-/// The upgrade handler: admission/auth-before-upgrade (S4 + G9/G14).
+/// The upgrade handler: admission/auth-before-upgrade (plus the per-session token).
 pub async fn ws_connect(
     axum::extract::State(state): axum::extract::State<Arc<ServiceState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, Response> {
-    // G9/G14: the WS upgrade requires the per-session token; wrong/missing
+    // The WS upgrade requires the per-session token; wrong/missing
     // answers 404, identical to an unknown id (never 403, no probing).
     let sub_token = headers.get("x-session-token").and_then(|v| v.to_str().ok());
-    // M3: also accept a valid one-use ?ticket= when bearer is present but
+    // Also accept a valid one-use ?ticket= when bearer is present but
     // session-token header is absent (the ticket carries its own session binding).
     // The ticket middleware already admitted the request if bearer was absent;
     // here we just consume the ticket (one-use guarantee) if it is present.
@@ -607,7 +607,7 @@ pub async fn ws_connect(
         ));
     }
 
-    // S4 mirror: one live socket per session. A second upgrade while the
+    // Admission mirror: one live socket per session. A second upgrade while the
     // first is held is refused — the HTTP shape of the 1013 mirror.
     let already_live = !state
         .live_streams
@@ -629,13 +629,13 @@ pub async fn ws_connect(
         ));
     }
 
-    // M3: snapshot the current auth epoch for 4001 rotation detection.
+    // Snapshot the current auth epoch for 4001 rotation detection.
     let auth_epoch_at_upgrade = *state.auth_epoch.lock().unwrap_or_else(|e| e.into_inner());
 
     let streaming_mode = state
         .engine
         .negotiated_streaming_mode(session.model_id.as_deref());
-    // M5 §6: the session's negotiated audio profile (codec included) is the
+    // The session's negotiated audio profile (codec included) is the
     // truth echoed by hello and enforced on inbound frames — never the
     // boot-default constant for a session that negotiated otherwise.
     let negotiated_audio = session.negotiated_audio;
@@ -681,7 +681,7 @@ async fn run_stream_session(
     task: Arc<StreamTaskState>,
     intake_rx: tokio::sync::mpsc::Receiver<IntakeMsg>,
 ) {
-    // hello is the first server event (§6): protocol_version, heartbeat, frame
+    // hello is the first server event: protocol_version, heartbeat, frame
     // cap, resume window, negotiated audio + streaming_mode echo.
     task.send_ordered(
         "hello",
@@ -700,7 +700,7 @@ async fn run_stream_session(
     let writer = tokio::spawn(writer_task(sink, task.clone()));
     reader_task(stream, task.clone()).await;
     // The reader ended without an armed terminal close (client-initiated
-    // close, or the §15 S5/S4 out-of-band cancel/finish signal): arm the
+    // close, or the out-of-band cancel/finish signal): arm the
     // complete close now so the writer finishes the RFC close handshake and
     // teardown runs as soon as the socket is done.
     {
@@ -718,7 +718,7 @@ async fn run_stream_session(
 }
 
 /// Connection teardown: the client dropped without a terminal transition
-/// (§7 for M2: an unexpected socket death cancels the session and releases
+/// (an unexpected socket death cancels the session and releases
 /// the lease; final remains retrievable via GET).
 async fn teardown(task: Arc<StreamTaskState>) {
     if task.torn_down.swap(true, Ordering::SeqCst) {
@@ -836,11 +836,11 @@ fn terminal_event(event: &ServerEvent) -> bool {
     matches!(event.kind, EventKind::Terminal)
 }
 
-/// Resume epoch for the v1 wire (SDK plan §15 S2/S3): M2 speaks the initial
-/// epoch only; real resume fencing ships in M3.
+/// Resume epoch for the v1 wire: the initial epoch only; real resume
+/// fencing is not implemented yet.
 pub const RESUME_EPOCH: u64 = 1;
 
-/// Speech threshold of the canonical server VAD (SDK plan §7 Silero default;
+/// Speech threshold of the canonical server VAD (Silero default;
 /// matches the audio-toolkit CLI wiring).
 pub const VAD_SPEECH_THRESHOLD: f32 = 0.5;
 
@@ -883,7 +883,7 @@ async fn reader_task(mut stream: SplitStream<WebSocket>, task: Arc<StreamTaskSta
                     break;
                 }
             }
-            // M3: token rotation → 4001 "token rotated" (no error event).
+            // Token rotation → 4001 "token rotated" (no error event).
             new_epoch = epoch_rx.recv() => {
                 if let Ok(epoch) = new_epoch {
                     if epoch > task.auth_epoch_at_upgrade {
@@ -892,7 +892,7 @@ async fn reader_task(mut stream: SplitStream<WebSocket>, task: Arc<StreamTaskSta
                     }
                 }
             }
-            // M5 §15 S5: the per-session pause budget. The arm performs the
+            // The per-session pause budget. The arm performs the
             // reap (terminal `stale_resume` + 4003) itself when the budget is
             // spent; the wake is otherwise a re-arm.
             _ = pause_reap_sleep(&task) => {
@@ -944,7 +944,7 @@ async fn handle_ws_message(task: &Arc<StreamTaskState>, message: Message) -> boo
             match task.phase() {
                 Phase::Streaming => {}
                 Phase::AwaitingStart | Phase::Paused => {
-                    // Audio-acceptance barrier (§6/§15 S5): frames outside the
+                    // Audio-acceptance barrier: frames outside the
                     // streaming phase are a protocol violation → 1008.
                     task.fail(
                         "invalid_request",
@@ -976,7 +976,7 @@ async fn handle_ws_message(task: &Arc<StreamTaskState>, message: Message) -> boo
 }
 
 /// Fatal service-side congestion: record the failure, cancel media, and
-/// close 1013 after the error envelope (the §15 S1 intake/barrier mirror).
+/// close 1013 after the error envelope (the intake/barrier mirror).
 fn fail_congestion(task: &Arc<StreamTaskState>, message: &str) {
     let error = error_payload("service_busy", message, true);
     let _ = task.state.engine.stream_cancel();
@@ -993,7 +993,7 @@ fn fail_congestion(task: &Arc<StreamTaskState>, message: &str) {
 
 /// Parse one inbound binary frame per the session's negotiated codec. The
 /// negotiated profile is the enforcement truth: a `pcm_s16le` session refuses
-/// an opus header and an `opus` session refuses a pcm header (§6, plus the
+/// an opus header and an `opus` session refuses a pcm header (plus the
 /// RFC 6716 packet-size validation on the opus path).
 fn parse_stream_frame(task: &Arc<StreamTaskState>, bytes: &[u8]) -> Result<AudioFrame, FrameError> {
     if task.negotiated_audio.codec == "opus" {
@@ -1023,8 +1023,8 @@ fn parse_stream_frame(task: &Arc<StreamTaskState>, bytes: &[u8]) -> Result<Audio
 }
 
 /// Push one parsed frame into the bounded intake channel. A full channel may
-/// wait up to the stall bound, then the connection is closed 1013 (the §15
-/// S1/S4 mirror on the intake side).
+/// wait up to the stall bound, then the connection is closed 1013 (the
+/// intake-side mirror).
 async fn intake_audio(task: &Arc<StreamTaskState>, frame: AudioFrame) -> bool {
     if deliver(task, IntakeMsg::Audio(frame)).await {
         return true;
@@ -1056,7 +1056,7 @@ async fn deliver(task: &Arc<StreamTaskState>, msg: IntakeMsg) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientControl {
     Start {
-        /// M3 frame shape: accepted but unused in M2 (resume is M3).
+        /// Resume frame shape: accepted but unused (resume is not implemented yet).
         resume_token: Option<String>,
         last_server_seq: Option<u64>,
         resume_epoch: Option<u64>,
@@ -1075,7 +1075,7 @@ pub enum ClientControl {
 }
 
 /// Parse a client text frame. `Err(close)` means fatal (unsupported
-/// version); `Ok(Err(payload))` is a non-fatal error envelope (§6:
+/// version); `Ok(Err(payload))` is a non-fatal error envelope:
 /// unknown types yield `unknown_message_type`).
 fn parse_control(text: &str) -> Result<Result<ClientControl, serde_json::Value>, WsClose> {
     let value: serde_json::Value = match serde_json::from_str(text) {
@@ -1177,7 +1177,7 @@ async fn handle_control(task: &Arc<StreamTaskState>, control: ClientControl) -> 
         }
         ClientControl::Ping { nonce } => {
             task.send_ordered("pong", json!({ "nonce": nonce }));
-            // §15 S5: a client ping refreshes the paused session's budget.
+            // A client ping refreshes the paused session's budget.
             if task.phase() == Phase::Paused {
                 task.pause_enter();
             }
@@ -1207,8 +1207,8 @@ async fn handle_control(task: &Arc<StreamTaskState>, control: ClientControl) -> 
             Phase::Paused => {
                 task.set_phase(Phase::Streaming);
                 task.pause_leave();
-                // M2: no `resumed` event (resume signaling ships with the M3
-                // S2/S3 epoch fencing).
+                // No `resumed` event (resume signaling ships with epoch
+                // fencing).
                 true
             }
             Phase::AwaitingStart | Phase::Streaming | Phase::Finalizing | Phase::Terminal => {
@@ -1242,7 +1242,7 @@ async fn handle_control(task: &Arc<StreamTaskState>, control: ClientControl) -> 
             };
             match task.phase() {
                 Phase::Streaming => {
-                    // FIFO finalize barrier (§6): the media task sees every
+                    // FIFO finalize barrier: the media task sees every
                     // pre-stop audio frame before the finalize lands.
                     if deliver(task, IntakeMsg::Finalize { source }).await {
                         true
@@ -1305,7 +1305,7 @@ async fn start_stream(task: &Arc<StreamTaskState>) -> bool {
     match task.phase() {
         Phase::AwaitingStart => {}
         _ => {
-            // M2 acceptance: a second start receives the retryable lease
+            // A second start receives the retryable lease
             // envelope; the live turn continues untouched.
             task.send_ordered(
                 "error",
@@ -1315,7 +1315,7 @@ async fn start_stream(task: &Arc<StreamTaskState>) -> bool {
         }
     }
 
-    // M3 resume fencing (§15 S2/S3): if the client presented resume
+    // Resume fencing: if the client presented resume
     // credentials, echo-check them before any lease/model work. A mismatch
     // → 4003 `stale-resume` (terminal, connection close). An absent token
     // (fresh connect) is always fine.
@@ -1413,7 +1413,7 @@ async fn start_stream(task: &Arc<StreamTaskState>) -> bool {
         task.fail_with(payload, WsClose::Engine);
     }
 
-    // Model load runs on a blocking worker (§3.3: never on Axum socket tasks).
+    // Model load runs on a blocking worker (never on Axum socket tasks).
     let engine = task.state.engine.clone();
     let model = session.model_id.clone();
     let loaded = tokio::task::spawn_blocking(move || {
@@ -1439,7 +1439,7 @@ async fn start_stream(task: &Arc<StreamTaskState>) -> bool {
     };
 
     // Server-canonical VAD reuses the installed Silero resource; client and
-    // disabled modes bypass it entirely (§3.4).
+    // disabled modes bypass it entirely.
     let vad = match session.vad.mode {
         crate::service::api::VadMode::Server => {
             let Some(path) = resolve_vad_model_path() else {
@@ -1552,7 +1552,7 @@ async fn audio_task(
                 });
                 task.set_phase(Phase::Streaming);
 
-                // M3: mint resume token on first start (if none yet), and
+                // Mint a resume token on first start (if none yet), and
                 // include it in the `started` barrier event.
                 let (resume_tok, resume_ep) = {
                     let maybe = task.state.resume_creds(&task.session_id);
@@ -1600,7 +1600,7 @@ async fn audio_task(
                     Phase::Streaming => {}
                     Phase::AwaitingStart | Phase::Paused => {
                         // The audio-acceptance barrier applies to in-flight
-                        // frames too (§15 S5).
+                        // frames too.
                         let error = error_payload(
                             "invalid_request",
                             "audio frames are accepted only while streaming",
@@ -1670,7 +1670,7 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    /// Accept one frame: duplicates ack+ignore, gaps per §6, then VAD-gated
+    /// Accept one frame: duplicates ack+ignore, gaps per the frame rules, then VAD-gated
     /// engine feeds, speech boundaries, cumulative ack, and the optional
     /// auto-finalize. `terminal` is set when the turn finalized itself.
     async fn accept(
@@ -1687,8 +1687,8 @@ impl Pipeline {
             pcm,
         } = frame;
 
-        // Duplicates are acknowledged and ignored (§6); the first frame seeds
-        // the sequence, and the §6 audio sequence starts at 0 (never at a
+        // Duplicates are acknowledged and ignored; the first frame seeds
+        // the sequence, and the audio sequence starts at 0 (never at a
         // zero-default, which would swallow the first frame as a duplicate).
         if let Some(prev) = self.last_accepted {
             if seq <= prev {
@@ -1704,7 +1704,7 @@ impl Pipeline {
             }
         }
 
-        // Gap handling (§6 gap semantics): silence only with the flag.
+        // Gap handling: silence only with the flag.
         let expected = self.last_accepted.map_or(0, |p| p + 1);
         if seq > expected {
             if !discontinuity {
@@ -1802,9 +1802,9 @@ impl Pipeline {
                 return false;
             }
         }
-        // Partials (§6): engine bus → newest-revision envelope. Only native
+        // Partials: engine bus → newest-revision envelope. Only native
         // mode with `partial_results` forwards; every other backend runs the
-        // final-only authoritative path (§7).
+        // final-only authoritative path.
         if task.partial_results && *task.streaming_mode == *"native" {
             let mut forwarded = 0;
             while let Ok(text) = text_rx.try_recv() {
@@ -1836,7 +1836,7 @@ impl Pipeline {
 }
 
 /// Push samples into the bounded accumulator; a full accumulator is the
-/// session duration cap violation → policy failure (§3.3 bounded audio).
+/// session duration cap violation → policy failure (bounded audio).
 fn accum_ok(pipeline: &mut Pipeline, task: &Arc<StreamTaskState>, samples: &[f32]) -> bool {
     if pipeline.accum.push(samples) {
         return true;
@@ -1877,7 +1877,7 @@ async fn run_finalize(task: &Arc<StreamTaskState>, pipeline: &mut Pipeline, sour
     task.set_phase(Phase::Finalizing);
     task.terminal_owner.store(true, Ordering::SeqCst);
     if source == "vad" {
-        // §15 G7: the auto finalize announces itself with the barrier type.
+        // The auto finalize announces itself with the barrier type.
         task.send_ordered("finalizing", json!({ "source": "vad" }));
     }
 
@@ -1927,7 +1927,7 @@ async fn run_finalize(task: &Arc<StreamTaskState>, pipeline: &mut Pipeline, sour
             } else {
                 None
             };
-            // M5: streamed finals persist to the same service history surface
+            // Streamed finals persist to the same service history surface
             // batch completions write to — identical row shape, non-fatal on
             // error, gated by the live `save_history_default` projection. A
             // turn that never received audio is not history.
@@ -1996,7 +1996,7 @@ async fn run_finalize(task: &Arc<StreamTaskState>, pipeline: &mut Pipeline, sour
     }
 }
 
-/// Cancel: discard, suppress results, release the lease (§15 G5's tail is
+/// Cancel: discard, suppress results, release the lease (the tail is
 /// delegated to the engine adapter; no event — the connection closes 1000).
 fn run_cancel(task: &Arc<StreamTaskState>) {
     task.terminal_owner.store(true, Ordering::SeqCst);
@@ -2140,7 +2140,7 @@ mod tests {
         assert_eq!(WsClose::AudioGap.code(), 4004);
     }
 
-    // §15 S5 pause-reaping decision matrix.
+    // Pause-reaping decision matrix.
 
     #[test]
     fn pause_reap_never_fires_before_any_budget() {

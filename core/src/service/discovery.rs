@@ -1,4 +1,4 @@
-//! Discovery document (SDK plan §15 G2/G3).
+//! Discovery document.
 //!
 //! `state/discovery.json` publishes `{port, pid, protocol_version,
 //! token_fingerprint}` — never the plaintext token — written 0600 and

@@ -20,7 +20,7 @@ export {
   type VoxixSessionConfig,
 } from "./session.js";
 
-/** The six tagged error classes (§15 G4). */
+/** The six tagged error classes. */
 export {
   VoxixError,
   TransportError,
@@ -33,10 +33,10 @@ export {
   type VoxixErrorInit,
 } from "./errors.js";
 
-/** Bounded drop-oldest single-consumer observation tap (§15 G25). */
+/** Bounded drop-oldest single-consumer observation tap. */
 export { BoundedTap, STRICT_CONSUMER_MESSAGE } from "./async-queue.js";
 
-/** Transport seams (spec §8: injected fetch + webSocketFactory). */
+/** Transport seams (injected fetch + webSocketFactory). */
 export type {
   FetchLike,
   FetchResponseLike,
@@ -45,7 +45,7 @@ export type {
   WebSocketLike,
 } from "./transport.js";
 
-/** Audio frame codec (§6 12-byte header, byte-exact with the service). */
+/** Audio frame codec (12-byte header, byte-exact with the service). */
 export {
   AUDIO_HEADER_BYTES,
   CODEC_PCM_S16LE,

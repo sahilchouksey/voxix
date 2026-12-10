@@ -1,4 +1,4 @@
-//! macOS 15.0–15.1 Sequoia option-chord guard (plan §6.3, compile-gated).
+//! macOS 15.0–15.1 Sequoia option-chord guard (compile-gated).
 //!
 //! macOS Sequoia 15.0 refused option-only / shift-only custom chords for
 //! sandboxed apps (reverted in 15.2); 15.0 reports included non-sandboxed

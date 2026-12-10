@@ -1,4 +1,4 @@
-//! Optional Opus codec for the v1 audio plane (SDK plan §6; default off).
+//! Optional Opus codec for the v1 audio plane (default off).
 //!
 //! Gated behind the `service-opus` Cargo feature: while the feature is off the
 //! service negotiates and validates only the mandatory `pcm_s16le` baseline, and
@@ -17,7 +17,7 @@ pub const OPUS_CODEC_NAME: &str = "opus";
 pub const OPUS_MAX_PACKET_BYTES: usize = 1276;
 /// RFC 6716: max frames encoded into one Opus packet (48 for 2.5 ms codes).
 pub const OPUS_MAX_PACKET_FRAMES: usize = 48;
-/// Opus operates at 16 kHz mono for the v1 audio profile (SDK plan §5/§6).
+/// Opus operates at 16 kHz mono for the v1 audio profile.
 pub const OPUS_SAMPLE_RATE_HZ: i32 = 16_000;
 pub const OPUS_CHANNELS: usize = 1;
 

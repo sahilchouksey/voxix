@@ -1,5 +1,5 @@
 /**
- * The §6 binary audio frame codec, byte-exact with the service
+ * The binary audio frame codec, byte-exact with the service
  * (`core/src/service/audio.rs`):
  *
  *   byte 0..1   ASCII "VX"
@@ -92,7 +92,7 @@ export function encodeAudioFrame(
 /**
  * Frame a raw Opus packet (RFC 6716: 1..=1276 bytes) into a codec-2 binary
  * frame. Client framing only: producing the packet itself is the native
- * encoder's job; this maps a ready packet onto the §6 header.
+ * encoder's job; this maps a ready packet onto the frame header.
  */
 export function encodeOpusFrame(
   packet: Uint8Array,

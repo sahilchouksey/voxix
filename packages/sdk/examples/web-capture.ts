@@ -1,6 +1,6 @@
 /**
- * Web capture example: map microphone capture onto the SDK core (spec §8 web
- * helper). getUserMedia → AudioWorklet → 16 kHz PCM16 20 ms frames →
+ * Web capture example: map microphone capture onto the SDK core.
+ * getUserMedia → AudioWorklet → 16 kHz PCM16 20 ms frames →
  * session.pushAudio → tap. No ScriptProcessorNode; HTTPS/localhost required.
  *
  * Example code lives next to the package source for typechecking; external

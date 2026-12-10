@@ -4,7 +4,7 @@
  *
  * Demonstrates:
  *   client.config()                  — GET /v1/config — the no-secrets projection
- *   client.patchConfig({…})          — PATCH /v1/config — the M3 mutable set:
+ *   client.patchConfig({…})          — PATCH /v1/config — the mutable set:
  *                                      {allowed_origins, max_sessions (1–64),
  *                                       max_audio_seconds (1–7200),
  *                                       session_resume_window_ms (0–120000),

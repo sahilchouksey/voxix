@@ -15,7 +15,7 @@ how an Android capture host speaks protocol v1 directly over OkHttp:
    `X-Session-Token` scope stays mandatory.)
 3. `{"type":"start","payload":{}}` — the `started` barrier precedes audio.
 4. Stream `AudioRecord` reads sliced into 10/20/30/40/60 ms buffers at
-   16 kHz mono PCM16 as **binary** frames using the §6 12-byte header
+   16 kHz mono PCM16 as **binary** frames using the 12-byte header
    (`VX`, version 1, codec 1, big-endian u32 sequence from 0, big-endian u16
    duration, big-endian u16 flags, little-endian payload).
 5. `{"type":"ping","payload":{"nonce":N}}` refreshes pause/idle liveness.

@@ -4,7 +4,7 @@
 //! The manager keeps the state machine (desired/references/blocked/active,
 //! suspend/resume, transactions, monitor loop); drivers encapsulate *how*
 //! binds are applied, verified, removed, and how lifecycle events arrive.
-//! Batch B extracts this trait from the manager without changing Hyprland
+//! This trait is extracted from the manager without changing Hyprland
 //! behavior (all pre-existing sink tests keep their assertions), and adds
 //! the sway i3-IPC driver (`sway_hotkey_sink`).
 //!

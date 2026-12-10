@@ -1,4 +1,4 @@
-//! Axum router and REST handlers for the M1 control plane (SDK plan §5).
+//! Axum router and REST handlers for the control plane.
 //!
 //! Auth-before-dispatch: every `/v1` route sits behind bearer verification
 //! middleware. Rejected calls carry an **empty 401** body plus a throttled
@@ -33,7 +33,7 @@ pub struct HistoryQuery {
     pub cursor: Option<i64>,
     pub limit: Option<usize>,
 }
-/// POST /v1/sessions negotiated-audio defaults (SDK plan §5 row).
+/// POST /v1/sessions negotiated-audio defaults.
 pub const DEFAULT_NEGOTIATED_AUDIO: NegotiatedAudio = NegotiatedAudio {
     codec: "pcm_s16le",
     sample_rate_hz: 16_000,
@@ -65,7 +65,7 @@ fn apply_opus_enabled_patch(
     }
 }
 
-/// Validate the §5 audio block: only the v1 profile is supported (16 kHz mono
+/// Validate the audio block: only the v1 profile is supported (16 kHz mono
 /// pcm_s16le; chunk 10/20/30/40/60 ms). Unsupported values are 422 before any
 /// allocation. The optional Opus codec (`opus_enabled`, default off) accepts
 /// the same profile at codec `opus` instead of `pcm_s16le`.
@@ -122,7 +122,7 @@ fn validate_audio(
     })
 }
 
-/// Validate the §3.4 VAD block. `auto_finalize_ms` requires server VAD (the
+/// Validate the VAD block. `auto_finalize_ms` requires server VAD (the
 /// boundaries it counts do not exist in client/disabled modes).
 fn validate_vad(request: Option<&VadRequest>) -> Result<VadConfig, String> {
     let Some(vad) = request else {
@@ -175,7 +175,7 @@ pub fn router(state: Arc<ServiceState>) -> Router {
             "/v1/models/selected",
             put(crate::service::models::put_selected),
         )
-        // M3 batch transcription.
+        // Batch transcription.
         .route(
             "/v1/transcriptions",
             post(crate::service::batch::post_transcriptions),
@@ -185,10 +185,10 @@ pub fn router(state: Arc<ServiceState>) -> Router {
             get(crate::service::batch::get_transcription)
                 .delete(crate::service::batch::delete_transcription),
         )
-        // M3 auth.
+        // Auth.
         .route("/v1/auth/tokens", post(post_auth_tokens))
         .route("/v1/auth/ws-ticket", post(post_ws_ticket))
-        // M3 history.
+        // History.
         .route("/v1/history", get(get_history))
         .route("/v1/history/{id}", get(get_history_entry))
         .layer(middleware::from_fn_with_state(
@@ -233,7 +233,7 @@ pub fn error_response(status: StatusCode, err: ApiError, retry_after: Option<&st
 }
 
 /// Bearer verification middleware, applied before dispatch. Rejection body:
-/// empty (SDK plan §4: no probe enrichment). M3: also accepts a valid
+/// empty (no probe enrichment). Also accepts a valid
 /// one-use ?ticket= when the bearer is absent/invalid.
 async fn bearer_auth_before_dispatch(
     State(state): State<Arc<ServiceState>>,
@@ -245,11 +245,11 @@ async fn bearer_auth_before_dispatch(
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.strip_prefix("Bearer "));
-    // M3: rotating-aware bearer check.
+    // Rotating-aware bearer check.
     if state.verify_bearer_rotating(bearer) {
         return next.run(request).await;
     }
-    // M3: ?ticket= accepted for WS upgrade alongside bearer (one-use, 60 s).
+    // ?ticket= accepted for WS upgrade alongside bearer (one-use, 60 s).
     // Tickets carry the session_id in the path — consumed by ws_connect.
     // Here we only admit the request if a *valid unexpired unconsumed* ticket
     // is present; consumption happens in ws_connect.
@@ -519,7 +519,7 @@ async fn post_ws_ticket(
     (StatusCode::CREATED, Json(response)).into_response()
 }
 
-/// GET /v1/history?cursor&limit (M3 §12).
+/// GET /v1/history?cursor&limit.
 async fn get_history(
     State(state): State<Arc<ServiceState>>,
     Query(query): Query<HistoryQuery>,
@@ -592,7 +592,7 @@ async fn get_history_entry(
     }
 }
 
-/// POST /v1/sessions. Admission per §15 S4 (503 + Retry-After without
+/// POST /v1/sessions. Admission is bounded (503 + Retry-After without
 /// allocating session state when full), then pre-reservation of the
 /// single-inference lease (`service_busy` envelope when contended), then
 /// session creation with the `session_token` sub-credential in the 201 body.
@@ -613,8 +613,8 @@ async fn create_session(
     create_session_impl(state, request).await
 }
 
-/// M1 create-session orchestration shared with direct tests and CLI.
-/// M2 extends the body: task/audio/vad validation, partial_results,
+/// Create-session orchestration shared with direct tests and CLI.
+/// Validates the body: task/audio/vad, partial_results,
 /// save_history, and the `client_session_key` idempotency window.
 pub async fn create_session_impl(state: Arc<ServiceState>, body: CreateSessionRequest) -> Response {
     // 0) Body validation (task/audio/vad) — 422 before any allocation.

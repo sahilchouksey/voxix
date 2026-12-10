@@ -1,6 +1,6 @@
 /**
  * VoxixClient — the REST control-plane surface over protocol v1, plus the
- * session factory. Injected `fetch` (spec §8/§15 G19); every method maps
+ * session factory. Injected `fetch`; every method maps
  * non-2xx responses onto the six tagged error classes via the service
  * envelope (`{error:{code,message,retryable,...}}`).
  */
@@ -69,7 +69,7 @@ export interface VoxixClientOptions {
    * Use a one-use `?ticket=` for the WS upgrade instead of the bearer
    * header (runtimes where Authorization cannot be attached to the socket).
    * The ticket substitutes the bearer only — `X-Session-Token` is still
-   * required on the upgrade (server G9/G14).
+   * required on the upgrade.
    */
   ticketFallback?: boolean;
   /** Session handshake timeouts (ms). Defaults: hello 10s, started 30s,

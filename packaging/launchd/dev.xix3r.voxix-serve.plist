@@ -3,8 +3,8 @@
 <!--
   voxix transcription service — macOS launchd user agent (headless daemon)
 
-  SDK plan §12 M5. ProcessType=Interactive keeps the agent out of background/
-  eco scheduling classes (§15 G8/G22) — never mark it Background.
+  ProcessType=Interactive keeps the agent out of background/eco scheduling
+  classes — never mark it Background.
 
   Placeholders:
     __VOXIX_BIN__  absolute path of the voxix binary

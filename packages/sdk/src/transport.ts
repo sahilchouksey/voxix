@@ -1,5 +1,5 @@
 /**
- * Transport seams (spec §8 / §15 G19): the core never imports DOM or Node
+ * Transport seams: the core never imports DOM or Node
  * platform types. `fetch` and `webSocketFactory` are structurally typed here
  * so user-supplied platform implementations (Node, Bun, browsers, RN fetch
  * polyfills, the `ws` package, OkHttp-backed bridges) slot in without a

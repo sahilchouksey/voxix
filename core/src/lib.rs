@@ -268,7 +268,7 @@ fn should_force_show_model_onboarding(app: &AppHandle) -> bool {
 /// migration error, a locked file, an I/O error — leaves the user's database
 /// exactly where it is and surfaces as a visible startup error. Treating a
 /// migration error as corruption silently renamed away the user's entire
-/// history (B1): the daemon could hand the GUI a full-schema table at
+/// history: the daemon could hand the GUI a full-schema table at
 /// `user_version=0`, the GUI's `ALTER TABLE … ADD COLUMN` failed with
 /// "duplicate column name", and the "recovery" destroyed the data it was
 /// meant to save.
@@ -381,15 +381,15 @@ mod history_init_tests {
     }
 
     /// The documented daemon-first install (systemd unit up before the GUI
-    /// ever ran): the daemon creates the full 11-column table. Invariant
-    /// (crawler D2 / P5): the GUI must then migrate that DB to latest — NOT
-    /// fail on "duplicate column" and exit. The daemon stamps the table it
-    /// creates with the `user_version` whose schema that DDL is, so M1 is a
-    /// no-op (`IF NOT EXISTS`), M2–M5 are already satisfied, and M8/M9 run.
-    /// Before the fix the table was left at `user_version=0`, M2's
-    /// `ALTER TABLE … ADD COLUMN` hit "duplicate column name", and since
-    /// `f5f60d4` that is a fatal dialog on EVERY launch with the SDK rows
-    /// unreachable.
+    /// ever ran): the daemon creates the full 11-column table. Invariant:
+    /// the GUI must then migrate that DB to latest — NOT fail on
+    /// "duplicate column" and exit. The daemon stamps the table it creates
+    /// with the `user_version` whose schema that DDL is, so migration 1 is a
+    /// no-op (`IF NOT EXISTS`), migrations 2–5 are already satisfied, and
+    /// 8/9 run. Before the fix the table was left at `user_version=0`,
+    /// migration 2's `ALTER TABLE … ADD COLUMN` hit "duplicate column name",
+    /// and since `f5f60d4` that is a fatal dialog on EVERY launch with the
+    /// SDK rows unreachable.
     #[test]
     fn daemon_first_schema_migrates_to_latest_and_keeps_rows() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -454,7 +454,7 @@ mod history_init_tests {
         assert_eq!(indexed, 1);
     }
 
-    /// The B1 half still holds: a daemon-created table that is NOT
+    /// The stale-read half still holds: a daemon-created table that is NOT
     /// stampable — modelled here as the raw DDL at `user_version=0` — is a
     /// schema conflict, never corruption. This pins the classifier so the
     /// fatal-dialog path cannot regress into quarantine.
@@ -481,7 +481,7 @@ mod history_init_tests {
         .expect("unstamped daemon-shaped table");
         drop(conn);
 
-        let err = run_gui_migrations(&db).expect_err("unstamped schema conflicts with M2");
+        let err = run_gui_migrations(&db).expect_err("unstamped schema conflicts with migration 2");
 
         assert!(
             !is_history_corruption(&err),
@@ -532,7 +532,7 @@ mod history_init_tests {
         };
         assert!(corruption(rusqlite::ffi::SQLITE_CORRUPT));
         assert!(corruption(rusqlite::ffi::SQLITE_NOTADB));
-        // SQLITE_ERROR (1): the "duplicate column name" family — the B1 case.
+        // SQLITE_ERROR (1): the "duplicate column name" family — the schema-conflict case.
         assert!(!corruption(rusqlite::ffi::SQLITE_ERROR));
         assert!(!corruption(rusqlite::ffi::SQLITE_BUSY));
         assert!(!corruption(rusqlite::ffi::SQLITE_READONLY));

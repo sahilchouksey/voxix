@@ -5,7 +5,7 @@
 //! macOS compiles the wiring into the paste path; other platforms only run
 //! the unit tests. The Chromium clipboard-race Burst detection needs a
 //! running-Chromium probe that is not verifiable here — it is stubbed off
-//! (honest no-op) until the probe exists (plan §2.4).
+//! (honest no-op) until the probe exists.
 
 /// How to deliver text to the frontmost app (the reference Typing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

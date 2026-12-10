@@ -1,5 +1,5 @@
 // "VX" pixel mark — 16x16 grid, unit-square blocks, crisp edges.
-// Geometry spec: docs/PLAN.md §A.1.
+// Geometry: 16x16 grid of unit squares.
 export const VxLogo = ({
   size = 16,
   className,

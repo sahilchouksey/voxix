@@ -19,9 +19,9 @@
 #   python3 examples/api/python/config.py
 #
 # Expected output: the config JSON before and after the patch (identical).
-# Exit codes: 0 ok · 1 request failure (incl. 422 on daemons predating M3 PATCH) · 2 usage
-# Note: protocol-v1.md §4 lists GET /v1/config as a "read-only projection (M1)";
-# the PATCH route landed with M3 and is live on this build — wire reality wins.
+# Exit codes: 0 ok · 1 request failure (incl. 422 on daemons predating the PATCH route) · 2 usage
+# Note: GET /v1/config is documented as a read-only projection; the PATCH
+# route is live on this build.
 import json
 import os
 import sys
@@ -65,7 +65,7 @@ print(f"--- PATCH /v1/config {{\"max_audio_seconds\": {current}}}  (same-value n
 
 # Note: PATCH is NOT idempotent for read-only builds of the daemon; if your
 # build still rejects PATCH it answers 422 invalid_request and this step fails —
-# that is the signal the daemon predates M3 config.
+# that is the signal the daemon predates the PATCH route.
 status, body = call("PATCH", "/v1/config", {"max_audio_seconds": current})
 try:
     print(json.dumps(json.loads(body), indent=2))

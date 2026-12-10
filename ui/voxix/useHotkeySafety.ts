@@ -18,7 +18,7 @@ export interface HotkeySafetyErrorView {
     | "reload_recovery_failed"
     | "registration_failed"
     | "unsupported_session"
-    // GlobalShortcuts portal consent states (Batch C): the message text
+    // GlobalShortcuts portal consent states: the message text
     // carries the specifics; the banner only needs retryable to render
     // the auto-retry hint.
     | "portal_pending"

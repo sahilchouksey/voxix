@@ -47,7 +47,7 @@ pub(crate) static MIGRATIONS: &[M] = &[
          SET client_label = NULL, client_icon = NULL
          WHERE client_label LIKE 'voxix-gui%';",
     ),
-    // BUG3: one row per recording (I1). Historically two processes wrote a
+    // One row per recording. Historically two processes wrote a
     // failure row for the same recording (the GUI and the service), so the
     // table now forbids a second row per file_name. Any same-name duplicates
     // are collapsed by `dedupe_failed_duplicates` before this runs.
@@ -61,7 +61,7 @@ pub(crate) static MIGRATIONS: &[M] = &[
 /// duplicate rows must be collapsed before a DB reaches this version.
 /// `pub(crate)`: the daemon stamps `UNIQUE_FILE_NAME_VERSION - 1` on the
 /// table it creates (`service::audio_record`), so the GUI's migration 9 is
-/// the only step left to run on a daemon-first install (crawler D2).
+/// the only step left to run on a daemon-first install.
 pub(crate) const UNIQUE_FILE_NAME_VERSION: i32 = 9;
 
 /// One history row as the pre-migration dedupe sees it.
@@ -136,7 +136,7 @@ pub(crate) fn fingerprint_wav(path: &std::path::Path) -> Option<WavFingerprint> 
     })
 }
 
-/// Rows to delete so at most one *failed* row remains per recording (I1).
+/// Rows to delete so at most one *failed* row remains per recording.
 ///
 /// `rows` are the failed rows ordered by id ASC; `fp` resolves a row's
 /// `file_name` to its recording's fingerprint (`None` = unreadable, left
@@ -176,7 +176,7 @@ pub(crate) fn duplicate_failed_rows(
 }
 
 /// Rows to delete so at most ONE row remains per `file_name` — the widened
-/// pre-index collapse (BUG3 review B1 / crawler D1). The unique index
+/// pre-index collapse. The unique index
 /// rejects ANY same-name pair, but the fingerprint pass only ever looks at
 /// failed rows with distinct nano-suffixed names, so three shapes slipped
 /// past it and made `CREATE UNIQUE INDEX` fail on every launch.
@@ -311,7 +311,7 @@ impl HistoryManager {
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         debug!("Database version before migration: {}", version_before);
 
-        // BUG3: collapse the legacy duplicate failure rows BEFORE the unique
+        // Collapse the legacy duplicate failure rows BEFORE the unique
         // file_name index can be created — a DB that still holds two rows for
         // one recording would otherwise fail to migrate (and the GUI would
         // not start). One-time: once no duplicates remain this is a
@@ -320,8 +320,7 @@ impl HistoryManager {
         if version_before < UNIQUE_FILE_NAME_VERSION {
             let outcome = Self::dedupe_failed_duplicates(&conn, &self.recordings_dir)?;
             // Unlinked only after migration 9 has committed, so a failed
-            // migration can never leave the DB at v8 with its files gone
-            // (BUG3 review B1(c)).
+            // migration can never leave the DB at v8 with its files gone.
             orphan_wavs = outcome.orphan_wavs;
             for (id, file_name) in &outcome.removed {
                 info!(
@@ -367,7 +366,7 @@ impl HistoryManager {
     }
 
     /// Collapse legacy duplicate rows so migration 9's unique `file_name`
-    /// index can be built (BUG3; see `duplicate_failed_rows` and
+    /// index can be built (see `duplicate_failed_rows` and
     /// `same_name_duplicate_rows` for the two rules). Returns `(id,
     /// file_name)` per removed row so the caller can notify the UI. No-op
     /// when the table does not exist yet (fresh install) or holds no
@@ -377,8 +376,8 @@ impl HistoryManager {
     ///
     /// 1. **Same-name sweep** — EVERY `file_name` held by more than one row,
     ///    whatever the rows hold and whether or not the WAV exists. This is
-    ///    what makes the index unconditionally buildable (BUG3 review B1,
-    ///    crawler D1: the old nano-GLOB guard let "both failed, plain
+    ///    what makes the index unconditionally buildable (the old
+    ///    nano-GLOB guard let "both failed, plain
     ///    names", "failed + successful" and "WAV missing" slip through).
     ///    Never removes a file: same-name rows share one recording.
     /// 2. **Fingerprint pass** — failed rows with DISTINCT names whose WAVs
@@ -387,7 +386,7 @@ impl HistoryManager {
     ///
     /// Every `DELETE` runs in ONE transaction. Orphan WAVs are NOT unlinked
     /// here: they are returned so the caller can remove them only after
-    /// migration 9 has committed (BUG3 review B1(c)/crawler D4). A failure
+    /// migration 9 has committed. A failure
     /// mid-way leaves the DB exactly as it was and nothing on disk is
     /// touched.
     fn dedupe_failed_duplicates(
@@ -426,7 +425,7 @@ impl HistoryManager {
         // ---- Pass 2: fingerprint pass over the failed rows that survive. --
         // Only worth its I/O when a failed row exists at all; the old guard
         // keyed on the service's nano-suffix GLOB, which is exactly the
-        // signature the three B1 shapes lack.
+        // signature the three shapes above lack.
         let failed_rows: Vec<FailedRow> = all_rows
             .iter()
             .filter(|r| r.transcription_text.is_empty() && !same_name_ids.contains(&r.id))
@@ -447,7 +446,7 @@ impl HistoryManager {
                     .into_iter()
                     .collect();
             // Every surviving row's name — across ALL rows, not just the
-            // failed ones (BUG3 review M2): a successful row may reference
+            // failed ones): a successful row may reference
             // the same file, and its audio must never be unlinked.
             let kept_files: std::collections::HashSet<String> = all_rows
                 .iter()
@@ -579,7 +578,7 @@ impl HistoryManager {
     /// Save a new history entry to the database.
     /// The WAV file should already have been written to the recordings directory.
     /// Idempotent on `file_name`: if a row already exists for the recording it
-    /// is returned unchanged instead of inserting a second one (I1).
+    /// is returned unchanged instead of inserting a second one.
     pub fn save_entry(
         &self,
         file_name: String,
@@ -1227,7 +1226,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // BUG3: one row per recording.
+    // One row per recording.
     // -----------------------------------------------------------------
 
     fn fp(tag: u8) -> Option<WavFingerprint> {
@@ -1283,7 +1282,7 @@ mod tests {
 
     #[test]
     fn duplicate_failed_rows_keeps_plain_name_over_nano_suffix() {
-        // Invariant (I1): at most one failed row per recording. The keeper
+        // Invariant: at most one failed row per recording. The keeper
         // is the GUI's plain-named row — never the service's nano-suffixed
         // one — because that is the row whose WAV the History tab replays.
         let delete = duplicate_failed_rows(&rows(&USER_DB), &user_fp);
@@ -1344,7 +1343,7 @@ mod tests {
 
     #[test]
     fn unique_file_name_index_rejects_second_insert() {
-        // Invariant (I1) at the schema level: the unique index is what makes
+        // Invariant at the schema level: the unique index is what makes
         // a second row for one recording impossible, whichever code tries.
         let conn = setup_conn();
         conn.execute_batch(
@@ -1490,7 +1489,7 @@ mod tests {
         );
 
         // The rows are gone in the dedupe's transaction; the orphan WAVs
-        // are handed back, not yet unlinked (BUG3 review B1(c): the caller
+        // are handed back, not yet unlinked (the caller
         // removes them only after migration 9 has committed).
         assert_eq!(outcome.orphan_wavs.len(), 6);
         let mut before_commit: Vec<String> = std::fs::read_dir(&recordings)
@@ -1583,7 +1582,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // BUG3 review B1 / crawler D1: migration 9 must be buildable on EVERY
+    // Migration 9 must be buildable on EVERY
     // legacy same-`file_name` shape, not only the nano-suffixed one.
     // -----------------------------------------------------------------
 
@@ -1631,7 +1630,7 @@ mod tests {
         assert!(delete.is_empty());
     }
 
-    /// BUG3 review M2: a FAILED row's WAV must not be unlinked while a
+    /// A FAILED row's WAV must not be unlinked while a
     /// SUCCESSFUL row (outside the fingerprint pass's input) still names
     /// the same file. Two distinct names, byte-identical audio: the
     /// fingerprint pass would normally delete the nano copy, but here the
@@ -1711,7 +1710,7 @@ mod tests {
         .expect("collect")
     }
 
-    /// B1.1 — same `file_name`, BOTH rows failed, no nano-suffixed row
+    /// Case 1 — same `file_name`, both rows failed, no nano-suffixed row
     /// anywhere in the DB. The nano-GLOB guard returned early; the pair
     /// survived; `CREATE UNIQUE INDEX` threw `UNIQUE constraint failed`
     /// (ext. 2067) and `user_version` stayed 8.
@@ -1736,7 +1735,7 @@ mod tests {
         // attempted — the dedupe must not depend on WAV presence.)
     }
 
-    /// B1.2 — same `file_name`, one FAILED + one SUCCESSFUL. The dedupe's
+    /// Case 2 — same `file_name`, one failed + one successful. The dedupe's
     /// `WHERE transcription_text = ''` input made the success row invisible,
     /// so the failed row was a group of one and the index creation failed.
     /// The keeper must be the row that holds a transcript.
@@ -1776,7 +1775,7 @@ mod tests {
         assert_eq!(rows_as_names(&conn)[0].0, 1);
     }
 
-    /// B1.3 — same `file_name`, WAV missing (user pruned `recordings/`).
+    /// Case 3 — same `file_name`, WAV missing (user pruned `recordings/`).
     /// `fingerprint_wav` → `None` → rows excluded from grouping → index
     /// creation failed. The same-name sweep must not look at the WAV at all.
     #[test]
@@ -1797,7 +1796,7 @@ mod tests {
         assert_eq!(rows_as_names(&conn).len(), 1);
     }
 
-    /// Crawler P2 — two SUCCESSFUL rows under one name (two dictations
+    /// Two SUCCESSFUL rows under one name (two dictations
     /// stopping in the same wall-clock second under the old binary). Not a
     /// `transcription_text = ''` shape at all, but the index rejects it the
     /// same way. Keep the lowest id; never lose the row, only the dup.

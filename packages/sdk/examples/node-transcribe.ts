@@ -9,7 +9,7 @@
  * Base URL / token resolution: argv > env (VOXIX_BASE_URL, VOXIX_TOKEN).
  * No auxiliary dependencies: the WAV reader comes from the SDK's node
  * subpath helpers (`@voxix/sdk/node`), framing is core (`pushAudio` builds
- * the §6 binary frames from Int16Array chunks).
+ * the binary frames from Int16Array chunks).
  */
 import { readFile } from "node:fs/promises";
 import { VoxixClient } from "../src/client.js";
@@ -91,7 +91,7 @@ async function transcribe(wavPath: string): Promise<void> {
   })();
 
   try {
-    // 20 ms chunks: 320 samples per push, zero-padded tail (§6 payload rule).
+    // 20 ms chunks: 320 samples per push, zero-padded tail.
     const chunkMs: FrameDurationMs = 20;
     const chunkSamples = samplesFor(chunkMs);
     for (let offset = 0; offset < samples.length; offset += chunkSamples) {

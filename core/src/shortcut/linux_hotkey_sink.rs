@@ -842,7 +842,7 @@ pub(crate) fn parse_hyprland_version(first_line: &str) -> HyprlandVersion {
 pub(crate) enum SinkBindMode {
     /// `code:N` (xkb keycode = evdev + 8) — layout-independent. Verified
     /// live on 0.51.1: the `hyprctl keyword bind` path resolves `code:N`
-    /// and `binds -j` reports the keycode (§2.2 of the plan).
+    /// and `binds -j` reports the keycode.
     Code,
     /// First-layout keysym — today's behavior, layout-dependent.
     Keysym,
@@ -855,8 +855,8 @@ pub(crate) enum SinkBindMode {
 ///
 /// Conservative default for ≥0.57.0: **Keysym for now**. The 0.57.x CKey
 /// refactor changed the binds-JSON shape, and we have no VM evidence yet
-/// that `code:` binds verify correctly there (plan §9). Flip to `Code`
-/// only with the §8 VM binds-JSON evidence in hand.
+/// that `code:` binds verify correctly there. Flip to `Code`
+/// only with VM binds-JSON evidence in hand.
 /// Unparsable versions also fail toward Keysym (today's behavior) with a
 /// `warn!` at the probe site.
 pub(crate) fn sink_bind_mode(version: HyprlandVersion) -> SinkBindMode {
@@ -876,10 +876,9 @@ pub(crate) fn sink_bind_mode(version: HyprlandVersion) -> SinkBindMode {
 pub(crate) enum SinkSupport {
     /// Hyprland sink manager owns consumption.
     HyprlandSink,
-    /// sway IPC sink (Batch B; behaves as Blocked-with-hint until B lands).
+    /// sway IPC sink.
     SwaySink,
-    /// GlobalShortcuts portal available-or-plausible (Batch C; behaves as
-    /// Blocked-pending until C lands).
+    /// GlobalShortcuts portal available-or-plausible.
     Portal,
     /// No consumption path. The binding must be Blocked with the generated
     /// config line as the actionable hint.
@@ -909,7 +908,7 @@ pub(crate) fn classify_sink_support(session: &str, compositor: &str, wayland: bo
 
 /// The compositor-specific config line for a Blocked binding (the gate's
 /// `hint`), or `None` when no generator applies. `sway` uses the sway line
-/// (Batch B flips it to the managed sink); river/labwc/wayfire use their
+/// (managed whenever a usable control plane exists); river/labwc/wayfire use their
 /// own; hyprland never gets a hint (the sink manager handles it).
 pub(crate) fn blocked_hint_line(compositor: &str, raw: &str) -> Option<String> {
     let parsed = ParsedBinding::parse(raw)?;
@@ -924,7 +923,7 @@ pub(crate) fn blocked_hint_line(compositor: &str, raw: &str) -> Option<String> {
 }
 
 /// The release-visible Blocked message for a printable binding on a
-/// compositor with no consumption path (the plan's §4.3 message texts).
+/// compositor with no consumption path.
 pub(crate) fn blocked_no_sink_message(compositor: &str, raw: &str) -> String {
     let hint = blocked_hint_line(compositor, raw);
     let generic = |compositor_note: &str| {
@@ -1179,7 +1178,7 @@ fn conflicting_action(binds: &[HyprBind]) -> String {
 /// form it was applied**: `keycode` is the xkb code (evdev + 8) for
 /// code-form identities; `0` = keysym-form identity (`key` is the Hyprland
 /// keysym name, e.g. `slash`). Cross-representation same-key binds are
-/// resolved at classification time, not identity time (§4.2).
+/// resolved at classification time, not identity time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SinkKey {
     pub modmask: u16,
@@ -1791,7 +1790,7 @@ impl HyprlandControl for HyprctlControl {
 }
 
 // ============================================================================
-// Compositor sink driver (Batch B): Hyprland driver over HyprlandControl
+// Compositor sink driver: Hyprland driver over HyprlandControl
 // ============================================================================
 
 /// Hyprland implementation of the compositor-agnostic driver contract.
@@ -2585,8 +2584,8 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// (`bind.keycode == expected`) with `bind.key` empty **or** at least
     /// not a *different* resolvable keysym (a 0.57.x build may report code
     /// binds with a non-empty `key`; serde `#[serde(default)]` absorbs the
-    /// field-shape drift — re-verify binds JSON shape on a 0.57 VM per the
-    /// plan's §8 before trusting the `key` field there).
+    /// field-shape drift — re-verify the binds JSON shape on a 0.57 VM
+    /// before trusting the `key` field there).
     fn verify_applied_locked(
         &self,
         spec: &SinkSpec,
@@ -3256,7 +3255,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
     /// The old listener is unregistered BEFORE the new one is registered
     /// because the Linux backends are binding-id keyed: an unregister after
     /// the new register would remove the NEW listener under the same id
-    /// (BUG1: the first set of a hotkey left nothing registered).
+    /// (the first set of a hotkey left nothing registered).
     ///
     /// The swap-before-drop order is what keeps the same-id change (this
     /// codebase keeps `old.id == new.id`) correct: the old key is captured
@@ -3289,7 +3288,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
         // `SinkKey`s for one key, so speccing keysym here stored a
         // keysym-shaped entry that the next `resume`/`reconcile` (Code
         // mode) could not find, adopted a second entry as External, and
-        // left an orphan nothing could release (BUG1 review F3).
+        // left an orphan nothing could release.
         // `Ok(None)` means the key shape needs no sink at all; `Err` means
         // unmappable (backend validation catches invalid strings upstream,
         // so this is treated as "no sink" too).
@@ -3346,8 +3345,8 @@ impl<R: Runtime> HotkeySinkManager<R> {
                 // KEY: `bindings_by_id[new.id]` still holds the OLD key
                 // (step 2 ran with `record_binding = false`), so a by-id
                 // `release_locked` here resolved to the old key and
-                // unbound + rebound the old sink on every failure (BUG1
-                // review F2/R1). The old sink is left untouched.
+                // unbound + rebound the old sink on every failure. The old
+                // sink is left untouched.
                 if let Some(new_spec) = &new_spec {
                     self.drop_sink_reference(&mut state, &new_spec.key, &new.id);
                 }
@@ -3386,10 +3385,10 @@ impl<R: Runtime> HotkeySinkManager<R> {
                         // The old listener is NOT back (production
                         // `do_unregister` clears its maps before failing,
                         // so nothing is held). State must say so: the id
-                        // cannot be `active` (I3), and it is marked
+                        // cannot be `active`, and it is marked
                         // `blocked` so a capture-session resume or a
                         // settings retry re-registers it through the
-                        // checked path (BUG1 review F2/R6).
+                        // checked path.
                         error!("hotkey sink: restoring the old binding '{}' failed after a failed unregister: {e3:?}; marking it blocked", old.id);
                         state.active.remove(&old.id);
                         state.blocked.insert(old.id.clone());
@@ -3437,7 +3436,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                 // Steps 2–4 failure: release only the new ownership and put
                 // the old listener back so the user's shortcut keeps
                 // working. Release the NEW reference BY KEY only — the id
-                // still maps to the OLD key here too (BUG1 review F2), so a
+                // still maps to the OLD key here too, so a
                 // by-id release would unbind the old sink the restore is
                 // about to rely on.
                 if let Some(new_spec) = &new_spec {
@@ -3477,7 +3476,7 @@ impl<R: Runtime> HotkeySinkManager<R> {
                         recompute_initialized(&mut state);
                     }
                     Err(e3) => {
-                        // THE BUG1-review F1 BLOCK: step 3 already removed
+                        // THE ROLLBACK BLOCK: step 3 already removed
                         // the old listener and the restore did not bring it
                         // back, so NOTHING is held. The old code discarded
                         // this result and still inserted `active`, which
@@ -3540,8 +3539,8 @@ impl<R: Runtime> HotkeySinkManager<R> {
             } else if new_spec.is_none() {
                 // The old binding needed no sink and neither does the new
                 // one: just clear any stale mapping. When the NEW binding
-                // does need a sink (modifier-only -> printable, BUG1's
-                // exact flow) the mapping inserted above must survive:
+                // does need a sink (modifier-only -> printable, the
+                // first-set flow) the mapping inserted above must survive:
                 // `release_locked`/reconcile/shutdown all look the sink up
                 // through `bindings_by_id`, and with `old.id == new.id`
                 // an unconditional remove here orphaned the new reference.
@@ -4497,7 +4496,7 @@ fn build_linux_sink_info(app: &AppHandle) -> HotkeySinkInfo {
             } else {
                 match info.compositor.as_str() {
                     "hyprland" => fill_hyprland_sink_info(&mut info, app, &binding),
-                    // sway (Batch B): managed IPC sink when $SWAYSOCK is
+                    // sway: managed IPC sink when $SWAYSOCK is
                     // usable — show the runtime bind and be honest that
                     // verification is success-reply + idempotent re-apply
                     // (no bind query exists). Without the socket the gate
@@ -4549,7 +4548,7 @@ fn build_linux_sink_info(app: &AppHandle) -> HotkeySinkInfo {
                             .to_string();
                     }
                     // niri/river/labwc/wayfire (and sway without a usable
-                    // socket): config-line generators (Batch A §4.4).
+                    // socket): config-line generators.
                     "sway" | "niri" | "river" | "labwc" | "wayfire" => {
                         let compositor = info.compositor.clone();
                         let line = ParsedBinding::parse(&binding).as_ref().and_then(|parsed| {
@@ -4680,7 +4679,7 @@ mod tests {
 
     type TestManager = HotkeySinkManager<tauri::test::MockRuntime>;
 
-    /// Audit #2: a binding whose registration fails during startup must land
+    /// A binding whose registration fails during startup must land
     /// on the real `hotkey-safety-changed` wire (status Blocked, the
     /// binding id affected, the typed error carried), so the existing
     /// banner shows the dead hotkey instead of a log line nobody reads.
@@ -5542,7 +5541,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Scenario (BUG1): the user's exact first-set flow. The frontend runs
+    // Scenario: the user's exact first-set flow. The frontend runs
     // start-recording (suspend) -> stop-recording (resume, which re-registers
     // the OLD raw from settings) -> changeBinding. The transaction must leave
     // exactly one listener, for the NEW raw. Parametrized over both user-facing
@@ -5586,7 +5585,7 @@ mod tests {
         assert_eq!(
             h.registrar.registered(),
             vec![(id.to_string(), "super+/".to_string())],
-            "THE DEFECT (BUG1): exactly one listener, for the NEW raw, must survive the first set"
+            "THE DEFECT: exactly one listener, for the NEW raw, must survive the first set"
         );
         assert!(
             !h.registrar.has_raw("alt"),
@@ -5816,11 +5815,11 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Rollback honesty (BUG1 review F1/F2/F3). Every reproduction below is
-    // from `_REVIEW_bug1_a2.md`; each was red on the tree before the fix.
+    // Rollback honesty. Every reproduction below was red on the tree before
+    // the fix.
     // ------------------------------------------------------------------
 
-    /// F2 / R1: a step-3 (old-unregister) failure must not touch the OLD
+    /// A step-3 (old-unregister) failure must not touch the OLD
     /// sink. Before the fix `release_locked(&new.id)` resolved through
     /// `bindings_by_id[new.id]`, which still held the OLD key, so the old
     /// sink was unbound and rebound on every failure — a window in which the
@@ -5846,7 +5845,7 @@ mod tests {
             err.safety().expect("safety").code,
             HotkeySafetyCode::ApplyFailed
         );
-        // THE DEFECT (R1): `unbind ["SUPER, code:61", "SUPER, period"]`
+        // THE DEFECT: `unbind ["SUPER, code:61", "SUPER, period"]`
         // then `bind ["SUPER, slash"]` — the OLD sink torn down and rebuilt.
         assert_eq!(
             h.control.unbind_calls(),
@@ -5874,7 +5873,7 @@ mod tests {
         assert_manager_maps_to(&h.manager, "transcribe", "super+/", Some(old_key));
     }
 
-    /// F2 / R6: step-3 failure and the restore's `register(old)` also fails.
+    /// Step-3 failure and the restore's `register(old)` also fails.
     /// Production `do_unregister` clears the maps first, so the old listener
     /// is gone. Before the fix `release_locked` had already removed the
     /// mapping (`bindings_by_id={}`, `raw_by_id={}`), `active={T}` was left
@@ -5910,7 +5909,7 @@ mod tests {
             safety.message
         );
 
-        // I3 (active ⊆ held): nothing is held, so nothing may be active —
+        // (active ⊆ held): nothing is held, so nothing may be active —
         // and the bookkeeping still names the old binding so a retry can.
         {
             let state = h.manager.inner.lock().unwrap();
@@ -5950,7 +5949,7 @@ mod tests {
         }
     }
 
-    /// F1 / R3 — the BLOCK. Step 4 (new register) fails after step 3 has
+    /// The BLOCK. Step 4 (new register) fails after step 3 has
     /// already removed the old listener, and the restore's `register(old)`
     /// fails too. Before the fix the restore was `let _ =` and the
     /// bookkeeping ran unconditionally: `active={T}`, `bindings_by_id={T:
@@ -6020,9 +6019,9 @@ mod tests {
         assert_manager_maps_to(&h.manager, "transcribe", "super+/", Some(old_key));
     }
 
-    /// F1 companion: the SAME step-4 failure with a restore that succeeds
+    /// Companion: the same step-4 failure with a restore that succeeds
     /// must keep the old listener AND must not round-trip the old sink in
-    /// the compositor (F2 applies to this arm too: `release_locked(&new.id)`
+    /// the compositor (this arm too: `release_locked(&new.id)`
     /// unbound the old sink here as well, then `ensure_key_locked` rebound
     /// it).
     #[test]
@@ -6060,7 +6059,7 @@ mod tests {
         assert_eq!(classify_binds(&binds, &old_key), BindClassification::Exact);
     }
 
-    /// F3 / R13 + R15 — the user's exact flow on Hyprland 0.51.1 (the
+    /// The user's exact flow on Hyprland 0.51.1 (the
     /// fake's default, Code mode): startup `alt` → capture → change to
     /// `super+/` → a SECOND capture session → unregister. Before the fix
     /// the transaction specced in Keysym mode while every other ensure path
@@ -6141,7 +6140,7 @@ mod tests {
         );
     }
 
-    /// F3 / R15 tail: the transaction, then a second capture session, then
+    /// Tail: the transaction, then a second capture session, then
     /// `shutdown` must leave nothing behind. Before the fix the second
     /// resume's Code-mode ensure adopted the keysym-shaped entry as
     /// `External` ("never removed"), so the keysym bind outlived the process
@@ -6385,7 +6384,7 @@ mod tests {
     }
 
     // ==================================================================
-    // Batch A: version probe + code/keysym bind modes
+    // Version probe + code/keysym bind modes
     // ==================================================================
 
     /// A code-form exact sink `HyprBind` as 0.51.1 reports it
@@ -6445,8 +6444,8 @@ mod tests {
         assert_eq!(sink_bind_mode((0, 56, 1)), SinkBindMode::Keysym);
         assert_eq!(sink_bind_mode((0, 56, 2)), SinkBindMode::Keysym);
         assert_eq!(sink_bind_mode((0, 56, 99)), SinkBindMode::Keysym);
-        // >=0.57: Keysym FOR NOW (plan §9: flip to Code only with the §8
-        // VM binds-JSON evidence; the CKey refactor changed the shape).
+        // >=0.57: Keysym FOR NOW (flip to Code only with the VM
+        // binds-JSON evidence; the CKey refactor changed the shape).
         assert_eq!(sink_bind_mode((0, 57, 0)), SinkBindMode::Keysym);
         assert_eq!(sink_bind_mode((0, 57, 2)), SinkBindMode::Keysym);
         assert_eq!(sink_bind_mode((1, 0, 0)), SinkBindMode::Keysym);
@@ -6465,7 +6464,7 @@ mod tests {
 
     #[test]
     fn code_bind_args_fixtures() {
-        // Code form (plan §4.2 fixture strings).
+        // Code form (fixture strings).
         assert_eq!(
             hyprland_code_bind_arg("SUPER", 61),
             "SUPER, code:61, exec, /bin/true"
@@ -6786,13 +6785,13 @@ mod tests {
     }
 
     // ==================================================================
-    // Batch A: fail-closed gate + config-line generators
+    // Fail-closed gate + config-line generators
     // ==================================================================
 
     #[test]
     fn classify_sink_support_table() {
         use SinkSupport::*;
-        // Wayland matrix (§4.3).
+        // Wayland matrix.
         assert_eq!(
             classify_sink_support("wayland", "hyprland", true),
             HyprlandSink
@@ -6861,7 +6860,7 @@ mod tests {
         // not panic and the error shape must be right (assert via the pure
         // message helpers below for the exact text).
 
-        // Message fixtures (§4.3 texts).
+        // Message fixtures.
         let gnome = blocked_no_sink_message("gnome", "super+/");
         assert!(gnome.contains("GNOME Wayland"), "{gnome}");
         assert!(gnome.contains("Portal registration support is coming"));
@@ -6943,7 +6942,7 @@ mod tests {
     }
 
     // ==================================================================
-    // Batch B: driver extraction — Hyprland behavior unchanged
+    // Driver extraction — Hyprland behavior unchanged
     // ==================================================================
 
     #[test]

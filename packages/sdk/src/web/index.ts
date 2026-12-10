@@ -1,5 +1,5 @@
 /** Web subpath: browser capture helpers feeding the SDK core (DOM lib).
- * Imported only in browser contexts (spec §8: getUserMedia → AudioWorklet →
+ * Imported only in browser contexts (getUserMedia → AudioWorklet →
  * 16 kHz PCM16). The core ("." entry) stays DOM-free. */
 export {
   MicrophonePcm16,

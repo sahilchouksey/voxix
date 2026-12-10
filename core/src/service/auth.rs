@@ -1,4 +1,4 @@
-//! Bearer-token lifecycle for the service (SDK plan §4).
+//! Bearer-token lifecycle for the service.
 //!//! First start generates 32 CSPRNG bytes, base64url-encodes them with the
 //! `vx_` prefix, stores **only** the SHA-256 verifier, a display prefix, and
 //! the creation time in a 0600 JSON file, and (daemon mode, interactive)
@@ -33,7 +33,7 @@ pub fn generate_token() -> Result<String, String> {
     Ok(format!("vx_{encoded}"))
 }
 
-/// Persisted secret record: hash only (keys per SDK plan §4 material).
+/// Persisted secret record: hash only.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TokenRecord {
     pub verifier: String,
@@ -318,7 +318,7 @@ mod tests {
         path
     }
 
-    /// D2: a corrupt sidecar used to read as "no clients" and the GUI
+    /// A corrupt sidecar used to read as "no clients" and the GUI
     /// launch then overwrote it — silently revoking every SDK/phone token.
     /// Now the original bytes are preserved as `clients.json.corrupt-<ts>`,
     /// a fresh valid file results, and the GUI token works.
@@ -411,7 +411,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// Multi-client registration (§4 style verifier sidecar).
+// Multi-client registration (style verifier sidecar).
 //
 // `service-auth.json` stays untouched (the boot-time callers' token, e.g.
 // installed SDKs, rotates exactly as before). Additional named clients —

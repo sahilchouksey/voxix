@@ -82,7 +82,7 @@ const REQUIRED_COLUMNS: [&str; 11] = [
 /// `post_processed_text`/`post_process_prompt` NULL, `post_process_requested=0`.
 ///
 /// The daemon does not own `history.db`'s schema: the GUI migrates it with
-/// `rusqlite_migration` (`user_version`). So this never alters the table (B1).
+/// `rusqlite_migration` (`user_version`). So this never alters the table.
 /// A brand-new database (no tables at all) gets the table created with the full
 /// current schema (the daemon-first install); a database that has other tables
 /// but no `transcription_history` is refused, and a present table must already
@@ -131,8 +131,8 @@ pub fn save_gui_history_entry(
         // at `user_version=0` and the GUI's migration 2 (`ALTER TABLE … ADD
         // COLUMN post_processed_text`) fails on "duplicate column name" — a
         // fatal dialog on every launch of a daemon-first install, with the
-        // SDK rows unreachable (crawler D2 / P5). Stamped, the GUI's M1 is a
-        // no-op, M2–M7 are already satisfied, and M8/M9 are the only steps
+        // SDK rows unreachable. Stamped, the GUI's migration 1 is a
+        // no-op, migrations 2–7 are already satisfied, and 8/9 are the only steps
         // that do anything. One batch so a table can never exist unstamped.
         conn.execute_batch(&format!(
             "CREATE TABLE transcription_history (
@@ -165,7 +165,7 @@ pub fn save_gui_history_entry(
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(|e| format!("cannot read history.db schema: {e}"))?
         // A row that fails to decode is a real schema-read failure, not a
-        // missing column: propagate it (D9).
+        // missing column: propagate it.
         .collect::<Result<_, _>>()
         .map_err(|e| format!("cannot read history.db schema: {e}"))?;
     drop(stmt);
@@ -192,7 +192,7 @@ pub fn save_gui_history_entry(
             client_label,
             client_icon
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10){conflict}",
-        // H2: against the GUI's unique `file_name` index (migration 9) a
+        // Against the GUI's unique `file_name` index (migration 9) a
         // plain INSERT is rejected and the caller never learns its history
         // row was not written. `ON CONFLICT(file_name) DO NOTHING` turns
         // that into the same idempotent write the GUI's `insert_or_get_id`
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    /// B1 (a): the daemon never creates `transcription_history` in a database
+    /// The daemon never creates `transcription_history` in a database
     /// it does not own. A non-empty `history.db` without the table is exactly
     /// what the GUI leaves behind mid-`quarantine_history_db` (main file
     /// renamed, a fresh one not yet open) or a future schema rename; creating
@@ -358,7 +358,7 @@ mod tests {
         assert!(!has_table, "daemon created the table it does not own");
     }
 
-    /// B1 (a): the legacy refusal must not "fix" the schema on the way out.
+    /// The legacy refusal must not "fix" the schema on the way out.
     /// The daemon leaves a pre-`client_icon` GUI database exactly as found so
     /// the GUI's own migration can still bring it up.
     #[test]
@@ -403,7 +403,7 @@ mod tests {
             .collect()
     }
 
-    /// Crawler D2 / P5: a table the daemon creates from scratch carries the
+    /// A table the daemon creates from scratch carries the
     /// `user_version` whose schema that DDL is, so the GUI's migration
     /// chain runs to latest instead of failing on "duplicate column".
     #[test]
@@ -426,7 +426,7 @@ mod tests {
             .expect("GUI migration must succeed on a daemon-created DB");
     }
 
-    /// BUG3 review H2: against the GUI's unique index the daemon's INSERT
+    /// Against the GUI's unique index the daemon's INSERT
     /// must not be silently rejected. A same-name write resolves to the
     /// existing row's id and leaves that row byte-for-byte unchanged.
     #[test]
@@ -467,7 +467,7 @@ mod tests {
         );
     }
 
-    /// H2 on a pre-index (daemon-first) DB: no conflict target is valid
+    /// On a pre-index (daemon-first) DB: no conflict target is valid
     /// there, so the plain INSERT path must still run — the two writes
     /// land as two rows until the GUI's migration 9 collapses them.
     #[test]

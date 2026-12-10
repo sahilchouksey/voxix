@@ -124,7 +124,7 @@ const render = (async () => {
 })();
 
 // --- pump -----------------------------------------------------------------
-// 20 ms = 320 samples per frame (§11.4). Real-time pacing keeps server VAD
+// 20 ms = 320 samples per frame. Real-time pacing keeps server VAD
 // honest; the zero-padded tail matches the declared FrameDurationMs.
 const chunkMs: FrameDurationMs = 20;
 const chunkSamples = samplesFor(chunkMs);

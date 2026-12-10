@@ -1,6 +1,6 @@
 /**
  * Offline test harness: a lightweight fake voxix daemon — REST control plane
- * (real handlers per protocol-v1 as implemented through M3) plus the WS
+ * (real handlers per the session protocol as implemented) plus the WS
  * media plane — exercised by the SDK's real client/session code over real
  * HTTP/WebSocket. No network stubs.
  *
@@ -10,7 +10,7 @@
  * - session `X-Session-Token` — wrong/missing answers 404 session_not_found;
  * - second socket attach → 503 service_full Retry-After 1;
  * - WS: hello → started (resume pair minted/rotated; stale pair → error
- *   `stale_resume` + close 4003) → §6 frames validated (12-byte header,
+ *   `stale_resume` + close 4003) → frames validated (12-byte header,
  *   gaps → 4004) → pausable/„resumable → stop {reason} final exactly-once +
  *   close 1000 → cancel suppresses results (no final);
  * - prepare SSE verifying→loading→ok (or terminal error for a bad model);
@@ -19,7 +19,7 @@
  * - history page; config GET/PATCH; token WS-ticket minting.
  *
  * Test-only extension: `harnessOptions.keepAliveOnClose` drops a streaming
- * socket without tearing the session down (the M3 reconnect-within-window
+ * socket without tearing the session down (the reconnect-within-window
  * path the daemon's teardown otherwise consumes).
  */
 import { SAMPLE_RATE_HZ } from "../src/protocol/audio.js";
@@ -78,10 +78,10 @@ interface SessionState {
   lastEventSeq: number;
   final?: unknown;
   error?: unknown;
-  /** M3 fencing pair (session-lifetime, rotated on each valid resume). */
+  /** Resume pair (session-lifetime, rotated on each valid resume). */
   resumeToken?: string;
   resumeEpoch?: number;
-  /** True once the first audio sequence has been accepted (the §11.4
+  /** True once the first audio sequence has been accepted (the
    * duplicate rule applies per-sequence from then on). */
   sawAudio: boolean;
 }
@@ -221,7 +221,7 @@ export function startHarness(options: HarnessOptions = {}): Promise<Harness> {
           });
           return;
         }
-        // M3 fencing: presented resume creds validate against the session's
+        // Resume pairing: presented creds validate against the session's
         // stored pair; stale or presented-before-any-start is the terminal
         // `stale_resume` error + close 4003.
         const presented = payload as {
@@ -307,7 +307,7 @@ export function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       case "cancel": {
         task.phase = "terminal";
         session.state = "cancelled";
-        // Results are suppressed: no final event, the close is 1000 (§11.5).
+        // Results are suppressed: no final event, the close is 1000.
         try {
           task.socket.close(1000, "cancelled");
         } catch {
@@ -406,7 +406,7 @@ export function startHarness(options: HarnessOptions = {}): Promise<Harness> {
       );
       return;
     }
-    // Duplicate sequences are acknowledged and ignored (§11.4) — but the
+    // Duplicate sequences are acknowledged and ignored — but the
     // first frame (seq 0) has no predecessor: `last_audio_seq` starts at 0
     // meaning "none accepted yet", guarded by this flag.
     if (session.sawAudio && seq <= session.lastAudioSeq) {
@@ -1054,7 +1054,7 @@ export function startHarness(options: HarnessOptions = {}): Promise<Harness> {
         const session = sessionId ? sessions.get(sessionId) : undefined;
         const subToken = request.headers.get("x-session-token");
 
-        // Pre-upgrade refusals arrive as REST-shaped responses (§11.2).
+        // Pre-upgrade refusals arrive as REST-shaped responses.
         if (!bearerOk && !ticketOk) {
           return new Response("", { status: 401 });
         }
@@ -1188,7 +1188,7 @@ export function startHarness(options: HarnessOptions = {}): Promise<Harness> {
         const session = sessions.get(sessionId);
         if (session && task.phase !== "terminal") {
           if (options.keepAliveOnClose === true) return;
-          // Socket death cancels the session (M2 §7 teardown).
+          // Socket death cancels the session (teardown).
           session.state = "cancelled";
           task.phase = "terminal";
         }

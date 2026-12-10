@@ -6,7 +6,7 @@
 // by hand. It needs the global WebSocket from node ≥ 22.
 //
 // Demonstrates the hello → start → frames → stop("user") → exactly-one `final`
-// discipline ( §11):
+// discipline (session protocol):
 //   1. POST /v1/sessions {"vad":{"mode":"server"},"partial_results":true} → 201
 //      (carry the one-time session_token)
 //   2. WS upgrade GET /v1/sessions/{id}/stream with bearer + X-Session-Token
@@ -41,7 +41,7 @@ import { readFile } from "node:fs/promises";
 
 if (typeof globalThis.WebSocket !== "function") {
   console.error(
-    "error: requires node ≥22 global WebSocket; see sdk/05-streaming.ts and protocol §11",
+    "error: requires node ≥22 global WebSocket; see sdk/05-streaming.ts",
   );
   process.exit(1);
 }
@@ -205,9 +205,7 @@ try {
   });
 } catch (e) {
   console.error(`error: cannot open WebSocket (${e.message})`);
-  console.error(
-    "requires node ≥22 global WebSocket; see sdk/05-streaming.ts and protocol §11",
-  );
+  console.error("requires node ≥22 global WebSocket; see sdk/05-streaming.ts");
   process.exit(1);
 }
 

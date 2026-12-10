@@ -41,7 +41,7 @@ export interface StartedPayload {
   backend: string | null;
   resumed: boolean;
   next_audio_seq: number;
-  /** Barrier-attached resume pair (M3 fencing). */
+  /** Barrier-attached resume pair (fencing). */
   resume_token: string;
   resume_epoch: number;
 }
@@ -317,7 +317,7 @@ export interface ModelDownload {
   backend?: string;
 }
 
-/** One prepare SSE event (spec §15 G7 vocabulary, as implemented). `event` is
+/** One prepare SSE event (as implemented). `event` is
  * the SSE event name carried verbatim; keep-alive comments never surface. */
 export type PrepareEvent =
   | { event: "verifying"; model_id: string }

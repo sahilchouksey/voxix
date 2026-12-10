@@ -96,7 +96,7 @@ pub async fn retry_history_entry_transcription(
     // Re-transcribe through the same service path dictation uses; this
     // avoids loading a second model copy in the GUI on retry. The service is
     // told the GUI owns the history row, so a retry never creates one — the
-    // existing entry is updated in place below on success (I3).
+    // existing entry is updated in place below on success.
     let transcription = crate::service::inproc::retranscribe_entry(&app, &samples).await?;
 
     if transcription.is_empty() {
@@ -158,7 +158,7 @@ mod tests {
         }
     }
 
-    /// Audit #4: a retry used to persist the RAW transcription, so a row
+    /// A retry used to persist the RAW transcription, so a row
     /// lost lowercase / removals / punctuation transforms after retrying.
     /// The stored text must equal the transformed text, like dictation.
     #[test]

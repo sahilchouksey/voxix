@@ -1,4 +1,4 @@
-//! Serde DTOs and the standard error envelope (SDK plan §4.7 / §5).
+//! Serde DTOs and the standard error envelope.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -69,7 +69,7 @@ impl ApiError {
     }
 }
 
-/// `GET /v1/health` (SDK plan §5, with `engine_version` handoff — §15 G6/G21).
+/// `GET /v1/health`, with the `engine_version` handoff.
 #[derive(Serialize, Debug, Clone)]
 pub struct HealthResponse {
     pub status: &'static str,
@@ -80,7 +80,7 @@ pub struct HealthResponse {
     pub ready: bool,
 }
 
-/// `GET /v1/status` capability vocabulary (§15 S6/S8): explicit values, never
+/// `GET /v1/status` capability vocabulary: explicit values, never
 /// omitted keys.
 #[derive(Serialize, Debug, Clone)]
 pub struct Capabilities {
@@ -116,7 +116,7 @@ pub struct StatusResponse {
     pub capabilities: Capabilities,
 }
 
-/// `POST /v1/sessions` request — §5 body. Omitted model snapshots the
+/// `POST /v1/sessions` request body. Omitted model snapshots the
 /// selected model; omitted language is "auto"; the audio/vad blocks default
 /// as documented. Unknown fields stay 422 (deny_unknown_fields).
 #[derive(serde::Deserialize, Debug, Clone, Default)]
@@ -136,14 +136,14 @@ pub struct CreateSessionRequest {
     /// v1 (16 kHz mono pcm_s16le), validated before allocation.
     #[serde(default)]
     pub audio: Option<AudioRequest>,
-    /// VAD configuration (§3.4). Defaults to server mode with no auto stop.
+    /// VAD configuration. Defaults to server mode with no auto stop.
     #[serde(default)]
     pub vad: Option<VadRequest>,
     /// Whether the session wants partial events (default true).
     #[serde(default)]
     pub partial_results: Option<bool>,
     /// Whether the session's transcript may be saved to history (default
-    /// follows the service save-history default; history writing ships M3).
+    /// follows the service save-history default).
     #[serde(default)]
     pub save_history: Option<bool>,
     /// Idempotency key: a duplicate within 10 minutes returns the existing
@@ -152,7 +152,7 @@ pub struct CreateSessionRequest {
     pub client_session_key: Option<String>,
 }
 
-/// `POST /v1/sessions` `audio` block (§5). All four fields must match the
+/// `POST /v1/sessions` `audio` block. All four fields must match the
 /// v1 profile or the create is refused 422 before any allocation.
 #[derive(serde::Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
@@ -167,7 +167,7 @@ pub struct AudioRequest {
     pub chunk_ms: Option<u32>,
 }
 
-/// `POST /v1/sessions` `vad` block (§3.4).
+/// `POST /v1/sessions` `vad` block.
 #[derive(serde::Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct VadRequest {
@@ -213,8 +213,8 @@ pub struct NegotiatedAudio {
     pub chunk_ms: u32,
 }
 
-/// `POST /v1/sessions` 201 response (§5): carries the per-session
-/// `session_token` sub-credential (§15 G9/G14).
+/// `POST /v1/sessions` 201 response: carries the per-session
+/// `session_token` sub-credential.
 #[derive(Serialize, Debug, Clone)]
 pub struct CreatedSessionResponse {
     pub session_id: String,
@@ -246,7 +246,7 @@ pub struct SessionResponse {
     pub error: Option<Value>,
 }
 
-/// `PATCH /v1/sessions/{id}` request (M1 phase-complete surface).
+/// `PATCH /v1/sessions/{id}` request (phase-complete surface).
 #[derive(serde::Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct PatchSessionRequest {
@@ -267,7 +267,7 @@ pub struct ConfigResponse {
 }
 
 // ---------------------------------------------------------------------------
-// M3 model surface (SDK plan §5 Models + §15 G7).
+// Model REST surface.
 // ---------------------------------------------------------------------------
 
 /// Per-model download status (`GET /v1/models` adds download status; never a
@@ -275,7 +275,7 @@ pub struct ConfigResponse {
 #[derive(Serialize, Debug, Clone)]
 pub struct ModelDownloadStatus {
     /// "not_started" | "downloading" | "completed" (the remote download-admin
-    /// routes are out of M3 scope: owner-blocked host data).
+    /// routes are out of scope: owner-blocked host data).
     pub state: String,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
@@ -285,7 +285,7 @@ pub struct ModelDownloadStatus {
     pub error: Option<String>,
 }
 
-/// Safe `ModelInfo` mirror (§5: "mirror safe ModelInfo, omit source URL/path,
+/// Safe `ModelInfo` mirror: "mirror safe ModelInfo, omit source URL/path,
 /// add download status").
 #[derive(Serialize, Debug, Clone)]
 pub struct ModelView {
@@ -311,12 +311,12 @@ pub struct ModelView {
     pub is_custom: bool,
     pub supports_streaming: bool,
     pub supports_language_detection: bool,
-    /// Convenience alias for the installed state (§5 `?installed=true` filter).
+    /// Convenience alias for the installed state (`?installed=true` filter).
     pub installed: bool,
     pub download: ModelDownloadStatus,
 }
 
-/// `GET /v1/models` response (§5).
+/// `GET /v1/models` response.
 #[derive(Serialize, Debug, Clone)]
 pub struct ModelsResponse {
     pub models: Vec<ModelView>,
@@ -332,7 +332,7 @@ pub struct SingleModelResponse {
     pub prepare: serde_json::Value,
 }
 
-/// `PUT /v1/models/selected` request (§5).
+/// `PUT /v1/models/selected` request.
 #[derive(serde::Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedModelRequest {
@@ -343,7 +343,7 @@ pub struct SelectedModelRequest {
     pub load: Option<String>,
 }
 
-/// Prepare stage vocabulary (§15 G7 SSE: `downloading → verifying → loading
+/// Prepare stage vocabulary (SSE: `downloading → verifying → loading
 /// → ok`, or one terminal `failed` for polling). The download stage is
 /// unreachable for the service itself — the catalog download data files are
 /// owner-blocked and the service downloads nothing, so the service-visible
@@ -373,10 +373,10 @@ impl PrepareStage {
 }
 
 // ---------------------------------------------------------------------------
-// M3 batch transcription surface (SDK plan §7 / §15 G11).
+// Batch transcription surface.
 // ---------------------------------------------------------------------------
 
-/// `POST /v1/transcriptions` 202 response (§7).
+/// `POST /v1/transcriptions` 202 response.
 #[derive(Serialize, Debug, Clone)]
 pub struct BatchJobResponse {
     pub job_id: String,
@@ -418,7 +418,7 @@ pub struct BatchJobError {
 }
 
 // ---------------------------------------------------------------------------
-// M3 auth surface (SDK plan §4 / §15 G9).
+// Auth surface.
 // ---------------------------------------------------------------------------
 
 /// `POST /v1/auth/tokens` request.
@@ -461,7 +461,7 @@ pub struct CreatedTicketResponse {
 }
 
 // ---------------------------------------------------------------------------
-// M3 config surface (SDK plan §3.1 / §15).
+// Config surface.
 // ---------------------------------------------------------------------------
 
 /// `PATCH /v1/config` request (mutable set only; unknown fields → 422).
@@ -488,14 +488,14 @@ pub struct PatchConfigRequest {
     /// 0 = disabled; ≤ 3_600_000 ms.
     #[serde(default)]
     pub vad_enabled_default: Option<bool>,
-    /// Opt-in Opus codec for the v1 audio plane (SDK plan §6; default off).
+    /// Opt-in Opus codec for the v1 audio plane (default off).
     /// Only accepted when the `service-opus` feature is compiled into the
     /// running binary — enabling without it answers 422.
     #[serde(default)]
     pub opus_enabled: Option<bool>,
 }
 
-/// Extended `GET /v1/config` projection including M3 fields.
+/// Extended `GET /v1/config` projection including the patchable fields.
 #[derive(Serialize, Debug, Clone)]
 pub struct ConfigResponseV2 {
     pub bind: String,
@@ -511,7 +511,7 @@ pub struct ConfigResponseV2 {
 }
 
 // ---------------------------------------------------------------------------
-// M3 history surface (SDK plan §12).
+// History surface.
 // ---------------------------------------------------------------------------
 
 /// One history entry returned by `GET /v1/history`.

@@ -1,5 +1,5 @@
 /**
- * The observation tap (spec §15 G25, SDK plan §8): a bounded, drop-oldest,
+ * The observation tap: a bounded, drop-oldest,
  * single-consumer AsyncIterable. A second concurrent registration throws the
  * strict-consumer error instead of silently interleaving two readers.
  */

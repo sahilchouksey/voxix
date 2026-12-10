@@ -77,7 +77,7 @@ enum ManagerCommand {
 ///   entry (and forgets it) so the caller can unregister it before inserting
 ///   a replacement.
 ///
-/// The documented invariant, stated so no caller repeats BUG1: for any id,
+/// The documented invariant, so no caller has to rediscover it: for any id,
 /// `register(id, new)` followed by `unregister(id)` removes `new`. Callers
 /// that replace a binding must therefore **unregister the old listener
 /// first**, then register the new one
@@ -118,7 +118,7 @@ impl HotkeyMaps {
 
     /// Forget and return the listener registered under `binding_id` as
     /// `(hotkey_id, hotkey_string)`. Id-keyed: the accelerator string is
-    /// whatever the id currently maps to. `pub(super)` so the A2 routing
+    /// whatever the id currently maps to. `pub(super)` so the routing
     /// test in `super` can exercise the production unregister op.
     pub(super) fn remove(&mut self, binding_id: &str) -> Option<(HotkeyId, String)> {
         let id = self.binding_to_hotkey.remove(binding_id)?;
@@ -140,13 +140,13 @@ impl HotkeyMaps {
     }
 
     /// Number of listeners tracked (one per binding id). Test accessor.
-    /// `pub(super)` for the A2 routing test in `super`.
+    /// `pub(super)` for the routing test in `super`.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.binding_to_hotkey.len()
     }
 
-    /// Test accessor. `pub(super)` for the A2 routing test in `super`.
+    /// Test accessor. `pub(super)` for the routing test in `super`.
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.binding_to_hotkey.is_empty()
@@ -162,7 +162,7 @@ impl HotkeyMaps {
             .map(|(_, hotkey_string)| hotkey_string.as_str())
     }
 
-    /// Test-only seam for the routing tests in `super` (A2): record a
+    /// Test-only seam for the routing tests in `super`: record a
     /// listener for `binding_id` under the next sequential `HotkeyId`, the
     /// same ids `HotkeyManager::register` hands out in registration order.
     /// Mints the id the way this module's own tests do (its `#[serde(transparent)]`
@@ -181,7 +181,7 @@ impl HotkeyMaps {
         id
     }
 
-    /// Test accessor for `super` (A2): does `hotkey_id` still dispatch?
+    /// Test accessor for `super`: does `hotkey_id` still dispatch?
     #[cfg(test)]
     pub(super) fn dispatches(&self, hotkey_id: &HotkeyId) -> bool {
         self.lookup(hotkey_id).is_some()
@@ -1006,7 +1006,7 @@ mod tests {
             unregister(&mut maps, &mut backend);
             register(&mut maps, &mut backend, &mut next, new_raw);
         } else {
-            // The BUG1 order: register new, THEN unregister "old" by id.
+            // The required order: register new, THEN unregister "old" by id.
             register(&mut maps, &mut backend, &mut next, new_raw);
             unregister(&mut maps, &mut backend);
         }
@@ -1024,7 +1024,7 @@ mod tests {
 
     #[test]
     fn hotkey_maps_register_then_unregister_id_removes_new() {
-        // THE documented invariant (BUG1): unregister(id) after
+        // THE documented invariant: unregister(id) after
         // register(id, new) removes NEW — the backend is id-keyed, so the
         // string the unregister was "for" is never consulted.
         let mut maps = HotkeyMaps::default();
@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn bug1_old_first_order_leaves_exactly_the_new_listener() {
+    fn old_first_order_leaves_exactly_the_new_listener() {
         for (old_raw, new_raw) in [
             ("alt", "super+/"),
             ("super+/", "alt"),
@@ -1139,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn bug1_register_new_then_unregister_old_by_id_kills_the_new_listener() {
+    fn register_new_then_unregister_old_by_id_kills_the_new_listener() {
         // The order the transaction had before the fix. Every same-id
         // change ends with NOTHING registered: the user's "first set does
         // nothing" report, reproduced on the pure maps.

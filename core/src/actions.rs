@@ -659,7 +659,7 @@ impl ShortcutAction for TranscribeAction {
             .map(|m| m.supports_streaming)
             .unwrap_or(false);
 
-        // BUG2 hardening: only load the ASR model in this process when the
+        // Only load the ASR model in this process when the
         // dictation will actually be streamed here. A non-streaming model is
         // transcribed by the daemon (`stop()` falls through to the batch
         // path), so a GUI-side load is ~1.7 GB RSS for nothing — and its
@@ -985,7 +985,7 @@ impl ShortcutAction for TranscribeAction {
                             }
 
                             // One row per recording, written here by the GUI for
-                            // both outcomes (I1, I2). The service is told
+                            // both outcomes. The service is told
                             // X-History-Mode: gui and never writes a row for this
                             // request.
                             if wav_saved && get_settings(&ah).save_history {
@@ -1051,7 +1051,7 @@ impl ShortcutAction for TranscribeAction {
                                             };
                                             crate::overlay::show_error_overlay(&ah_clone, &message);
                                             // The payload carries a tag prefix the UI
-                                            // classifies on (item 11): "refused:" =
+                                            // classifies on: "refused:" =
                                             // permission refusal (sticky, always
                                             // shown), "kept:" = transcript preserved
                                             // on the clipboard (warning-grade), plain

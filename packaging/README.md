@@ -1,8 +1,7 @@
 # voxix service packaging
 
 Templates and guidance for running the voxix transcription service as an
-unattended, no-display daemon. SDK plan §12 (M5 — GUI + packaging), §15 G8/G22
-(process policy), §15 G2/G3 (discovery document).
+unattended, no-display daemon.
 
 Contents:
 
@@ -52,9 +51,9 @@ the real absolute path of the installed `voxix` binary before installing.
    `curl -fsS http://127.0.0.1:47832/alive` → `{"alive":true}`
 
 `ProcessType=Interactive` keeps the agent out of background/eco scheduling
-classes (G8). Do not change it to `Background`.
+classes. Do not change it to `Background`.
 
-## Reboot / no-display acceptance (G8)
+## Reboot / no-display acceptance
 
 On both platforms the unit is expected to pass **without any display or user
 session UI**: at boot (systemd default target / launchd load) the daemon
@@ -92,5 +91,5 @@ Stop the daemon (`systemctl --user stop voxix-serve.service` /
 
 Firewall acceptance of **signed** release artifacts on a clean Mac remains a
 manual gate for the release pipeline (it needs the release artifact and a
-clean machine); it is tracked as a deferred acceptance item in the M5
-ledger, not as something this template can assert.
+clean machine); it is tracked as a deferred release-checklist item, not as
+something this template can assert.

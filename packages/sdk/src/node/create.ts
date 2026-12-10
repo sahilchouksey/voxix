@@ -1,6 +1,6 @@
 /**
- * Embedded-child launcher and the model-bound ready constructor (spec §12 M4,
- * §15 G1.1/G24): spawn `voxix serve --embed`, validate exactly one ready
+ * Embedded-child launcher and the model-bound ready constructor: spawn
+ * `voxix serve --embed`, validate exactly one ready
  * line, cross-check the pid against the spawned child, keep stdin open as
  * the lifetime lease, and optionally wait for the session model to finish
  * prepare before resolving.
@@ -55,7 +55,7 @@ export interface CreateOptions {
   argv?: string[];
   /** Model id bound at creation: create() resolves only after prepare. */
   model?: string;
-  /** Per-prepare callback (G24 progress/prepare semantics). */
+  /** Per-prepare callback (progress/prepare semantics). */
   onPrepare?: (event: PrepareEvent) => void;
   /** Spawn override (tests inject a fake child). */
   spawn?: SpawnLike;
@@ -67,7 +67,7 @@ export interface CreateOptions {
 }
 
 export interface EmbeddedClient extends VoxixClient {
-  /** Ends stdin: the child settles in-flight calls and exits 0 (§6 lease).
+  /** Ends stdin: the child settles in-flight calls and exits 0 (lease).
    * Idempotent; a failed or cancelled creation closes it already. */
   dispose(): Promise<void>;
 }
@@ -173,8 +173,7 @@ function pump(stream: ReadableLike, sink: (chunk: string) => void): void {
  * self-authenticating pairwise lease. `options.model` upgrades the call to
  * the model-bound ready constructor: it resolves only after prepare
  * completes; a failed or cancelled creation closes the child before
- * rejecting, while an already-aborted request never closes a healthy child
- * (§15 G24).
+ * rejecting, while an already-aborted request never closes a healthy child.
  */
 export async function create(
   options: CreateOptions = {},

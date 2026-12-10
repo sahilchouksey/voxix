@@ -20,8 +20,8 @@
 #
 # Expected output: the config JSON before and after the patch (identical).
 # Exit codes: 0 ok · 1 curl/auth/422 failure · 2 usage
-# Note: protocol-v1.md §4 lists GET /v1/config as a "read-only projection (M1)";
-# the PATCH route landed with M3 and is live on this build — docs updated here.
+# Note: GET /v1/config is documented as a read-only projection; the PATCH
+# route is live on this build.
 set -euo pipefail
 
 BASE="${VOXIX_BASE_URL:-http://127.0.0.1:47832}"
@@ -42,7 +42,7 @@ echo "--- PATCH /v1/config {\"max_audio_seconds\": $CURRENT}  (same-value no-op)
 
 # Note: PATCH is NOT idempotent for read-only builds of the daemon; if your
 # build still rejects PATCH it answers 422 invalid_request and this step fails —
-# that is the signal the daemon predates M3 config.
+# that is the signal the daemon predates the PATCH route.
 curl -sS -f -X PATCH \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \

@@ -1,17 +1,17 @@
-//! Engine adapter behind the runtime trait (SDK plan §3.1 + §15 G6/G21).
+//! Engine adapter behind the runtime trait.
 //!
 //! The `EngineRuntime` trait is the narrow seam between the service control
-//! plane and the transcription machinery. For M1 the production adapter wraps
+//! plane and the transcription machinery. The production adapter wraps
 //! the existing [`ModelManager`] / [`TranscriptionManager`] — reusing their
 //! state, loaders, and idle-watchers rather than forking the logic — plus the
 //! RuntimeContext for settings access. A deterministic in-memory adapter is
 //! provided for tests/CI where no model artifacts exist.
 //!
-//! M2 adds the media-plane methods: lazy model load with a warmup benchmark
-//! (§7: measured realtime factor drives the partial-cadence gate), the
-//! native stream lifecycle (§3.2/§7: feed/finalize/cancel through the
+//! The media plane adds: lazy model load with a warmup benchmark
+//! (measured realtime factor drives the partial-cadence gate), the
+//! native stream lifecycle (feed/finalize/cancel through the
 //! existing `StreamRouter` worker), and the final-only batch decode used by
-//! ONNX engines (§7: authoritative full final decode, no speculative
+//! ONNX engines (authoritative full final decode, no speculative
 //! partials).
 
 use crate::managers::model::ModelManager;
@@ -24,7 +24,7 @@ pub struct EngineRuntimeStatus {
     pub selected_model_id: Option<String>,
     pub model_state: ModelState,
     pub backend: Option<String>,
-    /// The model id currently resident in the runtime (M3: differs from the
+    /// The model id currently resident in the runtime (differs from the
     /// selection while an eager load is pending or has failed).
     pub loaded_model_id: Option<String>,
     pub max_realtime_factor: Option<f64>,
@@ -38,26 +38,26 @@ pub enum ModelState {
     Loaded,
 }
 
-/// The engine seam. M1 exercises status, version handoff, and the lifecycle
-/// hooks; leasing of the single inference slot is owned by `ServiceState`.
-/// M2 adds the media-plane hooks (stream lifecycle, lazy load + benchmark,
-/// final-only batch decode).
+/// The engine seam: status, version handoff, and the lifecycle hooks, while
+/// leasing of the single inference slot is owned by `ServiceState`. The
+/// media-plane hooks cover the stream lifecycle, lazy load + benchmark, and
+/// final-only batch decode.
 pub trait EngineRuntime: Send + Sync {
-    /// Build version + short git SHA (§15 G6/G21), e.g. `0.1.0+0a1b2c3`.
+    /// Build version + short git SHA, e.g. `0.1.0+0a1b2c3`.
     fn engine_version(&self) -> String;
     fn capabilities(&self) -> Capabilities;
     fn status(&self) -> EngineRuntimeStatus;
-    /// A session begins using the engine (M1: reservation notification; the
-    /// real audio/decode handshake arrives in M2).
+    /// A session begins using the engine (reservation notification; the
+    /// real audio/decode handshake arrives when streaming starts).
     fn session_open(&self, session_id: &str, model: Option<&str>) -> Result<(), String>;
     /// A session released the engine (canceled/finished/disconnected).
     fn session_close(&self, session_id: &str, finished: bool);
 
-    /// M2: lazy-load the session's snapshot model and resolve the media
+    /// Lazy-load the session's snapshot model and resolve the media
     /// mode/facts for the upcoming stream. Blocking by contract — callers run
     /// it on the engine worker (spawn_blocking). `Ok` with a native-capable
     /// model resolves mode `native`; every other backend stays
-    /// `final_only` in v1 (ONNX default per §7; partials ship only behind the
+    /// `final_only` in v1 (ONNX default; partials ship only behind the
     /// benchmark gate).
     fn ensure_model_loaded(&self, _model: Option<&str>) -> Result<EngineMediaFacts, String> {
         Ok(EngineMediaFacts {
@@ -68,51 +68,51 @@ pub trait EngineRuntime: Send + Sync {
         })
     }
 
-    /// M2: begin the session's native stream via the manager's worker. The
+    /// Begin the session's native stream via the manager's worker. The
     /// manager holds a single stream; the service lease guarantees only one
     /// stream owns it.
     fn stream_start(&self) -> Result<(), String> {
         Ok(())
     }
-    /// M2: feed one audio chunk into the live stream (16 kHz mono f32).
+    /// Feed one audio chunk into the live stream (16 kHz mono f32).
     fn stream_feed(&self, _pcm: &[f32]) -> Result<(), String> {
         Ok(())
     }
-    /// M2: flush the live stream; `Ok(Some(text))` is the final text, `Ok(None)`
+    /// Flush the live stream; `Ok(Some(text))` is the final text, `Ok(None)`
     /// means the stream never produced one (manager-fallback path).
     fn stream_finalize(&self) -> Result<Option<String>, String> {
         let _ = self.status();
         Ok(None)
     }
-    /// M2: abandon the live stream (cancel). The manager may still complete a
-    /// native decode tail before dropping it (§15 G5).
+    /// Abandon the live stream (cancel). The manager may still complete a
+    /// native decode tail before dropping it.
     fn stream_cancel(&self) -> Result<(), String> {
         Ok(())
     }
 
-    /// M2: final-only authoritative batch decode of accumulated audio.
+    /// Final-only authoritative batch decode of accumulated audio.
     fn batch_transcribe(&self, _audio: &[f32]) -> Result<String, String> {
         Ok(String::new())
     }
 
-    /// M2: negotiated streaming mode for a session snapshot (`native`,
+    /// Negotiated streaming mode for a session snapshot (`native`,
     /// `windowed_batch` when the gated adapter exists, or `final_only`).
     fn negotiated_streaming_mode(&self, _model: Option<&str>) -> &'static str {
         "final_only"
     }
 
-    /// M2: benchmark-gated observed realtime factor (audio_seconds / compute_seconds).
+    /// Benchmark-gated observed realtime factor (audio_seconds / compute_seconds).
     fn observed_realtime_factor(&self) -> Option<f64> {
         None
     }
 
-    /// M2: current rolling worst-case observed realtime factor (§15 S8).
+    /// Current rolling worst-case observed realtime factor.
     fn max_realtime_factor(&self) -> Option<f64> {
         None
     }
 
     // ------------------------------------------------------------------
-    // M3: model-surface hooks (SDK plan §5 Models + §15 G7).
+    // Model-surface hooks.
     // ------------------------------------------------------------------
 
     /// All models the engine knows (catalog + on-disk discovery). The service
@@ -129,7 +129,7 @@ pub trait EngineRuntime: Send + Sync {
 
     /// Whether the requested model is ready for an immediate decode (the
     /// loaded runtime matches the request; batch never implicitly loads —
-    /// §15 G7 "preparation is explicit/prepaid").
+    /// "preparation is explicit").
     fn model_ready(&self, _model: Option<&str>) -> bool {
         false
     }
@@ -176,7 +176,7 @@ pub struct ModelSelectionOutcome {
     pub loaded: bool,
 }
 
-/// Media facts resolved at stream start (M2).
+/// Media facts resolved at stream start.
 pub struct EngineMediaFacts {
     pub model_id: String,
     pub backend: Option<String>,
@@ -184,7 +184,7 @@ pub struct EngineMediaFacts {
     pub measured_realtime_factor: Option<f64>,
 }
 
-/// Streaming mode vocabulary (SDK plan §5/§7, §15 §S6/S8).
+/// Streaming mode vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum StreamingMode {
     Native,
@@ -218,10 +218,10 @@ pub struct StreamTextFrame {
     pub tentative: String,
 }
 
-/// Benchmark gate for the future ONNX windowed-batch adapter (§7): partial
+/// Benchmark gate for the future ONNX windowed-batch adapter: partial
 /// emissions require the decode to keep ahead of realtime by at least
 /// `ONNX_WINDOWED_REALTIME_FACTOR_GATE`× (the ≥ 2× headroom behind the
-/// 500–900 ms partial cadence of fast ONNX rolling batches, §7 table).
+/// 500–900 ms partial cadence of fast ONNX rolling batches).
 pub const ONNX_WINDOWED_REALTIME_FACTOR_GATE: f64 = 2.0;
 /// Audio used for the load/warmup benchmark (seconds).
 pub const BENCHMARK_WARMUP_SECONDS: f64 = 1.0;
@@ -266,13 +266,13 @@ pub struct ManagersEngine {
     settings: std::sync::Arc<RuntimeContext>,
     /// Rolling worst-case observed realtime factor (audio_seconds / compute_seconds).
     max_observed_realtime_factor: std::sync::Mutex<Option<f64>>,
-    /// Last-use timestamps per model (prewarm-run-once semantics, §15 G7:
+    /// Last-use timestamps per model (prewarm-run-once semantics:
     /// the load-time silence inference is skipped when the model ran within
     /// the last [`PREWARM_REPEAT_SECS`]).
     last_model_used: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
-/// Prewarm repeat window (§15 G7 prewarm-run-once): skip the silence
+/// Prewarm repeat window (prewarm-run-once): skip the silence
 /// inference when the model ran within the last minute.
 pub const PREWARM_REPEAT_MS: u128 = 60_000;
 
@@ -393,21 +393,21 @@ impl EngineRuntime for ManagersEngine {
     }
 
     fn session_open(&self, _session_id: &str, model: Option<&str>) -> Result<(), String> {
-        // M1: the lease is reserved; no model load is kicked. Lazy loading
-        // arrives with the M2 stream handshake.
+        // The lease is reserved; no model load is kicked. Lazy loading
+        // arrives with the stream handshake.
         let _ = self.model_manager.get_model_info(model.unwrap_or_default());
         Ok(())
     }
 
     fn session_close(&self, _session_id: &str, _finished: bool) {
-        // Idle unload consults service leases in M2/M3; nothing to unload yet
+        // Idle unload consults service leases; nothing to unload yet
         // beyond what the managers already track.
     }
 
     fn ensure_model_loaded(&self, model: Option<&str>) -> Result<EngineMediaFacts, String> {
         // Resolve the target model id (session snapshot → None means the
         // selected model; empty is the same default). An unreadable settings
-        // file is a request error naming the file (D3), never a silent
+        // file is a request error naming the file, never a silent
         // "no model selected" over `AppSettings::default()`.
         let selected = self.settings.try_settings()?.selected_model;
         let target = model
@@ -417,7 +417,7 @@ impl EngineRuntime for ManagersEngine {
         // `is_downloaded` is a per-process cache of a filesystem fact. The GUI
         // (or another client) may have installed a model after this process
         // built its registry, so re-derive from disk before trusting the flag —
-        // never refuse a load for an artifact that is on disk (BUG2).
+        // never refuse a load for an artifact that is on disk.
         self.refresh_model_status();
         let needs_load = !self.transcription_manager.is_model_loaded()
             || self
@@ -451,10 +451,10 @@ impl EngineRuntime for ManagersEngine {
             "final_only"
         };
 
-        // Benchmark-gated partials: ONNX engines run final-only in v1 (G1/G19
-        // shipping order); the measured warmup realtime factor is recorded and
+        // Benchmark-gated partials: ONNX engines run final-only in v1 (shipping
+        // order); the measured warmup realtime factor is recorded and
         // stays exposed via status for the future windowed adapter. Prewarm is
-        // run-once (§15 G7): the silence inference is skipped when the model
+        // run-once: the silence inference is skipped when the model
         // ran within the last minute.
         let mut measured: Option<f64> = None;
         if streaming_mode == "final_only" && !self.seen_recently(&target) {
@@ -505,7 +505,7 @@ impl EngineRuntime for ManagersEngine {
 
     fn batch_transcribe(&self, audio: &[f32]) -> Result<String, String> {
         // Latency path — treat a batch POST as demand at decode time (parity
-        // with the WS session handshake). G7 is preserved: preparation never
+        // with the WS session handshake). Preparation is explicit: it never
         // *downloads*; it loads only a locally installed model.
         self.ensure_model_loaded(None)
             .map_err(|e| format!("{e:#}"))?;
@@ -701,7 +701,7 @@ impl EngineRuntime for ManagersEngine {
         }
         // Read-modify-write against the file: refuse rather than persist a
         // struct derived from defaults over a file this process could not
-        // read (D3).
+        // read.
         let mut current = self.settings.try_settings()?;
         let previous = current.selected_model.clone();
         if previous != model_id {
@@ -717,7 +717,7 @@ impl EngineRuntime for ManagersEngine {
         }
         // Eager load through the single loader. On failure the persisted
         // selection reverts so the previous warm runtime is untouched
-        // (artifact publication ≠ runtime activation, §15 G7).
+        // (artifact publication ≠ runtime activation).
         match self.ensure_model_loaded(Some(model_id)) {
             Ok(_) => Ok(crate::service::engine::ModelSelectionOutcome {
                 model_id: model_id.to_string(),
@@ -747,9 +747,9 @@ impl EngineRuntime for ManagersEngine {
 
 /// Test adapter: deterministic in-memory engine with fixed capabilities and
 /// version, no manager construction, no model artifacts. Session openings are
-/// recorded so integration tests can assert close/release semantics. M2 adds
-/// the scripted stream/batch surface (final-only turns, final text, engine
-/// busy refusals, partial emission for backpressure flows).
+/// recorded so integration tests can assert close/release semantics. The
+/// scripted stream/batch surface covers final-only turns, final text, engine
+/// busy refusals, and partial emission for backpressure flows.
 pub struct TestEngine {
     inner: std::sync::Mutex<TestEngineInner>,
     text_bus: tokio::sync::broadcast::Sender<StreamTextFrame>,
@@ -774,13 +774,13 @@ struct TestEngineInner {
     feeds: u64,
     /// Last accepted audio length in samples.
     last_audio_samples: usize,
-    /// M3: emulate the loaded runtime + a scripted load failure.
+    /// Emulate the loaded runtime + a scripted load failure.
     loaded: bool,
     last_loaded_model: Option<String>,
     load_error: Option<String>,
-    /// M3: the deterministic model catalog this test engine serves.
+    /// The deterministic model catalog this test engine serves.
     models: Vec<crate::managers::model::ModelInfo>,
-    /// M3: sleep (ms) inside `ensure_model_loaded` before returning Ok —
+    /// Sleep (ms) inside `ensure_model_loaded` before returning Ok —
     /// makes the prepare single-flight CAS observable.
     load_hold_ms: Option<u64>,
 }
@@ -893,7 +893,7 @@ impl TestEngine {
         });
     }
 
-    /// Register a deterministic catalog model for the M3 model-surface tests:
+    /// Register a deterministic catalog model for the model-surface tests:
     /// a locally installed transcribe-cpp entry (`is_downloaded == false`
     /// skips the install marker to exercise not-ready/prepare-refusal paths).
     pub fn insert_test_model(&self, id: &str, is_downloaded: bool) {
@@ -923,12 +923,12 @@ impl TestEngine {
             .load_hold_ms = millis;
     }
 
-    /// Whether the runtime currently holds a loaded model (M3).
+    /// Whether the runtime currently holds a loaded model.
     pub fn runtime_loaded(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).loaded
     }
 
-    /// The id of the loaded runtime model (M3).
+    /// The id of the loaded runtime model.
     pub fn runtime_model(&self) -> Option<String> {
         self.inner
             .lock()
@@ -1132,9 +1132,9 @@ mod tests {
 
     /// The field bug's exact model: a catalog HF entry whose artifact the GUI
     /// downloads after the daemon has already built its registry.
-    const BUG2_REPO_ID: &str = "xix3r/voxix-cohere-transcribe-03-2026-gguf";
-    const BUG2_REVISION: &str = "343942e980e5c80b4585edcd8da1394e7eb297d3";
-    const BUG2_FILENAME: &str = "cohere-transcribe-03-2026-Q5_K_M.gguf";
+    const TEST_REPO_ID: &str = "xix3r/voxix-cohere-transcribe-03-2026-gguf";
+    const TEST_REVISION: &str = "343942e980e5c80b4585edcd8da1394e7eb297d3";
+    const TEST_FILENAME: &str = "cohere-transcribe-03-2026-Q5_K_M.gguf";
 
     /// Lay out a completed hf-hub download (blob → snapshot symlink →
     /// `refs/<sha>`) inside the context's private cache, the way the GUI's
@@ -1144,20 +1144,20 @@ mod tests {
         let repo_dir = temp
             .path()
             .join("hf_cache")
-            .join(format!("models--{}", BUG2_REPO_ID.replace('/', "--")));
+            .join(format!("models--{}", TEST_REPO_ID.replace('/', "--")));
         std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
-        std::fs::create_dir_all(repo_dir.join("snapshots").join(BUG2_REVISION)).unwrap();
+        std::fs::create_dir_all(repo_dir.join("snapshots").join(TEST_REVISION)).unwrap();
         std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
         std::fs::write(repo_dir.join("blobs").join("deadbeef"), b"gguf").unwrap();
         std::os::unix::fs::symlink(
             std::path::Path::new("../../blobs").join("deadbeef"),
             repo_dir
                 .join("snapshots")
-                .join(BUG2_REVISION)
-                .join(BUG2_FILENAME),
+                .join(TEST_REVISION)
+                .join(TEST_FILENAME),
         )
         .unwrap();
-        std::fs::write(repo_dir.join("refs").join(BUG2_REVISION), BUG2_REVISION).unwrap();
+        std::fs::write(repo_dir.join("refs").join(TEST_REVISION), TEST_REVISION).unwrap();
     }
 
     /// Build the daemon exactly as `service::mod` does (`ModelManager::
@@ -1176,15 +1176,15 @@ mod tests {
         ManagersEngine::new(ctx, model_manager, transcription_manager)
     }
 
-    /// Regression (BUG2): `model load failed: Model not downloaded` on a model
+    /// Regression: `model load failed: Model not downloaded` on a model
     /// that IS on disk. The daemon's registry is a per-process cache; the GUI
     /// installed the artifact after this process started. The load funnel must
     /// re-derive `is_downloaded` from disk before trusting the flag. Without
-    /// the refresh this returns the BUG2 string and fails.
+    /// the refresh this returns the "Model not downloaded" error and fails.
     #[test]
     fn ensure_model_loaded_sees_artifact_installed_after_startup() {
         let temp = tempfile::TempDir::new().unwrap();
-        let model_id = format!("{BUG2_REPO_ID}/{BUG2_FILENAME}");
+        let model_id = format!("{TEST_REPO_ID}/{TEST_FILENAME}");
 
         // Registry built against an empty cache — the daemon's startup state.
         let engine = daemon_engine(&temp, &model_id);
@@ -1205,7 +1205,7 @@ mod tests {
         if let Err(message) = &result {
             assert_ne!(
                 message, "model load failed: Model not downloaded",
-                "BUG2: an artifact on disk was refused by a stale per-process flag"
+                "an artifact on disk was refused by a stale per-process flag"
             );
         }
         // The gate passed: the registry now reports the model downloaded,

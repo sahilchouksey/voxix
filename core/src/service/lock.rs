@@ -1,4 +1,4 @@
-//! Advisory instance lock (`service.lock`, SDK plan §3.2): one listener per
+//! Advisory instance lock (`service.lock`): one listener per
 //! data directory. On Unix it is a `flock(2)` advisory lock — kernel-released
 //! on crash and on graceful shutdown. On Windows it is a named `Local\…`
 //! mutex, likewise released by the kernel when the process exits.

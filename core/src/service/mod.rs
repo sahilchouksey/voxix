@@ -1,4 +1,4 @@
-//! `voxix serve` — headless authenticated service daemon (SDK plan §3/§12 M1).
+//! `voxix serve` — headless authenticated service daemon.
 //!
 //! Runs entirely without Tauri app initialization. `main.rs` dispatches
 //! `serve` before constructing `tauri::Builder`; this module creates the
@@ -46,11 +46,11 @@ pub const EXIT_INTERNAL: i32 = 1;
 pub const EXIT_POLICY: i32 = 65;
 pub const EXIT_USAGE: i32 = 2;
 /// BSD ex-style contention exit used by the advisory lock and discovery
-/// refusal paths (§3.2 / §15 G2).
+/// refusal paths.
 pub const EXIT_LOCK_HELD: i32 = 73;
 
 /// Grace period: pending requests settle before the embedded child exits on
-/// stdin EOF (SDK plan §15 G1.1).
+/// stdin EOF.
 pub const EMBED_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Integration tests drive admission/lease semantics against the full stack
@@ -63,7 +63,7 @@ fn use_test_engine() -> bool {
 }
 
 /// Build the service-owned stream-text bus ("one engine" partials → active WS
-/// session attribution; SDK plan §3.1 service-owned channels).
+/// session attribution; service-owned channels).
 pub fn stream_text_bus() -> (
     tokio::sync::broadcast::Sender<crate::service::engine::StreamTextFrame>,
     tokio::sync::broadcast::Receiver<crate::service::engine::StreamTextFrame>,
@@ -94,7 +94,7 @@ pub fn build_engine(
 
     // The daemon's managers report partials through the runtime-context event
     // sink; the sink forwards them onto the service broadcast bus, attribute
-    // to the active session by the WS layer (§6 partial flow).
+    // to the active session by the WS layer.
     let tx = text_bus.clone();
     let ctx = Arc::new(RuntimeContext::file_with_sink(
         cfg.data_dir.clone(),
@@ -365,8 +365,7 @@ impl log::Log for StderrLogger {
 /// LAST bracketed field before the first space (the target never contains
 /// `]`, and the message starts after the tag). Lines that are not records
 /// — `eprintln!`s from the daemon, folded continuation lines — have no tag
-/// and fall back to `Debug`, the level the pump used for everything before
-/// (C1D2 review F2).
+/// and fall back to `Debug`, the level the pump used for everything before.
 pub(crate) fn forwarded_level(line: &str) -> log::Level {
     // `[ts][ts][target][LEVEL] msg` → take up to the first `] ` and look
     // at the final `[...]` group.
@@ -396,7 +395,7 @@ pub(crate) fn forwarded_level(line: &str) -> log::Level {
 /// `env_filter` accepts a bare non-level token (`RUST_LOG=eror`) as a
 /// MODULE directive at trace: it parses, `max_level` is TRACE, and no
 /// directive matches `service::*` — the daemon goes totally silent with
-/// no diagnostic (C1D2 review F1). A spec has a level directive when any
+/// no diagnostic. A spec has a level directive when any
 /// comma-separated part is a bare level or ends in `=<level>`.
 pub(crate) fn rust_log_has_no_level_directive(spec: &str) -> bool {
     let is_level = |token: &str| {
@@ -442,7 +441,7 @@ mod stderr_logger_tests {
     }
 
     /// The `env_filter` layer is what gates records (it is what
-    /// `init_daemon_logger` installs). An Error site — the `batch.rs` BUG2
+    /// `init_daemon_logger` installs). An Error site — the `batch.rs` model-load
     /// line, the worker-panic line, the engine download failures — must
     /// pass even at the Error floor; a Debug record must not pass at Warn.
     /// Pure: touches no global logger state, so it cannot race other tests.
@@ -532,10 +531,10 @@ mod stderr_logger_tests {
     }
 
     // ------------------------------------------------------------------
-    // C1D2 review F1/F2.
+    // Log-level forwarding.
     // ------------------------------------------------------------------
 
-    /// C1D2 F2: a forwarded daemon line must keep the level the daemon
+    /// A forwarded daemon line must keep the level the daemon
     /// gave it. The GUI pump re-tagged every line DEBUG, so at Log Level
     /// Info every daemon ERROR vanished from `voxix.log`.
     #[test]
@@ -563,7 +562,7 @@ mod stderr_logger_tests {
         );
     }
 
-    /// C1D2 F1: `RUST_LOG=<bare non-level token>` (a typo like `eror`) is
+    /// `RUST_LOG=<bare non-level token>` (a typo like `eror`) is
     /// accepted by `env_filter` as a MODULE directive at trace, so nothing
     /// in `service::*` matches and the daemon goes totally silent with no
     /// diagnostic. The spec must be recognised so a warning can be printed.
@@ -684,7 +683,7 @@ pub fn run_serve_cli(options: ServeOptions) -> i32 {
     // Before the engine and its managers exist: they log from construction.
     init_daemon_logger(&cfg.data_dir);
 
-    // Process-policy gate (§15 G8): refuse a background-throttled service.
+    // Process-policy gate: refuse a background-throttled service.
     if let Err(e) = notify::check_self_policy() {
         eprintln!("error: {e}");
         return EXIT_POLICY;

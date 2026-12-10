@@ -13,7 +13,7 @@
 //!
 //! Compile-gated `#[cfg(target_os = "macos")]`; unit tests cover the pure
 //! parts only. **Not runtime-verified** (no mac machine); the live checklist
-//! is owed (plan §8, macOS row).
+//! is owed (macOS row).
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -269,7 +269,7 @@ mod tests {
     }
 
     /// Accessibility missing ⇒ paste degradation is reported (enigo fails
-    /// silently without it [S6]).
+    /// silently without it).
     #[test]
     fn accessibility_missing_reports_paste_degradation() {
         let text = degraded_mode_text(

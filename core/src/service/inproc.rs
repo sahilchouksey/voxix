@@ -80,7 +80,7 @@ pub enum HistoryOwner {
 
 /// Dictation hot path: the GUI owns the history row and tells the service
 /// which recording it is for, so the service never writes a row or a WAV
-/// copy for it (I2, I5). `recording_name` is the file the GUI already saved.
+/// copy for it. `recording_name` is the file the GUI already saved.
 pub async fn transcribe_batch(
     app: &AppHandle,
     samples: &[f32],
@@ -91,7 +91,7 @@ pub async fn transcribe_batch(
 
 /// Retry path: identical to the dictation path, except no recording name is
 /// sent. The service is told `X-History-Mode: gui` and so writes neither a
-/// row nor a file; the existing entry is updated in place on success (I3).
+/// row nor a file; the existing entry is updated in place on success.
 /// Omitting the name keeps a retry from being attributed to the original
 /// file by the service.
 pub async fn retranscribe_entry(app: &AppHandle, samples: &[f32]) -> Result<String, String> {

@@ -7,7 +7,7 @@
 # otherwise stdlib-only on purpose.
 #
 # Demonstrates the hello → start → frames → stop("user") → exactly-one `final`
-# discipline ( §11):
+# discipline (session protocol):
 #   1. POST /v1/sessions {"vad":{"mode":"server"},"partial_results":true} → 201
 #      (carry the one-time session_token)
 #   2. WS upgrade GET /v1/sessions/{id}/stream with bearer + X-Session-Token

@@ -1,6 +1,6 @@
 # voxix transcription service — systemd user unit (headless daemon)
 #
-# SDK plan §12 M5 / §15 G8: Type=notify (+ Restart=on-failure). The daemon
+# Type=notify (+ Restart=on-failure). The daemon
 # sends READY=1 on $NOTIFY_SOCKET once the listener is bound, the discovery
 # document is published, and /alive answers — systemd holds dependents until
 # then. It sends STOPPING=1 when the shutdown ladder begins.

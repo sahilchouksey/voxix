@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { BoundedTap, STRICT_CONSUMER_MESSAGE } from "../src/async-queue.js";
 import { ProtocolError } from "../src/errors.js";
 
-describe("bounded drop-oldest single-consumer tap (§15 G25)", () => {
+describe("bounded drop-oldest single-consumer tap", () => {
   test("delivers values in order; drop-oldest at capacity", async () => {
     const tap = new BoundedTap<number>(3);
     for (const value of [1, 2, 3, 4, 5]) tap.push(value);

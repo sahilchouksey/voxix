@@ -45,7 +45,7 @@ pub(crate) const ENIGO_UNAVAILABLE: &str = "Enigo is not initialized";
 /// clipboard is touched so the transcript never reaches the pasteboard and the
 /// refusal says exactly that (refuse-before-clipboard ordering,
 /// src/paste/macos.rs:276-283, :44-52). Emitted with the "refused:" tag so the
-/// UI shows it sticky (item 11).
+/// UI shows it sticky so it stays visible.
 pub(crate) const MACOS_POST_EVENT_REFUSED: &str = "Grant VoxiX Accessibility permission in System Settings → Privacy & Security → Accessibility, then restart VoxiX. The transcription was not copied to the clipboard.";
 
 /// macOS Secure Input paste refusal, raised BEFORE the paste chord is sent
@@ -120,7 +120,7 @@ fn should_restore_clipboard(
 /// Errors or an empty read mean we cannot tell an external copy from a
 /// failed read; falling back to the unconditional restore (today's behavior)
 /// is the silent-safe choice — stand-down-on-read-failure would lose the
-/// restore in the common no-external-change case (plan §2.1, item 4).
+/// restore in the common no-external-change case.
 fn read_back_trusted(current: &Result<String, ()>) -> bool {
     matches!(current, Ok(text) if !text.is_empty())
 }
@@ -370,7 +370,7 @@ fn paste_via_clipboard(
 
     // If no input backend exists, do NOT restore: the transcription is still on
     // the clipboard and must stay there so the user can paste it manually.
-    // Every other chord failure keeps the transcript too now (item 3): the
+    // Every other chord failure keeps the transcript too (preserved on failure): the
     // caller maps the failure to an actionable "press Ctrl+V" message.
     if let Err(e) = &chord_result {
         log::warn!("Paste chord failed ({e}); keeping transcription on clipboard");
@@ -413,7 +413,7 @@ fn paste_via_clipboard(
     // would clobber it. When no read-back is available, fall back to the
     // unconditional restore (today's behavior): external copies made during
     // the window are only detectable via a successful read, and stand-down on
-    // read failure would lose the restore in the common case (plan §2.1).
+    // read failure would lose the restore in the common case.
     #[cfg(target_os = "linux")]
     let current_text = if is_wayland() && !is_x11_clipboard_tool_available() {
         // No X11 read-back tool; arboard on Wayland reads through the
@@ -634,7 +634,7 @@ fn uinput_writable() -> bool {
         .is_ok()
 }
 
-/// Pure assembly of the KDE/GNOME Wayland chord-tool WARN text (§6.2
+/// Pure assembly of the KDE/GNOME Wayland chord-tool WARN text
 /// fixtures). Given the desktop flavor, whether a chord tool is present, and
 /// whether `/dev/uinput` is writable, returns the exact user-facing line.
 /// The honest honesty posture stays: the enigo fallback keeps its X11
@@ -1614,7 +1614,7 @@ pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
         }
     }
 
-    // Any chord failure leaves the transcript on the clipboard (item 3); map
+    // Any chord failure leaves the transcript on the clipboard (preserved on failure); map
     // the error to reference copied_only message so the user knows the words are
     // one Ctrl+V away (kept verbatim for the ENIGO_UNAVAILABLE sentinel,
     // which actions.rs maps to its own accessibility copy).
@@ -1932,10 +1932,10 @@ mod tests {
     }
 
     // ==================================================================
-    // §6.2 paste-messaging fixtures (pure assembly, no env mutation)
+    // Paste-messaging fixtures (pure assembly, no env mutation)
     // ==================================================================
 
-    /// GNOME fixture (§6.2 wording): dotool/ydotoold guidance + Direct
+    /// GNOME fixture wording: dotool/ydotoold guidance + Direct
     /// advice + XWayland note. No permission suffix when uinput works.
     #[test]
     fn gnome_warn_text_fixture() {

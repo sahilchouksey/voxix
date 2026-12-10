@@ -1,4 +1,4 @@
-//! Configuration parsing for `voxix serve` (SDK plan §3.1: bind defaults,
+//! Configuration parsing for `voxix serve`: bind defaults,
 //! token disclosure modes, isolated data dirs).
 
 use crate::cli::TokenStdoutMode;
@@ -6,7 +6,7 @@ use crate::runtime_context::{default_app_data_dir, expand_data_dir};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// Default loopback bind (SDK plan §3.1).
+/// Default loopback bind.
 pub const DEFAULT_BIND: &str = "0.0.0.0:47832";
 /// Protocol version advertised by this build.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -18,7 +18,7 @@ pub struct ServeOptions {
     pub token_stdout: TokenStdoutMode,
     pub max_audio_seconds: Option<u64>,
     pub embed: bool,
-    /// Opt-in Opus codec for the v1 audio plane (SDK plan §6; default off).
+    /// Opt-in Opus codec for the v1 audio plane (default off).
     pub opus: bool,
 }
 
@@ -46,8 +46,8 @@ pub struct ServiceConfig {
     pub max_sessions: u32,
     pub max_audio_seconds: u64,
     pub session_resume_window_ms: u64,
-    /// Opt-in Opus codec for the v1 audio plane (SDK plan §6; spec default
-    /// off — `false` keeps the mandatory PCM baseline).
+    /// Opt-in Opus codec for the v1 audio plane (default off — `false`
+    /// keeps the mandatory PCM baseline).
     pub opus_enabled: bool,
 }
 

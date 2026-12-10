@@ -338,7 +338,7 @@ pub(super) fn run(
             // Secure input would swallow (or worse, misdirect) synthesized
             // per-character keys and they are NOT recoverable to the
             // clipboard once typed: refuse to type and fall back to the
-            // chord path with kept-transcript semantics (plan §5, macOS
+            // chord path with kept-transcript semantics (macOS
             // Secure Input row).
             if crate::secure_input::is_enabled_now() {
                 return Err(SECURE_INPUT_TYPED_PASTE_REFUSED.to_string());
@@ -349,7 +349,7 @@ pub(super) fn run(
         }
         macos_classify::TypingChoice::Burst => {
             // Chromium clipboard-race Burst needs a running-Chromium probe
-            // that is not verifiable here (plan §2.4): typing_for_bundle's
+            // that is not verifiable here: typing_for_bundle's
             // probe argument is stubbed false, so this arm is currently
             // unreachable — an honest no-op until the probe exists.
             debug_unreachable_burst();

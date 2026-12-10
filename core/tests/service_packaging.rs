@@ -1,6 +1,6 @@
-//! M5 integration suite (SDK plan §12 M5 + §15 S5; M3 polish debt).
+//! Service packaging and pause-reaper integration suite.
 //!
-//! Covers the S5 pause-reaping runtime behavior (pause_max_ms budget,
+//! Covers the pause-reaper runtime behavior (pause_max_ms budget,
 //! ping-refreshed) and the streamed-final history write parity with batch.
 //! Pure decision-matrix tests live in `service::ws::tests`.
 
@@ -261,7 +261,7 @@ impl WsSession {
 }
 
 // ---------------------------------------------------------------------------
-// §15 S5 pause reaper
+// Pause reaper
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -269,7 +269,7 @@ async fn pause_max_ms_reaps_a_long_paused_session_with_4003() {
     let (state, engine) = test_state(30_000);
     engine.set_final_text("unused");
     // Opt into the hard pause cap; the lease is held from create, so only
-    // this opt-in may end the session (S5 "never while a lease is held"
+    // this opt-in may end the session (the reaper's "never while a lease is held"
     // applies to the window rule, not the cap).
     {
         let mut patch = state.patch_config.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,7 +287,7 @@ async fn pause_max_ms_reaps_a_long_paused_session_with_4003() {
     ws.send_frame(&text_frame(0)).await;
     // The pause barrier flips the reader phase immediately; let the FIFO
     // intake settle first so the pre-pause frame is not raced (the reactive
-    // audio barrier treats in-flight frames as a §15 S5 violation).
+    // audio barrier treats in-flight frames as a pause violation).
     tokio::time::sleep(Duration::from_millis(150)).await;
     ws.pause().await;
     let paused = ws.read_until("paused").await;
@@ -355,7 +355,7 @@ async fn pause_reaper_disable_default_keeps_leased_sessions_alive() {
     let (state, engine) = test_state(30_000);
     engine.set_final_text("still alive");
     // Default: pause_max_ms = 0 (disabled). A paused lease-held session is
-    // never reaped by the window rule (S5); the socket lives on.
+    // never reaped by the window rule; the socket lives on.
     let addr = serve_router(state).await;
     let base = format!("http://{addr}");
     let http = http_client();

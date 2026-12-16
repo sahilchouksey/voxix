@@ -62,6 +62,7 @@ type Script = {
   models: ModelInfo[];
   current: string;
   catalogFail?: boolean;
+  selectionFail?: boolean;
   /** Return for `setActiveModel`; defaults to ok. */
   select?: "ok" | "error";
   /** Return for `downloadModel`; defaults to ok. */
@@ -80,6 +81,7 @@ const backend = (script: Script) => {
   };
   (commands as Record<string, unknown>).getCurrentModel = async () => {
     calls.push("getCurrentModel");
+    if (script.selectionFail) return err("selection offline");
     return ok(state.current);
   };
   (commands as Record<string, unknown>).downloadModel = async (id: string) => {
@@ -102,8 +104,10 @@ const backend = (script: Script) => {
 const readiness = () => {
   const s = useModelStore.getState();
   return deriveModelReadiness({
-    settled: s.catalogLoaded && s.currentModelLoaded,
+    settled: s.catalogLoaded && s.currentModelLoaded && !s.retrying,
     catalogError: s.catalogError,
+    selectionError: s.selectionError,
+    selectionLoaded: s.selectionLoaded,
     models: s.models,
     currentModel: s.currentModel,
   });
@@ -126,6 +130,8 @@ const reset = () =>
     currentModelLoaded: false,
     catalogError: null,
     selectionError: null,
+    selectionLoaded: false,
+    retrying: false,
     selectingModel: null,
     installingModels: {},
     cancelledInstall: null,
@@ -136,7 +142,12 @@ const reset = () =>
 beforeEach(reset);
 
 describe("deriveModelReadiness", () => {
-  const base = { catalogError: null, currentModel: "a" };
+  const base = {
+    catalogError: null,
+    selectionError: null,
+    selectionLoaded: true,
+    currentModel: "a",
+  };
 
   test("unsettled is checking even with a downloaded selection", () => {
     expect(
@@ -208,12 +219,56 @@ describe("deriveModelReadiness", () => {
     ).toEqual({ kind: "ready", model: ready });
   });
 
+  test("failed selection read that never succeeded → selection-error", () => {
+    expect(
+      deriveModelReadiness({
+        ...base,
+        selectionLoaded: false,
+        settled: true,
+        models: [model({ id: "a", is_downloaded: true })],
+        currentModel: "a",
+        selectionError: "settings locked",
+      }),
+    ).toEqual({
+      kind: "selection-error",
+      message: "settings locked",
+    });
+  });
+
+  test("failed read after an earlier success stays ready", () => {
+    const ready = model({ id: "a", is_downloaded: true });
+    expect(
+      deriveModelReadiness({
+        ...base,
+        selectionLoaded: true,
+        settled: true,
+        models: [ready],
+        currentModel: "a",
+        selectionError: "settings locked",
+      }),
+    ).toEqual({ kind: "ready", model: ready });
+  });
+
+  test("successful empty selection read → needs-model", () => {
+    expect(
+      deriveModelReadiness({
+        ...base,
+        selectionLoaded: true,
+        settled: true,
+        models: [model({ id: "a", is_downloaded: true })],
+        currentModel: "",
+      }),
+    ).toEqual({ kind: "needs-model" });
+  });
+
   test("onboarding_completed never grants readiness", () => {
     // The predicate takes no onboarding flag. Even if a caller smuggles one in
     // via a loose object, it is ignored: only disk-derived state decides.
     const withFlag = {
       settled: true,
       catalogError: null,
+      selectionError: null,
+      selectionLoaded: true,
       models: [model({ id: "a", is_downloaded: false })],
       currentModel: "a",
       onboarding_completed: true,
@@ -484,5 +539,92 @@ describe("refreshModelState / regate", () => {
     const before = reads();
     await useModelStore.getState().initialize();
     expect(reads()).toBe(before);
+  });
+});
+
+describe("initial reads retry", () => {
+  const instant = { delay: async () => {} };
+
+  test("selection fails once then succeeds → ready, only selection retried", async () => {
+    const b = backend({
+      models: [model({ id: PARAKEET_ID, is_downloaded: true })],
+      current: PARAKEET_ID,
+    });
+    const orig = (
+      commands as unknown as {
+        getCurrentModel: () => Promise<ReturnType<typeof ok>>;
+      }
+    ).getCurrentModel;
+    let failures = 1;
+    (commands as Record<string, unknown>).getCurrentModel = async () => {
+      if (failures > 0) {
+        failures -= 1;
+        b.calls.push("getCurrentModel");
+        return err("selection offline");
+      }
+      return orig();
+    };
+
+    await useModelStore.getState().initialize(instant);
+
+    expect(readiness().kind).toBe("ready");
+    expect(b.calls.filter((c) => c === "getCurrentModel").length).toBe(2);
+    expect(b.calls.filter((c) => c === "getAvailableModels").length).toBe(1);
+    expect(useModelStore.getState().selectionError).toBeNull();
+  });
+
+  test("selection always fails → selection-error, never needs-model", async () => {
+    const b = backend({
+      models: [model({ id: PARAKEET_ID, is_downloaded: true })],
+      current: PARAKEET_ID,
+      selectionFail: true,
+    });
+
+    await useModelStore.getState().initialize(instant);
+
+    expect(b.calls.filter((c) => c === "getCurrentModel").length).toBe(3);
+    const r = readiness();
+    expect(r.kind).toBe("selection-error");
+    expect(r.kind === "needs-model").toBe(false);
+    const s = useModelStore.getState();
+    expect(s.selectionLoaded).toBe(false);
+    expect(s.retrying).toBe(false);
+  });
+
+  test("successful empty selection → needs-model, no retries", async () => {
+    const b = backend({
+      models: [model({ id: PARAKEET_ID, is_downloaded: true })],
+      current: "",
+    });
+
+    await useModelStore.getState().initialize(instant);
+
+    expect(b.calls.filter((c) => c === "getCurrentModel").length).toBe(1);
+    expect(b.calls.filter((c) => c === "getAvailableModels").length).toBe(1);
+    expect(readiness().kind).toBe("needs-model");
+  });
+
+  test("catalog always fails → catalog-error, only catalog retried", async () => {
+    const b = backend({ models: [], current: "", catalogFail: true });
+
+    await useModelStore.getState().initialize(instant);
+
+    expect(readiness().kind).toBe("catalog-error");
+    expect(b.calls.filter((c) => c === "getAvailableModels").length).toBe(3);
+    expect(b.calls.filter((c) => c === "getCurrentModel").length).toBe(1);
+  });
+
+  test("double concurrent initialize adds no extra calls; third adds none", async () => {
+    const b = backend({ models: [model({ id: PARAKEET_ID })], current: "" });
+    const run = () => useModelStore.getState().initialize();
+    await Promise.all([run(), run()]);
+
+    expect(b.calls.filter((c) => c === "getAvailableModels").length).toBe(1);
+    expect(b.calls.filter((c) => c === "getCurrentModel").length).toBe(1);
+    expect(useModelStore.getState().initialized).toBe(true);
+
+    const count = b.calls.length;
+    await run();
+    expect(b.calls.length).toBe(count);
   });
 });

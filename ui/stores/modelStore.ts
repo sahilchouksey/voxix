@@ -4,6 +4,10 @@ import { produce } from "immer";
 import { listen } from "@tauri-apps/api/event";
 import { commands, type ModelInfo } from "@/bindings";
 import { toast } from "sonner";
+import {
+  runInitialReads as runInitialReadsWithRetry,
+  type InitialReadsOptions,
+} from "./initialReads";
 
 export interface DownloadProgress {
   model_id: string;
@@ -51,6 +55,10 @@ interface ModelsStore {
   catalogError: string | null;
   /** The current selection could not be read. */
   selectionError: string | null;
+  /** True only after a successful selection read in this webview lifetime. */
+  selectionLoaded: boolean;
+  /** True while the bounded initial-read retry loop is in flight. */
+  retrying: boolean;
   /** Model id currently being selected/loaded by the backend. */
   selectingModel: string | null;
   /** Download ids with an install transaction in flight. */
@@ -65,13 +73,18 @@ interface ModelsStore {
   isRescanning: boolean;
 
   // Actions
-  initialize: () => Promise<void>;
+  initialize: (options?: InitialReadsOptions) => Promise<void>;
   /** Clear one model's inline failure (e.g. "Choose another model"). */
   dismissFailure: (modelId: string) => void;
   /** Coherent refresh: re-reads catalog + selection, commits both together. */
   refreshModelState: () => Promise<void>;
+  /**
+   * Run the initial reads with bounded retry/backoff (only failed legs
+   * retried). Keeps the gate in `checking` while retries are pending.
+   */
+  runInitialReads: (options?: InitialReadsOptions) => Promise<void>;
   /** Re-run the initial reads after a catalog/selection failure. */
-  retryInitialization: () => Promise<void>;
+  retryInitialization: (options?: InitialReadsOptions) => Promise<void>;
   loadModels: () => Promise<void>;
   loadCurrentModel: () => Promise<void>;
   rescanLocalModels: () => Promise<void>;
@@ -146,6 +159,11 @@ const syncDownloadingFlags = (state: ModelsStore, data: ModelInfo[]) => {
 // mount/unmount cycle, so the promise lives outside the store instance.
 let listenersPromise: Promise<void> | null = null;
 
+// StrictMode double-effect dedupe for `initialize()`. Cleared in `finally`
+// so test reset() + re-initialize sequences re-run instead of awaiting a
+// stale resolved promise.
+let initializationPromise: Promise<void> | null = null;
+
 export const useModelStore = create<ModelsStore>()(
   subscribeWithSelector((set, get) => ({
     models: [],
@@ -163,6 +181,8 @@ export const useModelStore = create<ModelsStore>()(
     currentModelLoaded: false,
     catalogError: null,
     selectionError: null,
+    selectionLoaded: false,
+    retrying: false,
     selectingModel: null,
     installingModels: {},
     cancelledInstall: null,
@@ -209,7 +229,11 @@ export const useModelStore = create<ModelsStore>()(
       try {
         const result = await commands.getCurrentModel();
         if (result.status === "ok") {
-          set({ currentModel: result.data, selectionError: null });
+          set({
+            currentModel: result.data,
+            selectionError: null,
+            selectionLoaded: true,
+          });
         } else {
           set({
             selectionError: `Failed to load current model: ${result.error}`,
@@ -268,6 +292,7 @@ export const useModelStore = create<ModelsStore>()(
         // failed read keeps the last known value rather than guessing "".
         patch.currentModel = selectionResult.data;
         patch.selectionError = null;
+        patch.selectionLoaded = true;
       } else if (selection.status === "rejected") {
         patch.selectionError = `Failed to load current model: ${describeError(
           selection.reason,
@@ -280,9 +305,31 @@ export const useModelStore = create<ModelsStore>()(
       set(patch);
     },
 
-    retryInitialization: async () => {
-      await Promise.all([get().loadModels(), get().loadCurrentModel()]);
+    runInitialReads: async (options) => {
+      // While retries are pending the gate must stay in `checking`, not flash
+      // an error view between attempts (VoxixApp folds `retrying` into
+      // `settled`).
+      set({ retrying: true });
+      try {
+        await runInitialReadsWithRetry(
+          {
+            readCatalog: async () => {
+              await get().loadModels();
+              return get().catalogError === null;
+            },
+            readSelection: async () => {
+              await get().loadCurrentModel();
+              return get().selectionError === null;
+            },
+          },
+          options,
+        );
+      } finally {
+        set({ retrying: false });
+      }
     },
+
+    retryInitialization: (options) => get().runInitialReads(options),
 
     rescanLocalModels: async () => {
       set({ isRescanning: true });
@@ -519,194 +566,200 @@ export const useModelStore = create<ModelsStore>()(
       return get().downloadProgress[modelId];
     },
 
-    initialize: async () => {
+    initialize: async (options) => {
       if (get().initialized) return;
 
-      if (!listenersPromise) {
-        listenersPromise = (async () => {
-          // `listen()` resolves to an unlisten fn; await it so registration is
-          // complete before `initialized` flips.
-          const on = <T>(
-            name: string,
-            handler: (event: { payload: T }) => void,
-          ) => listen<T>(name, handler);
+      initializationPromise ??= (async () => {
+        if (!listenersPromise) {
+          listenersPromise = (async () => {
+            // `listen()` resolves to an unlisten fn; await it so registration is
+            // complete before `initialized` flips.
+            const on = <T>(
+              name: string,
+              handler: (event: { payload: T }) => void,
+            ) => listen<T>(name, handler);
 
-          await on<DownloadProgress>("model-download-progress", (event) => {
-            const progress = { ...event.payload };
-            set(
-              produce((state: ModelsStore) => {
-                const prev =
-                  state.downloadProgress[progress.model_id]?.percentage ?? 0;
-                // Progress only moves forward within one transfer.
-                progress.percentage = Math.min(
-                  100,
-                  Math.max(0, Math.max(prev, progress.percentage)),
-                );
-                progress.downloaded = Math.max(
-                  progress.downloaded,
-                  state.downloadProgress[progress.model_id]?.downloaded ?? 0,
-                );
-                state.downloadProgress[progress.model_id] = progress;
-              }),
-            );
-
-            // Update download stats for speed calculation
-            const now = Date.now();
-            set(
-              produce((state: ModelsStore) => {
-                const current = state.downloadStats[progress.model_id];
-
-                if (!current) {
-                  state.downloadStats[progress.model_id] = {
-                    startTime: now,
-                    lastUpdate: now,
-                    totalDownloaded: progress.downloaded,
-                    speed: 0,
-                  };
-                  return;
-                }
-
-                const timeDiff = (now - current.lastUpdate) / 1000;
-                const bytesDiff = progress.downloaded - current.totalDownloaded;
-
-                if (timeDiff >= 0.5 && bytesDiff >= 0) {
-                  const currentSpeed = bytesDiff / (1024 * 1024) / timeDiff;
-                  const validCurrentSpeed = Math.max(0, currentSpeed);
-                  const smoothedSpeed =
-                    current.speed > 0
-                      ? current.speed * 0.8 + validCurrentSpeed * 0.2
-                      : validCurrentSpeed;
-
-                  state.downloadStats[progress.model_id] = {
-                    startTime: current.startTime,
-                    lastUpdate: now,
-                    totalDownloaded: progress.downloaded,
-                    speed: Math.max(0, smoothedSpeed),
-                  };
-                } else if (bytesDiff < 0) {
-                  state.downloadStats[progress.model_id] = {
-                    ...current,
-                    totalDownloaded: Math.max(
-                      current.totalDownloaded,
-                      progress.downloaded,
-                    ),
-                  };
-                }
-              }),
-            );
-          });
-
-          await on<string>("model-download-complete", (event) => {
-            const modelId = event.payload;
-            set(
-              produce((state: ModelsStore) => {
-                clearTransfer(state, modelId);
-                delete state.failedModels[modelId];
-              }),
-            );
-            void get().refreshModelState();
-          });
-
-          await on<{ model_id: string; error: string }>(
-            "model-download-failed",
-            (event) => {
-              const { model_id: modelId, error } = event.payload;
+            await on<DownloadProgress>("model-download-progress", (event) => {
+              const progress = { ...event.payload };
               set(
                 produce((state: ModelsStore) => {
-                  markFailed(state, modelId, error);
-                }),
-              );
-              // Toasts supplement, never replace, the persistent inline error.
-              toast.error(error, { id: `model-download-${modelId}` });
-            },
-          );
-
-          await on<string>("model-verification-started", (event) => {
-            set(
-              produce((state: ModelsStore) => {
-                state.verifyingModels[event.payload] = true;
-              }),
-            );
-          });
-
-          await on<string>("model-verification-completed", (event) => {
-            set(
-              produce((state: ModelsStore) => {
-                delete state.verifyingModels[event.payload];
-              }),
-            );
-          });
-
-          await on<string>("model-extraction-started", (event) => {
-            set(
-              produce((state: ModelsStore) => {
-                state.extractingModels[event.payload] = true;
-              }),
-            );
-          });
-
-          await on<string>("model-extraction-completed", (event) => {
-            set(
-              produce((state: ModelsStore) => {
-                delete state.extractingModels[event.payload];
-              }),
-            );
-            void get().refreshModelState();
-          });
-
-          await on<{ model_id: string; error: string }>(
-            "model-extraction-failed",
-            (event) => {
-              const modelId = event.payload.model_id;
-              set(
-                produce((state: ModelsStore) => {
-                  markFailed(
-                    state,
-                    modelId,
-                    `Failed to extract model: ${event.payload.error}`,
+                  const prev =
+                    state.downloadProgress[progress.model_id]?.percentage ?? 0;
+                  // Progress only moves forward within one transfer.
+                  progress.percentage = Math.min(
+                    100,
+                    Math.max(0, Math.max(prev, progress.percentage)),
                   );
+                  progress.downloaded = Math.max(
+                    progress.downloaded,
+                    state.downloadProgress[progress.model_id]?.downloaded ?? 0,
+                  );
+                  state.downloadProgress[progress.model_id] = progress;
                 }),
               );
-            },
-          );
 
-          await on<string>("model-download-cancelled", (event) => {
-            const modelId = event.payload;
-            set({ cancelledInstall: modelId, installFocusId: null });
-            set(
-              produce((state: ModelsStore) => {
-                clearTransfer(state, modelId);
-              }),
+              // Update download stats for speed calculation
+              const now = Date.now();
+              set(
+                produce((state: ModelsStore) => {
+                  const current = state.downloadStats[progress.model_id];
+
+                  if (!current) {
+                    state.downloadStats[progress.model_id] = {
+                      startTime: now,
+                      lastUpdate: now,
+                      totalDownloaded: progress.downloaded,
+                      speed: 0,
+                    };
+                    return;
+                  }
+
+                  const timeDiff = (now - current.lastUpdate) / 1000;
+                  const bytesDiff =
+                    progress.downloaded - current.totalDownloaded;
+
+                  if (timeDiff >= 0.5 && bytesDiff >= 0) {
+                    const currentSpeed = bytesDiff / (1024 * 1024) / timeDiff;
+                    const validCurrentSpeed = Math.max(0, currentSpeed);
+                    const smoothedSpeed =
+                      current.speed > 0
+                        ? current.speed * 0.8 + validCurrentSpeed * 0.2
+                        : validCurrentSpeed;
+
+                    state.downloadStats[progress.model_id] = {
+                      startTime: current.startTime,
+                      lastUpdate: now,
+                      totalDownloaded: progress.downloaded,
+                      speed: Math.max(0, smoothedSpeed),
+                    };
+                  } else if (bytesDiff < 0) {
+                    state.downloadStats[progress.model_id] = {
+                      ...current,
+                      totalDownloaded: Math.max(
+                        current.totalDownloaded,
+                        progress.downloaded,
+                      ),
+                    };
+                  }
+                }),
+              );
+            });
+
+            await on<string>("model-download-complete", (event) => {
+              const modelId = event.payload;
+              set(
+                produce((state: ModelsStore) => {
+                  clearTransfer(state, modelId);
+                  delete state.failedModels[modelId];
+                }),
+              );
+              void get().refreshModelState();
+            });
+
+            await on<{ model_id: string; error: string }>(
+              "model-download-failed",
+              (event) => {
+                const { model_id: modelId, error } = event.payload;
+                set(
+                  produce((state: ModelsStore) => {
+                    markFailed(state, modelId, error);
+                  }),
+                );
+                // Toasts supplement, never replace, the persistent inline error.
+                toast.error(error, { id: `model-download-${modelId}` });
+              },
             );
-            void get().refreshModelState();
+
+            await on<string>("model-verification-started", (event) => {
+              set(
+                produce((state: ModelsStore) => {
+                  state.verifyingModels[event.payload] = true;
+                }),
+              );
+            });
+
+            await on<string>("model-verification-completed", (event) => {
+              set(
+                produce((state: ModelsStore) => {
+                  delete state.verifyingModels[event.payload];
+                }),
+              );
+            });
+
+            await on<string>("model-extraction-started", (event) => {
+              set(
+                produce((state: ModelsStore) => {
+                  state.extractingModels[event.payload] = true;
+                }),
+              );
+            });
+
+            await on<string>("model-extraction-completed", (event) => {
+              set(
+                produce((state: ModelsStore) => {
+                  delete state.extractingModels[event.payload];
+                }),
+              );
+              void get().refreshModelState();
+            });
+
+            await on<{ model_id: string; error: string }>(
+              "model-extraction-failed",
+              (event) => {
+                const modelId = event.payload.model_id;
+                set(
+                  produce((state: ModelsStore) => {
+                    markFailed(
+                      state,
+                      modelId,
+                      `Failed to extract model: ${event.payload.error}`,
+                    );
+                  }),
+                );
+              },
+            );
+
+            await on<string>("model-download-cancelled", (event) => {
+              const modelId = event.payload;
+              set({ cancelledInstall: modelId, installFocusId: null });
+              set(
+                produce((state: ModelsStore) => {
+                  clearTransfer(state, modelId);
+                }),
+              );
+              void get().refreshModelState();
+            });
+
+            // Deletion and backend state changes must re-evaluate readiness from
+            // a coherent snapshot, never from two independent async refreshes.
+            await on<string>("model-deleted", () => {
+              void get().refreshModelState();
+            });
+
+            await on("model-state-changed", () => {
+              void get().refreshModelState();
+            });
+
+            await on("models-updated", () => {
+              void get().refreshModelState();
+            });
+
+            // Listeners are process-wide and live for the lifetime of the window,
+            // so there is deliberately no teardown path here.
+          })().catch((err) => {
+            // Allow a later attempt to re-register.
+            listenersPromise = null;
+            console.error("Failed to register model listeners:", err);
           });
+        }
 
-          // Deletion and backend state changes must re-evaluate readiness from
-          // a coherent snapshot, never from two independent async refreshes.
-          await on<string>("model-deleted", () => {
-            void get().refreshModelState();
-          });
-
-          await on("model-state-changed", () => {
-            void get().refreshModelState();
-          });
-
-          await on("models-updated", () => {
-            void get().refreshModelState();
-          });
-
-          // Listeners are process-wide and live for the lifetime of the window,
-          // so there is deliberately no teardown path here.
-        })().catch((err) => {
-          // Allow a later attempt to re-register.
-          listenersPromise = null;
-          console.error("Failed to register model listeners:", err);
-        });
-      }
-
-      await Promise.all([get().loadModels(), get().loadCurrentModel()]);
-      await listenersPromise;
-      set({ initialized: true });
+        await get().runInitialReads(options);
+        await listenersPromise;
+        set({ initialized: true });
+      })().finally(() => {
+        initializationPromise = null;
+      });
+      await initializationPromise;
     },
   })),
 );

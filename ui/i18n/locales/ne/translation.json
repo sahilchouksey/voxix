@@ -244,6 +244,8 @@
       "opening": "Opening Voxix…",
       "catalogErrorTitle": "Models unavailable",
       "catalogErrorBody": "Voxix couldn’t load the model list. Try again.",
+      "selectionErrorTitle": "Model selection unavailable",
+      "selectionErrorBody": "Voxix couldn't read the saved model choice. Try again.",
       "rescan": "Rescan local models",
       "rescanning": "Rescanning…",
       "recordingBlocked": "Choose and install a transcription model before recording.",

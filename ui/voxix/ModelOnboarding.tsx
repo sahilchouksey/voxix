@@ -201,6 +201,7 @@ export const ModelOnboarding = () => {
   const verifyingModels = useModelStore((s) => s.verifyingModels);
   const extractingModels = useModelStore((s) => s.extractingModels);
   const selectionError = useModelStore((s) => s.selectionError);
+  const selectionLoaded = useModelStore((s) => s.selectionLoaded);
   const installAndSelect = useModelStore((s) => s.installAndSelectModel);
   const cancelDownload = useModelStore((s) => s.cancelDownload);
   const retryInitialization = useModelStore((s) => s.retryInitialization);
@@ -260,11 +261,13 @@ export const ModelOnboarding = () => {
   const titleRef = useRef<HTMLHeadingElement>(null);
   const viewKey = catalogError
     ? "catalog-error"
-    : showActive
-      ? activeFailed
-        ? "failed"
-        : "progress"
-      : "choose";
+    : selectionError && !selectionLoaded
+      ? "selection-error"
+      : showActive
+        ? activeFailed
+          ? "failed"
+          : "progress"
+        : "choose";
   const lastView = useRef<string>("");
   useEffect(() => {
     if (lastView.current === viewKey) return;
@@ -301,6 +304,32 @@ export const ModelOnboarding = () => {
             {isRescanning
               ? t("voxix.modelOnboarding.rescanning")
               : t("voxix.modelOnboarding.rescan")}
+          </button>
+        </div>
+        <Footer />
+      </Shell>
+    );
+  }
+
+  // ── Selection error ────────────────────────────────────────────────────
+  if (selectionError && !selectionLoaded) {
+    return (
+      <Shell>
+        <h2 className="voxix-onboarding-title" ref={titleRef} tabIndex={-1}>
+          {t("voxix.modelOnboarding.selectionErrorTitle")}
+        </h2>
+        <ErrorBox
+          title={t("voxix.modelOnboarding.selectionErrorBody")}
+          detail={selectionError}
+          fallback={t("voxix.modelOnboarding.selectionErrorBody")}
+        />
+        <div className="voxix-onboarding-actions">
+          <button
+            type="button"
+            className="voxix-btn primary"
+            onClick={() => void retryInitialization()}
+          >
+            {t("voxix.modelOnboarding.retry")}
           </button>
         </div>
         <Footer />

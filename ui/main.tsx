@@ -7,6 +7,8 @@ import {
   getStoredTheme,
   syncThemeFromSettings,
 } from "./lib/utils/theme";
+import { installContextMenuGuard } from "./voxix/contextMenuGuard";
+import { useSettingsStore } from "./stores/settingsStore";
 
 // Set platform before render so CSS can scope per-platform (e.g. scrollbar styles)
 document.documentElement.dataset.platform = platform();
@@ -15,6 +17,14 @@ document.documentElement.dataset.platform = platform();
 // the wrong palette, then reconcile with the persisted setting once it loads.
 applyTheme(getStoredTheme());
 syncThemeFromSettings();
+
+// Suppress the browser's default context menu (whose Reload wipes the
+// webview's in-memory store) except for editable fields and dev/debug builds.
+installContextMenuGuard(window, {
+  allow: () =>
+    import.meta.env.DEV ||
+    useSettingsStore.getState().settings?.debug_mode === true,
+});
 
 // Initialize i18n
 import "./i18n";

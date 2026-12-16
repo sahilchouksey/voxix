@@ -9,6 +9,7 @@ import type { ModelInfo } from "@/bindings";
 export type ModelReadiness =
   | { kind: "checking" }
   | { kind: "catalog-error"; message: string }
+  | { kind: "selection-error"; message: string }
   | { kind: "needs-model" }
   | { kind: "ready"; model: ModelInfo };
 
@@ -17,6 +18,10 @@ export interface ReadinessInput {
   settled: boolean;
   /** Catalog load failure. Blocks with a recovery view instead of a bare list. */
   catalogError: string | null;
+  /** Selection load failure. */
+  selectionError: string | null;
+  /** True only after a successful selection read in this webview lifetime. */
+  selectionLoaded: boolean;
   models: readonly ModelInfo[];
   currentModel: string;
 }
@@ -24,6 +29,8 @@ export interface ReadinessInput {
 export const deriveModelReadiness = ({
   settled,
   catalogError,
+  selectionError,
+  selectionLoaded,
   models,
   currentModel,
 }: ReadinessInput): ModelReadiness => {
@@ -31,6 +38,12 @@ export const deriveModelReadiness = ({
   // A failed catalog read leaves the disk state unknown, so it cannot be
   // treated as "needs a model" — the user could already have one installed.
   if (catalogError) return { kind: "catalog-error", message: catalogError };
+  // A failed selection read leaves the saved choice unknown. Treating it as
+  // `""` would show first-run onboarding to an already-configured user, so it
+  // gets its own retryable state. Only `selectionLoaded` gates this: a later
+  // failed refresh keeps the last-known value and must not bounce a ready app.
+  if (!selectionLoaded && selectionError)
+    return { kind: "selection-error", message: selectionError };
 
   const selectedId = currentModel.trim();
   if (selectedId === "") return { kind: "needs-model" };

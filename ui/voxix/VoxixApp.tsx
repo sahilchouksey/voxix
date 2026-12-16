@@ -211,8 +211,14 @@ export const VoxixApp = () => {
   const initSettings = useSettingsStore((s) => s.initialize);
   const initialize = useModelStore((s) => s.initialize);
   const refreshModelState = useModelStore((s) => s.refreshModelState);
-  const settled = useModelStore((s) => s.catalogLoaded && s.currentModelLoaded);
+  // Fold `retrying` into `settled` so the gate stays on `checking` while
+  // bounded retries are pending instead of flashing an error view.
+  const settled = useModelStore(
+    (s) => s.catalogLoaded && s.currentModelLoaded && !s.retrying,
+  );
   const catalogError = useModelStore((s) => s.catalogError);
+  const selectionError = useModelStore((s) => s.selectionError);
+  const selectionLoaded = useModelStore((s) => s.selectionLoaded);
   const models = useModelStore((s) => s.models);
   const currentModel = useModelStore((s) => s.currentModel);
 
@@ -221,10 +227,19 @@ export const VoxixApp = () => {
       deriveModelReadiness({
         settled,
         catalogError,
+        selectionError,
+        selectionLoaded,
         models,
         currentModel,
       }),
-    [settled, catalogError, models, currentModel],
+    [
+      settled,
+      catalogError,
+      selectionError,
+      selectionLoaded,
+      models,
+      currentModel,
+    ],
   );
 
   // One idempotent bootstrap. `main.tsx` no longer calls initialize().
@@ -400,7 +415,11 @@ export const VoxixApp = () => {
       </DevPreviewFrame>
     );
   if (readiness.kind === "checking") return <ModelOnboardingChecking />;
-  if (readiness.kind === "needs-model" || readiness.kind === "catalog-error")
+  if (
+    readiness.kind === "needs-model" ||
+    readiness.kind === "catalog-error" ||
+    readiness.kind === "selection-error"
+  )
     return <ModelOnboarding />;
   return (
     <VoxixMain

@@ -223,7 +223,12 @@ pub async fn model_path_post(
     )
 }
 
-/// DELETE dispatcher: only `{id}/download` reaches managed-download cancel.
+/// DELETE dispatcher: `{id}/download` cancels a managed download; any other
+/// `{id}` deletes the installed model's files (v1.1 additive). Matrix:
+/// unknown/not-installed id → 404 `model_not_found`; resident-in-runtime or
+/// download-in-flight → 409 `model_in_use`; engine without the hook (never
+/// the case for `ManagersEngine`) → 503 `delete_unsupported`; manager errors
+/// (missing files, fs failure) → 422.
 pub async fn delete_model_path(
     State(state): State<Arc<ServiceState>>,
     Path(rest): Path<String>,
@@ -232,11 +237,39 @@ pub async fn delete_model_path(
     if let Some(id) = rest.strip_suffix("/download") {
         return cancel_download(State(state), Path(id.to_string())).await;
     }
-    error_response(
-        StatusCode::NOT_FOUND,
-        ApiError::new("model_not_found", "No such model", false, &request_id()),
-        None,
-    )
+    let id = crate::service::routes::decode_model_id(&rest.to_string());
+    // Route-level 404 pre-check (mirrors cancel_download): an id the engine
+    // doesn't know never reaches the delete hook.
+    if state.engine.model_info(&id).is_none() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            ApiError::new("model_not_found", "No such model", false, &request_id()),
+            None,
+        );
+    }
+    match state.engine.delete_model(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) if message.starts_with("model_not_found") => error_response(
+            StatusCode::NOT_FOUND,
+            ApiError::new("model_not_found", "No such model", false, &request_id()),
+            None,
+        ),
+        Err(message) if message.starts_with("model_in_use") => error_response(
+            StatusCode::CONFLICT,
+            ApiError::new("model_in_use", &message, false, &request_id()),
+            None,
+        ),
+        Err(message) if message.starts_with("delete_unsupported") => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::new("delete_unsupported", &message, false, &request_id()),
+            None,
+        ),
+        Err(message) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::invalid_request("invalid_request", &message, &request_id()),
+            None,
+        ),
+    }
 }
 
 /// POST /v1/models/{encoded_id}/download — managed download (v1.1 additive).
@@ -662,6 +695,8 @@ mod tests {
         download_error: Option<String>,
         cancelled: Vec<String>,
         cancel_error: Option<String>,
+        deleted: Vec<String>,
+        delete_error: Option<String>,
     }
 
     /// Minimal `EngineRuntime` recording the v1.1 hooks; a scripted error
@@ -690,6 +725,10 @@ mod tests {
 
         fn cancelled(&self) -> Vec<String> {
             self.inner.lock().unwrap().cancelled.clone()
+        }
+
+        fn deleted(&self) -> Vec<String> {
+            self.inner.lock().unwrap().deleted.clone()
         }
     }
 
@@ -758,6 +797,15 @@ mod tests {
                 None => Ok(()),
             }
         }
+
+        fn delete_model(&self, model_id: &str) -> Result<(), String> {
+            let mut inner = self.inner.lock().unwrap();
+            inner.deleted.push(model_id.to_string());
+            match inner.delete_error.clone() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
     }
 
     fn test_state(engine: Arc<FakeEngine>) -> Arc<ServiceState> {
@@ -769,13 +817,13 @@ mod tests {
         let cfg = ServiceConfig {
             mode: ServiceMode::Standalone,
             bind: "127.0.0.1:0".to_string(),
+            bind_is_default: false,
             data_dir: tmp,
             token_stdout: TokenStdoutMode::Never,
             max_sessions: 1,
             max_audio_seconds: 60,
             session_resume_window_ms: 30_000,
             opus_enabled: false,
-            bind_is_default: false,
         };
         let (stream_text, _rx) = tokio::sync::broadcast::channel(8);
         Arc::new(ServiceState::new(
@@ -978,5 +1026,90 @@ mod tests {
         let response = cancel_download(State(state), Path("catalog-h".to_string())).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(engine.cancelled(), vec!["catalog-h".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn delete_unknown_id_is_404() {
+        let engine = Arc::new(FakeEngine::new(vec![]));
+        let state = test_state(engine);
+        let response = delete_model_path(State(state), Path("no-such-model".to_string())).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "model_not_found");
+    }
+
+    #[tokio::test]
+    async fn delete_success_is_204() {
+        let engine = Arc::new(FakeEngine::new(vec![fake_model(
+            "catalog-i",
+            ModelSource::HuggingFace {
+                repo_id: "org/catalog-i".to_string(),
+                revision: "main".to_string(),
+            },
+            true,
+            false,
+        )]));
+        let state = test_state(engine.clone());
+        let response = delete_model_path(State(state), Path("catalog-i".to_string())).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(engine.deleted(), vec!["catalog-i".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn delete_in_use_is_409() {
+        let engine = Arc::new(FakeEngine::new(vec![fake_model(
+            "catalog-j",
+            ModelSource::HuggingFace {
+                repo_id: "org/catalog-j".to_string(),
+                revision: "main".to_string(),
+            },
+            true,
+            false,
+        )]));
+        engine.inner.lock().unwrap().delete_error =
+            Some("model_in_use: model 'catalog-j' is loaded; unload or select another model first".to_string());
+        let state = test_state(engine);
+        let response = delete_model_path(State(state), Path("catalog-j".to_string())).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "model_in_use");
+    }
+
+    #[tokio::test]
+    async fn delete_unsupported_engine_is_503() {
+        let engine = Arc::new(FakeEngine::new(vec![fake_model(
+            "catalog-k",
+            ModelSource::HuggingFace {
+                repo_id: "org/catalog-k".to_string(),
+                revision: "main".to_string(),
+            },
+            true,
+            false,
+        )]));
+        engine.inner.lock().unwrap().delete_error = Some("delete_unsupported".to_string());
+        let state = test_state(engine);
+        let response = delete_model_path(State(state), Path("catalog-k".to_string())).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["code"], "delete_unsupported");
+    }
+
+    #[tokio::test]
+    async fn delete_download_suffix_still_cancels() {
+        // The /download suffix must keep reaching the cancel flow, never delete.
+        let engine = Arc::new(FakeEngine::new(vec![fake_model(
+            "catalog-l",
+            ModelSource::HuggingFace {
+                repo_id: "org/catalog-l".to_string(),
+                revision: "main".to_string(),
+            },
+            false,
+            true,
+        )]));
+        let state = test_state(engine.clone());
+        let response = delete_model_path(State(state), Path("catalog-l/download".to_string())).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(engine.cancelled(), vec!["catalog-l".to_string()]);
+        assert!(engine.deleted().is_empty());
     }
 }

@@ -1937,6 +1937,7 @@ mod tests {
 
     /// GNOME fixture wording: dotool/ydotoold guidance + Direct
     /// advice + XWayland note. No permission suffix when uinput works.
+    #[cfg(target_os = "linux")]
     #[test]
     fn gnome_warn_text_fixture() {
         let text = chord_tool_warn_text(ChordWarnDesktop::Gnome, false, true);
@@ -1969,6 +1970,7 @@ mod tests {
     }
 
     /// KDE fixture: kwtype for Direct typing + dotool/ydotool for chords.
+    #[cfg(target_os = "linux")]
     #[test]
     fn kde_warn_text_fixture() {
         let text = chord_tool_warn_text(ChordWarnDesktop::Kde, false, true);
@@ -1993,6 +1995,7 @@ mod tests {
 
     /// When /dev/uinput is not writable the permission hint is appended
     /// (`input` group / udev rule / re-login).
+    #[cfg(target_os = "linux")]
     #[test]
     fn uinput_denied_appends_permission_hint() {
         for desktop in [ChordWarnDesktop::Gnome, ChordWarnDesktop::Kde] {
@@ -2006,6 +2009,7 @@ mod tests {
 
     /// Tool-present but chord-not-delivered variant explains delivery, not
     /// installation.
+    #[cfg(target_os = "linux")]
     #[test]
     fn tool_present_variant_explains_delivery() {
         let text = chord_tool_warn_text(ChordWarnDesktop::Gnome, true, true);
@@ -2057,6 +2061,7 @@ mod tests {
     // ==================================================================
 
     /// Modifiers released before the deadline end the wait at once.
+    #[cfg(target_os = "linux")]
     #[test]
     fn modifier_wait_ends_when_modifiers_released() {
         assert!(matches!(
@@ -2072,6 +2077,7 @@ mod tests {
 
     /// Modifiers still held past the deadline produce the warn-and-proceed
     /// outcome, never a failed paste (reference warn-and-proceed semantics).
+    #[cfg(target_os = "linux")]
     #[test]
     fn modifier_wait_times_out_when_still_held_past_deadline() {
         assert!(matches!(
@@ -2081,6 +2087,7 @@ mod tests {
     }
 
     /// Modifiers held within the window keep the poll running.
+    #[cfg(target_os = "linux")]
     #[test]
     fn modifier_wait_keeps_polling_while_held_within_window() {
         assert!(wait_outcome(true, false).is_none());
@@ -2112,6 +2119,7 @@ mod tests {
     /// The placeholder keysyms U2460.. must put the target key on its real
     /// evdev code: one placeholder per evdev code below the key (the reference pads
     /// `0..evdev-1` placeholders for `chord_keys`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn wtype_args_pad_one_placeholder_per_evdev_code_below_the_key() {
         // Ctrl+V: evdev 47 → 46 placeholders (U2460..U248D), then the chord.
@@ -2131,6 +2139,7 @@ mod tests {
     /// ShiftInsert's Insert key sits on evdev 110, so the padding must go
     /// deeper than Ctrl+V's (110-1 placeholders — a voxix extension of reference
     /// fix, which has no Insert chord).
+    #[cfg(target_os = "linux")]
     #[test]
     fn wtype_args_shift_insert_pads_to_insert_evdev_code() {
         let args =
@@ -2148,6 +2157,7 @@ mod tests {
     /// The chord args carry press (-M) and release (-m) modifiers in reverse
     /// order around `-k`, and end with the GTK3-reverse-lookup VoidSymbol
     /// press (the reference #28).
+    #[cfg(target_os = "linux")]
     #[test]
     fn wtype_args_shape_press_release_and_voidsymbol_tail() {
         let args = wtype_chord_args(&PasteMethod::CtrlV).expect("CtrlV must be supported");
@@ -2163,6 +2173,7 @@ mod tests {
 
     /// Ctrl+Shift+V presses ctrl and shift and releases them in reverse
     /// (shift first, then ctrl), matching the old bare-args release order.
+    #[cfg(target_os = "linux")]
     #[test]
     fn wtype_args_ctrl_shift_v_releases_modifiers_in_reverse() {
         let args =
@@ -2185,6 +2196,7 @@ mod tests {
 
     /// Direct/None/ExternalScript never touch the chord path; the pure arg
     /// builder must refuse them exactly as before.
+    #[cfg(target_os = "linux")]
     #[test]
     fn wtype_args_reject_unsupported_methods() {
         for method in [

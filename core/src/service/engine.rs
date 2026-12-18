@@ -166,6 +166,14 @@ pub trait EngineRuntime: Send + Sync {
     fn cancel_model_download(&self, _model_id: &str) -> Result<(), String> {
         Err("cancel_unsupported".to_string())
     }
+
+    /// Delete an installed model's files (v1.1 additive): the managed-download
+    /// counterpart — removes the cached artifact so the model leaves `list_models`
+    /// as not-downloaded (or disappears entirely for custom entries). Refuses
+    /// while the model is resident in the runtime or mid-download. Default: refuses.
+    fn delete_model(&self, _model_id: &str) -> Result<(), String> {
+        Err("delete_unsupported".to_string())
+    }
 }
 
 /// Result of a model selection: the id that is now selected and whether the
@@ -684,6 +692,33 @@ impl EngineRuntime for ManagersEngine {
         }
         self.model_manager
             .cancel_download(model_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn delete_model(&self, model_id: &str) -> Result<(), String> {
+        let Some(info) = self.model_manager.get_model_info(model_id) else {
+            return Err("model_not_found".to_string());
+        };
+        if !info.is_downloaded {
+            return Err("model_not_found: model is not installed locally".to_string());
+        }
+        // Refuse while resident — deleting the files under a loaded runtime
+        // would kill in-flight decodes (§15 G7: preparation is explicit).
+        if self.transcription_manager.is_model_loaded() {
+            let active = self.transcription_manager.get_current_model();
+            if active.as_deref() == Some(model_id) {
+                return Err(format!(
+                    "model_in_use: model '{model_id}' is loaded; unload or select another model first"
+                ));
+            }
+        }
+        if self.model_manager.download_in_flight(model_id) {
+            return Err(format!(
+                "model_in_use: download in flight for model '{model_id}'; cancel it first"
+            ));
+        }
+        self.model_manager
+            .delete_model(model_id)
             .map_err(|e| format!("{e:#}"))
     }
 

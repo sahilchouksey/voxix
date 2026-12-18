@@ -1066,8 +1066,10 @@ mod tests {
             true,
             false,
         )]));
-        engine.inner.lock().unwrap().delete_error =
-            Some("model_in_use: model 'catalog-j' is loaded; unload or select another model first".to_string());
+        engine.inner.lock().unwrap().delete_error = Some(
+            "model_in_use: model 'catalog-j' is loaded; unload or select another model first"
+                .to_string(),
+        );
         let state = test_state(engine);
         let response = delete_model_path(State(state), Path("catalog-j".to_string())).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1107,7 +1109,8 @@ mod tests {
             true,
         )]));
         let state = test_state(engine.clone());
-        let response = delete_model_path(State(state), Path("catalog-l/download".to_string())).await;
+        let response =
+            delete_model_path(State(state), Path("catalog-l/download".to_string())).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(engine.cancelled(), vec!["catalog-l".to_string()]);
         assert!(engine.deleted().is_empty());
